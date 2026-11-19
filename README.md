@@ -269,7 +269,7 @@ changes on a pull request, approve a plan, and pause or sync the factory. It
 reads the deployed factory directly, so it needs the same AWS credentials as
 `cloudagent factory ...`.
 
-Each project also has an **Assistant** tab (⌘3): a chat answered by a Bedrock
+Each project also has an **Assistant** tab (⌘2): a chat answered by a Bedrock
 model in your own account (pick the model at the top of the chat). Ask it
 about the code, or to check a pull request out on your Mac and run it so you
 can try what the agents built. Ask it for a change and it hands the work to an
@@ -285,7 +285,7 @@ across projects.
 The setup wizard opens on first launch and saves the AWS profile, region and
 runtime ARN to `~/.cloudagent/config.json` (Settings still lets you point at a
 different deployment by hand). Shortcuts: ⌘N describe a task,
-⌘1–⌘4 board/activity/assistant/settings, ⌘B collapse the sidebar, ⌘, app settings. Logs from
+⌘1–⌘4 board/assistant/activity/settings, ⌘B collapse the sidebar, ⌘, app settings. Logs from
 the installed app go to `~/.cloudagent/desktop.log`.
 
 The single-agent flow (one sandbox you steer by hand, with a sandbox terminal

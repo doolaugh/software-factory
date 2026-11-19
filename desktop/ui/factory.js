@@ -369,7 +369,7 @@
       <span class="meta-sep">·</span>${slotsHtml(p)}${usageHtml(p)}`, "meta");
     const tab = (key, label, n) => `<button role="tab" class="tab" data-ftab="${key}" aria-selected="${F.tab === key}">${label} <kbd>⌘${n}</kbd></button>`;
     paint($("#f-tabs"), `
-      ${tab("board", "Board", 1)}${tab("activity", "Activity", 2)}${tab("assistant", "Assistant", 3)}${tab("settings", "Configuration", 4)}
+      ${tab("board", "Board", 1)}${tab("assistant", "Assistant", 2)}${tab("activity", "Activity", 3)}${tab("settings", "Configuration", 4)}
       <span class="spacer"></span>
       <div class="f-actions">
         ${sync}
@@ -1991,7 +1991,7 @@
       const k = e.key.toLowerCase();
       if (["1", "2", "3", "4", "5"].includes(k)) {   // never let these reach the hidden Tasks tabs
         e.preventDefault();
-        const tab = ["board", "activity", "assistant", "settings"][+k - 1];
+        const tab = ["board", "assistant", "activity", "settings"][+k - 1];
         if (F.project && tab) setTab(tab);
         return true;
       }
