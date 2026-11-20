@@ -137,6 +137,9 @@ Everything above is also in the desktop app (`cloudagent-desktop`, or
   open issues that haven't been handed to the agents; **Hand to agents** on
   a card queues it. Cards under Working show
   the pipeline step an agent is on, and queued cards say what they wait for.
+  The row of small switches above the columns has one per column: click a
+  column's name to hide it, and again to bring it back. The choice is kept
+  across launches and applies to every project's board.
 - **Done** keeps only the 5 most recently finished items, newest first; the
   number in its header is the total. When there are more, **See all** at the
   bottom of the column opens the full list in place of the board: every

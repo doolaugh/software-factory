@@ -44,6 +44,7 @@
     shots: {},             // screenshot key -> data URL
     drawerWidth: undefined, // px the drawer was dragged to; null is the default width, undefined is "not read from the saved preferences yet"
     drawerSave: null,      // timer: the dragged width is saved once it settles
+    hiddenCols: null,      // keys of the board columns switched off with their toggles; null is "not read from the saved preferences yet"
   };
   // The review screen: one item's diff, your comments on its lines, and what to do with it.
   const R = { pid: null, id: null, item: null, data: null, files: [], comments: [], draft: null, confirmMerge: false, busy: false };
@@ -522,9 +523,16 @@
     const order = { CLAIMED: 0, RUNNING: 0 };
     // A cancelled item whose issue is back in the Backlog column is shown there, not twice.
     const inBacklog = new Set(F.backlog?.supported ? F.backlog.issues.map((i) => i.id) : []);
-    const cols = backlogColumnHtml() + COLUMNS.map((c) => {
+    // Every column the board has right now gets a toggle, whether it is switched off or not.
+    const hidden = F.hiddenCols || new Set();
+    const present = [];
+    const backlog = backlogColumnHtml();
+    if (backlog) present.push(["backlog", "Backlog"]);
+    const cols = (hidden.has("backlog") ? "" : backlog) + COLUMNS.map((c) => {
       let items = b.items.filter((i) => c.statuses.includes(i.status) && !(i.status === "CANCELLED" && (inBacklog.has(i.item_id) || p.has_backlog)));
       if (c.optional && !items.length) return "";
+      present.push([c.key, c.title]);
+      if (hidden.has(c.key)) return "";
       if (c.key === "queued") items.sort((x, y) => (x.blocked_by.length - y.blocked_by.length) || (x.priority ?? 5) - (y.priority ?? 5) || (x.created_at || 0) - (y.created_at || 0));
       else if (c.key === "working") items.sort((x, y) => (order[x.status] - order[y.status]) || (x.claimed_at || 0) - (y.claimed_at || 0));
       else items.sort((x, y) => (y.updated_at || 0) - (x.updated_at || 0));
@@ -540,11 +548,22 @@
     // Keep each column's scroll position across a re-render.
     const scroll = $$(".col", body).map((c) => [c.className, $(".col-body", c).scrollTop]);
     const left = $(".board", body)?.scrollLeft || 0;
-    if (paint(body, `<div class="board">${cols}</div>`, "board")) {
+    const toggles = present.map(([key, title]) => `<button class="col-toggle t-${key}" role="switch" aria-checked="${!hidden.has(key)}" data-col-toggle="${key}" title="${hidden.has(key) ? "Show" : "Hide"} the ${title} column"><span class="mark"></span>${title}</button>`).join("");
+    const none = '<div class="board-empty">Every column is hidden. Switch one back on above.</div>';
+    if (paint(body, `<div class="col-toggles" role="group" aria-label="Columns shown on the board">${toggles}</div><div class="board">${cols || none}</div>`, "board")) {
       for (const [cls, top] of scroll) { const col = $$(".col", body).find((c) => c.className === cls); if (col) $(".col-body", col).scrollTop = top; }
       $(".board", body).scrollLeft = left;
     }
     F.boardKnown = new Set(b.items.map((i) => `${i.item_id}:${COLUMNS.find((c) => c.statuses.includes(i.status))?.key}`));
+  }
+
+  /** A column's toggle was clicked: hide the column or show it again, and remember that across launches. */
+  function toggleColumn(key) {
+    const hidden = F.hiddenCols || (F.hiddenCols = new Set());
+    if (!hidden.delete(key)) hidden.add(key);
+    renderBoard();
+    $(`[data-col-toggle="${key}"]`)?.focus();   // the board was repainted: keep the keyboard where it was
+    api().save_ui_pref("hidden_columns", [...hidden]).catch(() => { /* not critical */ });
   }
 
   // ---------------------------------------------------------------- done
@@ -1970,6 +1989,8 @@
     $("#view-factory").addEventListener("click", (e) => {
       if (e.target.closest("[data-merge-all]")) return void mergeAll();
       if (e.target.closest("[data-stop-merge-all]")) return void stopMergeAll();
+      const colToggle = e.target.closest("[data-col-toggle]");
+      if (colToggle) return void toggleColumn(colToggle.dataset.colToggle);
       const drawerBtn = e.target.closest("[data-item-action]");
       if (drawerBtn) return void itemAction(drawerBtn.dataset.itemAction);
       const drawerTab = e.target.closest("[data-drawer-tab]");
@@ -2080,6 +2101,7 @@
     async enter() {
       F.active = true;
       if (F.drawerWidth === undefined) setDrawerWidth(Number(window.CA.S.settings?.ui?.drawer_width));   // the width it was left at last time
+      if (!F.hiddenCols) { const saved = window.CA.S.settings?.ui?.hidden_columns; F.hiddenCols = new Set(Array.isArray(saved) ? saved : []); }   // the columns left switched off last time
       if (!F.overview) {
         $("#f-offline").hidden = $("#f-onboard").hidden = $("#f-main").hidden = true;
         $("#f-loading").hidden = false;
