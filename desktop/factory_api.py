@@ -31,7 +31,7 @@ WEBHOOK_EVENTS = ["issues", "issue_comment", "pull_request", "pull_request_revie
 STACK_CACHE_SECONDS = 300
 MAX_ARTIFACT_BYTES = 600_000
 ACTIVITY_ITEMS = 12        # items whose history feeds a project's Activity tab
-DONE_ON_BOARD = 40         # finished items kept on the board, newest first
+DONE_ON_BOARD = 5          # finished items kept on the board, newest first; "See all" lists the rest
 BACKLOG_CACHE_SECONDS = 20 # the board polls every few seconds; the tracker's API shouldn't be
 
 MAX_RELATED_REPOS = 8
@@ -241,13 +241,31 @@ class FactoryApi:
         items = store.list_items(project_id)
         by_id = {i["item_id"]: i for i in items}
         views = [self._item_view(i, by_id) for i in items]
-        finished = sorted((v for v in views if v["status"] == store.DONE), key=lambda v: v["updated_at"] or 0, reverse=True)
-        keep = {v["item_id"] for v in finished[:DONE_ON_BOARD]}
+        view = self._project_view(project, items)
+        finished = self._finished(view, views)
+        drop = {v["item_id"] for v in finished[DONE_ON_BOARD:]}
         return {
-            "project": self._project_view(project, items),
-            "items": [v for v in views if v["status"] != store.DONE or v["item_id"] in keep],
-            "hidden_done": max(0, len(finished) - DONE_ON_BOARD),
+            "project": view,
+            "items": [v for v in views if v["item_id"] not in drop],
+            "hidden_done": len(drop),
         }
+
+    @staticmethod
+    def _finished(project_view: dict, views: list[dict]) -> list[dict]:
+        """What belongs in the board's Done column, newest first: merged work, and
+        cancelled items unless the tracker lists a backlog (there the issue is back
+        in the Backlog column instead)."""
+        statuses = (store.DONE,) if project_view["has_backlog"] else (store.DONE, store.CANCELLED)
+        return sorted((v for v in views if v["status"] in statuses), key=lambda v: v["updated_at"] or 0, reverse=True)
+
+    @_locked
+    def factory_done(self, project_id: str) -> list[dict]:
+        """Every finished item of a project, newest first: the board's Done column
+        without its cap, for the "See all" view."""
+        self._factory()
+        project = self._factory_project(project_id)
+        views = [self._item_view(i) for i in store.list_items(project_id)]
+        return self._finished(self._project_view(project), views)
 
     @staticmethod
     def _event_view(event: dict) -> dict:

@@ -79,6 +79,45 @@ def test_board_shows_queue_state_and_what_blocks_it(api, tracker):
         api.factory_item("demo", "404")
 
 
+def test_the_board_keeps_the_five_newest_finished_items_and_the_rest_are_listed_in_full(api, tracker, monkeypatch):
+    real = store._iso
+
+    def finish(item_id, day, status=store.DONE, **attrs):
+        store.upsert_item("demo", item_id, {"title": f"Task {item_id}"})
+        monkeypatch.setattr(store, "_iso", lambda ts=None: f"2031-03-{day:02d}T00:00:00Z")
+        assert store.update_unlocked("demo", item_id, (store.READY,), status=status, **attrs)
+        monkeypatch.setattr(store, "_iso", real)
+
+    def on_board():
+        board = api.factory_board("demo")
+        return sorted(i["item_id"] for i in board["items"] if i["status"] != "READY"), board["hidden_done"]
+
+    store.upsert_item("demo", "9", {"title": "Still queued"})
+    for day, item_id in enumerate(("3", "1", "5", "4", "2"), start=1):          # merged in this order, one a day
+        finish(item_id, day, pr_number=40 + int(item_id))
+    assert on_board() == (["1", "2", "3", "4", "5"], 0)                         # five or fewer: all of them, nothing hidden
+    assert [i["item_id"] for i in api.factory_done("demo")] == ["2", "4", "5", "1", "3"]
+
+    finish("7", 6, pr_number=47)
+    finish("6", 7)
+    assert on_board() == (["2", "4", "5", "6", "7"], 2)                         # the five newest; the two oldest are hidden
+    assert "9" in [i["item_id"] for i in api.factory_board("demo")["items"]]    # the other columns are untouched
+    done = api.factory_done("demo")
+    assert [i["item_id"] for i in done] == ["6", "7", "2", "4", "5", "1", "3"]  # every one of them, newest first
+    assert (done[1]["status"], done[1]["pr_number"], done[1]["title"]) == ("DONE", 47, "Task 7") and done[0]["pr_number"] is None
+    assert done[0]["updated_at"] > done[1]["updated_at"] and "body" not in done[0]
+
+    # A cancelled item goes back to the Backlog column when the tracker lists one: it isn't finished work.
+    finish("8", 8, status=store.CANCELLED)
+    assert "8" not in [i["item_id"] for i in api.factory_done("demo")] and api.factory_board("demo")["hidden_done"] == 2
+    # Without a backlog it sits in the Done column, and the cap covers the column as a whole.
+    store.update_project("demo", tracker={"type": "other"})
+    assert on_board() == (["2", "4", "6", "7", "8"], 3)
+    assert [(i["item_id"], i["status"]) for i in api.factory_done("demo")][:2] == [("8", "CANCELLED"), ("6", "DONE")]
+    with pytest.raises(KeyError):
+        api.factory_done("nope")
+
+
 def test_filing_and_steering_items(api, tracker):
     made = api.factory_create_issue("demo", "  Checkout PRD ", "Let people pay.", prd=True)
     issue = tracker.issues[made["item_id"]]

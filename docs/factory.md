@@ -137,6 +137,12 @@ Everything above is also in the desktop app (`cloudagent-desktop`, or
   open issues that haven't been handed to the agents; **Hand to agents** on
   a card queues it. Cards under Working show
   the pipeline step an agent is on, and queued cards say what they wait for.
+- **Done** keeps only the 5 most recently finished items, newest first; the
+  number in its header is the total. When there are more, **See all** at the
+  bottom of the column opens the full list in place of the board: every
+  finished item of the project, newest first, with its pull request, whether
+  it was merged or cancelled, and when. Clicking a row opens the item as a
+  card does; **Back to board** (or the Board tab) returns to the board.
 - Clicking a card opens it beside the board: every phase, the result of each
   check, the reviewer's findings, the run's artifacts (transcript, context
   pack, check output, patch), and a chat about that item. The item's number

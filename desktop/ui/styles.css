@@ -983,6 +983,26 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 .f-pipe i.done { background: var(--accent); }
 .f-pipe i.now { background: var(--accent); animation: glowbar 1.4s ease-in-out infinite; }
 @keyframes glowbar { 50% { opacity: 0.35; } }
+/* The Done column keeps only the newest few; this sits under them and opens the rest. */
+.col-more { flex: none; margin: 6px 8px 10px; justify-content: center; }
+
+/* Done: every finished item, in place of the board */
+.f-done { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.f-done-head { flex: none; display: flex; align-items: center; gap: 12px; padding: 14px 22px 12px; }
+.f-done-head h3 { margin: 0; font: 650 15px var(--display); }
+.f-done-head .n { min-width: 20px; padding: 0 6px; border-radius: 999px; background: var(--bg-active); color: var(--muted); font: 700 11px/18px var(--font); text-align: center; }
+.f-done-list { flex: 1; min-height: 0; overflow-y: auto; padding: 0 22px 30px; }
+.f-done-rows { display: flex; flex-direction: column; border: 1.5px solid var(--line); border-radius: 14px; overflow: hidden; }
+.f-done-row {
+  display: grid; grid-template-columns: 64px minmax(0, 1fr) 84px 92px 52px; align-items: center; gap: 12px;
+  padding: 10px 14px; border: 0; background: var(--panel); text-align: left; font-size: 13px;
+}
+.f-done-row + .f-done-row { border-top: 1.5px solid var(--line); }
+.f-done-row:hover, .f-done-row.active { background: var(--bg-hover); }
+.f-done-row .f-id, .f-done-row .t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.f-done-row .t { font-weight: 600; }
+.f-done-row .pr, .f-done-row .st { display: flex; min-width: 0; font-size: 11.5px; color: var(--muted); }
+.f-done-row .a { color: var(--text-faint); font-size: 12px; text-align: right; white-space: nowrap; }
 
 /* Activity */
 .f-feed { flex: 1; overflow-y: auto; padding: 14px 22px 30px; }
