@@ -1226,10 +1226,10 @@
         ${i.linked_prs?.length ? `<div class="dr-note"><b>This change spans repositories.</b> ${i.linked_prs.map(linkedHtml).join(" ")} ${i.awaiting_approval ? "Their pull requests open together with this one." : "Review and merge them on GitHub together with this one."}</div>` : ""}
         ${i.status === "IN_REVIEW" && i.rework_exhausted ? `<div class="dr-note warn">The factory has reworked this pull request as many times as the project allows. A person should take it from here.</div>` : ""}
         ${facts.length ? `<dl class="dr-facts">${facts.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl>` : ""}
+        ${i.body ? `<section class="dr-section"><h5>Description</h5><div class="dr-desc md">${window.renderMarkdown(i.body)}</div></section>` : ""}
         ${liveHtml(i)}
         ${i.plan?.length ? planHtml(i) : i.plan_detail.length ? `<section class="dr-section"><h5>Sub-tasks</h5><div class="dr-links">${i.plan_detail.map(linkRow).join("")}</div></section>` : ""}
         ${i.deps_detail.length ? `<section class="dr-section"><h5>Depends on</h5><div class="dr-links">${i.deps_detail.map((s) => linkRow({ ...s, status: s.status || "" })).join("")}</div></section>` : ""}
-        ${i.body ? `<section class="dr-section"><h5>Description</h5><div class="dr-desc md">${window.renderMarkdown(i.body)}</div></section>` : ""}
         ${shotCount ? `<section class="dr-section"><h5>Screenshots</h5><button class="chip" data-item-action="review">${ICONS.file}${plural(shotCount, "screenshot")} from the agent’s last run</button></section>` : ""}
         <section class="dr-section"><h5>History</h5><div class="timeline">${timeline || '<div class="muted">Nothing yet.</div>'}</div></section>
         ${artifacts ? `<section class="dr-section"><h5>Run artifacts</h5>${artifacts}</section>` : ""}
