@@ -2043,7 +2043,8 @@
       if (e.key === "Enter" && e.target.id === "f-related-input") { e.preventDefault(); relatedAction("add", e.target); }
     });
     $("#view-factory").addEventListener("submit", (e) => {
-      if (e.target.id === "f-settings-form") { e.preventDefault(); submitProject(e.target); }
+      // Not e.target.id: the form has a field named "id", which is what form.id would give.
+      if (e.target.matches("#f-settings-form")) { e.preventDefault(); submitProject(e.target); }
     });
 
     $("#f-project-form").addEventListener("click", (e) => { const t = e.target.closest("[data-tracker]"); if (t) switchTracker($("#f-project-form"), t.dataset.tracker); });
