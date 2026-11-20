@@ -95,6 +95,30 @@ def test_paused_projects_and_the_global_pause_start_nothing(project, tracker, mo
     assert result["synced"] == 1 and result["started"] == 1
 
 
+def test_a_project_with_no_token_limit_is_never_held_back_by_the_tokens_it_used(project, tracker):
+    from factory.config import DEFAULTS, token_budget
+    assert DEFAULTS["monthly_token_budget"] is None and token_budget(project) is None      # no limit unless one is set
+    sandboxes = Sandboxes()
+    tracker.add(1)
+    sync.sync_project(project)
+    store.add_usage("demo", 2_000_000_000, 500_000_000)
+    assert dispatch.dispatch(_projects(), start=sandboxes) == 1                            # however much was used
+    assert store.get_usage("demo")["input_tokens"] == 2_000_000_000                        # and it is still counted
+
+    tracker.add(2)
+    sync.sync_project(project)
+    store.update_project("demo", monthly_token_budget=1000)                                # a number is enforced as before
+    assert token_budget(store.get_project("demo")) == 1000
+    assert dispatch.dispatch(_projects(), start=sandboxes) == 0
+    for stored in (None, 0):                                                               # no limit, and the old way to write it
+        store.update_project("demo", monthly_token_budget=1000)
+        assert dispatch.dispatch(_projects(), start=sandboxes) == 0
+        store.update_project("demo", monthly_token_budget=stored)
+        assert token_budget(store.get_project("demo")) is None
+    assert dispatch.dispatch(_projects(), start=sandboxes) == 1
+    assert [p["item"]["item_id"] for p in sandboxes.started] == ["1", "2"]
+
+
 def test_dead_agents_are_reaped_then_given_up_on(project, tracker):
     tracker.add(1)
     sync.sync_project(project)

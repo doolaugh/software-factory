@@ -39,7 +39,7 @@ DEFAULTS = {
     "review": True,
     "approve_before_pr": False,      # a person reads the diff and opens the pull request
     "resolve_conflicts": True,       # send a conflicted pull request back to an agent
-    "monthly_token_budget": 0,       # tokens per calendar month (UTC); 0 = no cap. New work waits once it is spent
+    "monthly_token_budget": None,    # tokens per calendar month (UTC); None = no limit. New work waits once it is spent
     "paused": False,
 }
 
@@ -49,3 +49,10 @@ EVENT_TTL_DAYS = 90
 def project_setting(project: dict, key: str):
     value = project.get(key)
     return DEFAULTS[key] if value is None else value
+
+
+def token_budget(project: dict) -> int | None:
+    """The project's monthly token limit, or None when it has no limit. No limit is
+    stored as no value at all; a stored 0 is how "no cap" used to be written and
+    still means that, so there is no such thing as a limit of zero."""
+    return int(project_setting(project, "monthly_token_budget") or 0) or None

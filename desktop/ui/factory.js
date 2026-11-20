@@ -349,10 +349,13 @@
     const u = p.usage;
     if (!u) return "";
     const spent = u.input_tokens + u.output_tokens;
-    if (!spent && !p.monthly_token_budget) return "";
+    const limit = p.monthly_token_budget ?? null;      // null: this project has no monthly limit
+    if (!spent && limit === null) return "";
     const cost = costOf(u, p);
-    const cap = p.monthly_token_budget ? ` of ${fmtTokens(p.monthly_token_budget)}` : "";
-    return `<span class="meta-sep">·</span><span class="${p.over_budget ? "tag-chip over" : ""}" title="${p.over_budget ? "The monthly token budget is spent, so queued work is waiting. Raise it in the Configuration tab, or wait for next month." : `Tokens used by this project's agents in ${u.month} (UTC)`}">${p.over_budget ? "Budget reached: " : ""}${fmtTokens(spent)}${cap} tokens this month${cost ? ` · ≈ ${cost}` : ""}</span>`;
+    const cap = limit === null ? "" : ` of ${fmtTokens(limit)}`;
+    const title = p.over_budget ? "The monthly token budget is spent, so queued work is waiting. Raise it or set it to no limit in the Configuration tab, or wait for next month."
+      : `Tokens used by this project's agents in ${u.month} (UTC)${limit === null ? ". No monthly limit is set, so work never waits because of tokens used" : ""}`;
+    return `<span class="meta-sep">·</span><span class="${p.over_budget ? "tag-chip over" : ""}" title="${title}">${p.over_budget ? "Budget reached: " : ""}${fmtTokens(spent)}${cap} tokens this month${limit === null ? " (no limit)" : ""}${cost ? ` · ≈ ${cost}` : ""}</span>`;
   }
 
   function renderHeader() {
@@ -714,6 +717,7 @@
       <label class="f-toggle"><input type="checkbox" name="${name}" ${on ? "checked" : ""}><div><b>${title}</b><span>${text}</span></div></label>`;
     const num = (name, label, hint) => `
       <label class="field"><span>${label}</span><input name="${name}" type="number" value="${v(name, d[name])}"><small>${hint}</small></label>`;
+    const budget = (p ? p.monthly_token_budget : d.monthly_token_budget) ?? null;      // null: no limit
     return `
       <div class="f-grid">
         <label class="field"><span>Name</span><input name="id" placeholder="web" value="${v("id")}" ${isNew ? "required" : "disabled"} spellcheck="false"></label>
@@ -761,7 +765,10 @@
           ${num("max_review_rounds", "Review rounds", "Reviewer-and-fix loops.")}
           ${num("max_rework_rounds", "Rework rounds", "Times a PR is reworked after review or CI.")}
           ${num("max_tokens", "Token budget", "Model tokens per attempt.")}
-          ${num("monthly_token_budget", "Monthly token budget", "Across all agents, per calendar month (UTC). 0 means no cap. When it is spent, queued work waits.")}
+          <div class="field"><span>Monthly token budget</span>
+            <input name="monthly_token_budget" type="number" value="${esc(budget ?? "")}" placeholder="No limit" aria-label="Monthly token budget">
+            <label class="f-check"><input type="checkbox" name="monthly_token_unlimited" ${budget === null ? "checked" : ""}>No limit</label>
+            <small>Across all agents, per calendar month (UTC). When it is spent, queued work waits. With no limit, work never waits because of tokens used.</small></div>
           ${isNew ? "" : `<label class="field"><span>Input price <em>($ per million tokens)</em></span><input name="price_in" type="number" step="any" min="0" value="${p?.price_in || ""}" placeholder="not set"><small>Optional. With both prices set, token counts also show an estimated cost.</small></label>
           <label class="field"><span>Output price <em>($ per million tokens)</em></span><input name="price_out" type="number" step="any" min="0" value="${p?.price_out || ""}" placeholder="not set"><small>Use your model's Bedrock on-demand rates.</small></label>`}
         </div>
@@ -979,6 +986,13 @@
   async function submitProject(form) {
     const isNew = form.dataset.new === "1";
     const data = { ...readForm(form), new: isNew };
+    const budget = form.elements.monthly_token_budget, unlimited = form.elements.monthly_token_unlimited;
+    if (budget && unlimited && (unlimited.checked || !budget.value.trim())) {      // "No limit" is sent as null, never as 0
+      unlimited.checked = true;
+      budget.value = "";
+      data.monthly_token_budget = null;
+    }
+    delete data.monthly_token_unlimited;
     if (!isNew) { data.id = F.project; data.related_repos = F.related.list.map((r) => ({ url: r.url, note: r.note || "", writable: !!r.writable })); }
     const button = $('button[type="submit"]', form);
     button.disabled = true;
@@ -2063,6 +2077,16 @@
     // The GitHub account picker lives in both project forms (the connect dialog and the Configuration tab).
     document.addEventListener("change", (e) => { if (e.target.name === "github_account") accountChanged(e.target); });
     document.addEventListener("change", (e) => { if (e.target.matches?.("select[data-model-pick]")) modelPicked(e.target); });
+    // "No limit" and the monthly token budget are one setting: ticking the box empties the number, typing a number unticks it.
+    document.addEventListener("change", (e) => {
+      const number = e.target.name === "monthly_token_unlimited" && e.target.form?.elements.monthly_token_budget;
+      if (!number) return;
+      if (e.target.checked) number.value = ""; else number.focus();
+    });
+    document.addEventListener("input", (e) => {
+      const box = e.target.name === "monthly_token_budget" && e.target.form?.elements.monthly_token_unlimited;
+      if (box) box.checked = !e.target.value;
+    });
     document.addEventListener("click", (e) => { const b = e.target.closest("[data-account]"); if (b) accountAction(b.dataset.account, b); });
     document.addEventListener("keydown", (e) => {   // Enter in the token box adds the account; it must not submit the form
       if (e.key === "Enter" && e.target.id === "f-account-token") { e.preventDefault(); accountAction("add", $('[data-account="add"]', e.target.closest("form"))); }

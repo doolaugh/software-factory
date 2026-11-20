@@ -199,7 +199,9 @@ Everything above is also in the desktop app (`cloudagent-desktop`, or
 - **Spend**: the project header shows the tokens its agents used this
   calendar month (UTC). Set **Monthly token budget** in Configuration (under
   Checks and limits) and queued work waits once it is spent; agents
-  already running finish. Enter your model's input and output prices there
+  already running finish. Tick **No limit** (the default, stored as no
+  `monthly_token_budget` at all) and work never waits because of the tokens
+  used; they are still counted and shown. Enter your model's input and output prices there
   and token counts also show an estimated cost. The estimate uses the prices
   you typed, not your AWS bill.
 
@@ -441,6 +443,7 @@ Per project, all adjustable in its config (`factory/config.py:DEFAULTS`):
 | `max_review_rounds` | 2 | reviewer-and-fix rounds |
 | `max_rework_rounds` | 3 | times a PR is automatically reworked after review or CI |
 | `max_tokens` | 4,000,000 | model tokens per attempt |
+| `monthly_token_budget` | no limit | model tokens per calendar month, across all of the project's agents |
 
 - **Who can start an agent.** Only issues carrying the trigger label are
   picked up, and only people with triage rights can label. Treat the label

@@ -20,7 +20,7 @@ import boto3
 from botocore.config import Config
 
 from . import board, metrics, store, sync, trackers
-from .config import REGION, project_setting
+from .config import REGION, project_setting, token_budget
 
 # Never retry an invocation: a retry would start the same task twice.
 _RUNTIME_CONFIG = Config(connect_timeout=10, read_timeout=120, retries={"total_max_attempts": 1})
@@ -152,8 +152,8 @@ def dispatch(projects: dict, start=None, deadline: float | None = None) -> int:
             continue
         if not _deps_done(project, item, deps_cache):
             continue
-        budget = int(project_setting(project, "monthly_token_budget") or 0)
-        if budget:
+        budget = token_budget(project)
+        if budget is not None:        # None is "no limit": the tokens a project has used never hold its work back
             if pid not in spent:
                 usage = store.get_usage(pid)
                 spent[pid] = usage["input_tokens"] + usage["output_tokens"]

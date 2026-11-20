@@ -459,6 +459,45 @@ def test_instructions_prices_and_a_monthly_budget_are_saved_and_enforced(api, tr
     assert dispatch.dispatch({"demo": store.get_project("demo")}, start=start) == 1
 
 
+def test_a_monthly_budget_can_be_set_to_no_limit_and_back(api, tracker):
+    from factory import dispatch
+    form = {"id": "demo", "repo_url": "https://github.com/acme/demo", "tracker_type": "github"}
+    assert api.factory_overview()["defaults"]["monthly_token_budget"] is None      # a new project starts with no limit
+    assert api.factory_save_project(form)["project"]["monthly_token_budget"] is None
+    assert api.factory_save_project({**form, "monthly_token_budget": "1000"})["project"]["monthly_token_budget"] == 1000
+    assert api.factory_save_project(form)["project"]["monthly_token_budget"] == 1000   # not in the form: left as it was
+    with pytest.raises(ValueError, match="between 1 and .* empty for no limit"):   # zero is not a way to say "no limit"
+        api.factory_save_project({**form, "monthly_token_budget": "0"})
+    with pytest.raises(ValueError, match="must be a number"):
+        api.factory_save_project({**form, "monthly_token_budget": "unlimited"})
+    assert store.get_project("demo")["monthly_token_budget"] == 1000               # a refused form changes nothing
+
+    api.factory_create_issue("demo", "One")
+    store.add_usage("demo", 5_000_000, 1_000_000)
+    started = []
+    start = lambda session, payload: started.append(payload["item"]["item_id"])  # noqa: E731
+    assert api.factory_board("demo")["project"]["over_budget"] is True
+    assert dispatch.dispatch({"demo": store.get_project("demo")}, start=start) == 0
+
+    for no_limit in (None, ""):                                                    # what the form sends for "No limit"
+        api.factory_save_project({**form, "monthly_token_budget": "1000"})
+        saved = api.factory_save_project({**form, "monthly_token_budget": no_limit})["project"]
+        assert saved["monthly_token_budget"] is None
+        assert "monthly_token_budget" not in store.get_project("demo")             # saved as no value, and read back that way
+    view = api.factory_board("demo")["project"]
+    assert view["monthly_token_budget"] is None and view["over_budget"] is False
+    assert view["usage"]["input_tokens"] == 5_000_000 and view["usage"]["output_tokens"] == 1_000_000   # still counted
+    overview = next(p for p in api.factory_overview()["projects"] if p["id"] == "demo")
+    assert overview["monthly_token_budget"] is None and overview["over_budget"] is False
+    assert dispatch.dispatch({"demo": store.get_project("demo")}, start=start) == 1 and len(started) == 1
+
+    store.update_project("demo", monthly_token_budget=0)          # how "no cap" was stored before: reads as no limit
+    view = api.factory_board("demo")["project"]
+    assert view["monthly_token_budget"] is None and view["over_budget"] is False
+    assert api.factory_save_project({**form, "monthly_token_budget": 2000})["project"]["monthly_token_budget"] == 2000
+    assert api.factory_board("demo")["project"]["over_budget"] is True
+
+
 def test_merge_all_queues_every_open_pull_request_and_can_be_stopped(api, tracker, monkeypatch):
     calls = []
     monkeypatch.setattr(sync, "merge_queue", lambda project: calls.append(project["id"]) or {"merged": [], "fixing": [], "waiting": [], "stopped": []})

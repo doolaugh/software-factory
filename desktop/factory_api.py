@@ -23,7 +23,7 @@ import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
 from factory import board, config, http, secrets, store, sync, trackers
-from factory.config import DEFAULTS, project_setting
+from factory.config import DEFAULTS, project_setting, token_budget
 from factory.trackers.github import API as GITHUB_API
 from factory.trackers.github import GitHub, repo_from_url
 
@@ -46,8 +46,10 @@ _REPO_NAME = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
 _LIMITS = {
     "max_agents": (1, 20), "max_attempts": (1, 10), "max_fix_iterations": (0, 20), "max_review_rounds": (0, 10),
     "max_rework_rounds": (0, 10), "max_tokens": (100_000, 50_000_000),
-    "monthly_token_budget": (0, 10_000_000_000),
+    "monthly_token_budget": (1, 10_000_000_000),
 }
+# Limits that can also be switched off: the form sends null (or leaves the field empty) for "no limit".
+_OPTIONAL_LIMITS = ("monthly_token_budget",)
 MAX_INSTRUCTIONS = 8000
 MAX_IMAGE_BYTES = 4_000_000
 REVIEW_FILES = 300          # GitHub lists at most this many files of a pull request
@@ -146,13 +148,14 @@ class FactoryApi:
             **{key: project_setting(project, key) for key in (
                 "base_branch", "trigger_label", "prd_label", "auto_approve_plans", "review", "approve_before_pr",
                 "resolve_conflicts", "paused", *_LIMITS)},
+            "monthly_token_budget": token_budget(project),      # None: no limit
         }
         if items is not None:
             view["counts"] = {status: sum(1 for i in items if i["status"] == status) for status in store.ALL_STATUSES}
             view["busy"] = store.busy_slots(project["id"])
             view["usage"] = store.get_usage(project["id"])
             spent = view["usage"]["input_tokens"] + view["usage"]["output_tokens"]
-            view["over_budget"] = bool(view["monthly_token_budget"]) and spent >= view["monthly_token_budget"]
+            view["over_budget"] = view["monthly_token_budget"] is not None and spent >= view["monthly_token_budget"]
         return view
 
     @staticmethod
@@ -575,14 +578,18 @@ class FactoryApi:
             project["related_repos"] = self._related_repos(form.get("related_repos"), repo, existing.get("related_repos") or [], project)
         for key, (low, high) in _LIMITS.items():
             raw = form.get(key)
+            optional = key in _OPTIONAL_LIMITS
             if raw in (None, ""):
+                if optional and key in form:      # asked for by name: no limit. Absent: keep what the project has
+                    project[key] = None
                 continue
+            or_none = ", or left empty for no limit" if optional else ""
             try:
                 value = int(raw)
             except (TypeError, ValueError):
-                raise ValueError(f"{key.replace('_', ' ')} must be a number.") from None
+                raise ValueError(f"{key.replace('_', ' ')} must be a number{or_none}.") from None
             if not low <= value <= high:
-                raise ValueError(f"{key.replace('_', ' ')} must be between {low:,} and {high:,}.")
+                raise ValueError(f"{key.replace('_', ' ')} must be between {low:,} and {high:,}{or_none}.")
             project[key] = value
         if "instructions" in form:
             project["instructions"] = text("instructions")[:MAX_INSTRUCTIONS] or None

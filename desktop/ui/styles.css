@@ -1040,6 +1040,8 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 .field textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 .field textarea.code, .field input.code { font-family: var(--mono); font-size: 12.5px; }
 .field input:disabled { opacity: 0.6; }
+.f-check { display: flex; align-items: center; gap: 6px; font-size: 12.5px; cursor: pointer; }
+.field .f-check input { height: auto; padding: 0; accent-color: var(--accent); }
 .f-toggle { display: flex; align-items: flex-start; gap: 10px; cursor: pointer; font-size: 13px; }
 .f-toggle input { margin-top: 3px; accent-color: var(--accent); }
 .f-toggle b { display: block; font-weight: 650; }
