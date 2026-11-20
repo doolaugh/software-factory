@@ -1044,15 +1044,28 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 .f-artifact-body .hunk { color: var(--accent-ink); font-weight: 700; }
 
 /* Item drawer */
+.view-factory { --drawer-min: 300px; --board-min: 260px; }   /* how far the drawer can be dragged: its own floor, and what the board keeps */
 .f-drawer {
-  /* Sits beside the board, which narrows to make room, instead of covering it. */
-  flex: 0 0 clamp(340px, 38%, 500px); min-width: 0; margin: 12px 12px 12px 0;
+  /* Sits beside the board, which narrows to make room, instead of covering it. --drawer-w is the width the
+     user dragged it to (factory.js); the outer clamp keeps both panels usable when the window shrinks. */
+  flex: 0 0 clamp(var(--drawer-min), var(--drawer-w, clamp(340px, 38%, 500px)), max(var(--drawer-min), 100% - var(--board-min) - 24px));
+  min-width: 0; margin: 12px 12px 12px 0;
   display: flex; flex-direction: column; overflow: hidden;
   border: 1.5px solid var(--border-strong); border-radius: 20px; background: var(--panel);
   box-shadow: 0 4px 0 var(--line), var(--shadow-lg);
   animation: slide-in 0.28s cubic-bezier(0.2, 0.8, 0.2, 1) both;
 }
 @keyframes slide-in { from { opacity: 0; transform: translateX(28px); } }
+/* The drawer's left edge: a grab strip in the gap between the board and the drawer. */
+.f-resizer { display: none; position: relative; z-index: 1; flex: none; width: 12px; margin: 12px 0 12px -12px; border-radius: 6px; cursor: col-resize; touch-action: none; outline: 0; }
+.has-drawer > .f-resizer { display: block; }
+.f-resizer::after {
+  content: ""; position: absolute; top: 50%; left: 50%; width: 4px; height: 44px; margin: -22px 0 0 -2px; border-radius: 2px;
+  background: var(--border-strong); transition: height 0.15s, margin-top 0.15s, background 0.15s;
+}
+.f-resizer:hover::after, .f-resizer:focus-visible::after, .resizing > .f-resizer::after { height: 72px; margin-top: -36px; background: var(--accent); }
+.resizing { cursor: col-resize; }
+.resizing .f-main, .resizing .f-drawer { pointer-events: none; }   /* nothing under the pointer reacts mid-drag */
 .dr-head { padding: 16px 18px 14px; border-bottom: 1.5px solid var(--line); background: var(--paper); }
 .dr-top { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
 .dr-head h3 { margin: 0 0 10px; font: 700 18px/1.25 var(--display); letter-spacing: -0.01em; user-select: text; -webkit-user-select: text; }
@@ -1211,6 +1224,9 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 .has-drawer .f-main .band-scene, .has-drawer .f-main .tab kbd, .has-drawer .f-main .f-actions kbd { display: none; }
 .has-drawer .f-main .tabs { flex-wrap: wrap; row-gap: 8px; }
 .has-drawer .f-main .session-meta { flex-wrap: wrap; row-gap: 4px; }
+/* Beside a wide drawer the "describe a task" box is too tight for one row: its buttons drop below the text. */
+.has-drawer .f-describe { flex-wrap: wrap; justify-content: flex-end; row-gap: 6px; }
+.has-drawer .f-describe textarea { flex-basis: 180px; }
 
 /* ---------- Board: describe a task ---------- */
 .f-describe { flex: none; display: flex; align-items: flex-end; gap: 10px; margin: 14px 16px 0; padding: 8px 8px 8px 14px; border: 2px solid var(--line); border-radius: 16px; background: var(--panel); box-shadow: 0 3px 0 var(--line); transition: border-color 0.15s, box-shadow 0.15s; }
@@ -1282,7 +1298,7 @@ body.side-collapsed .sidebar-footer .side-toggle { order: -1; }
 @media (prefers-reduced-motion: reduce) { #app { transition: none; } }
 
 /* ---- quiet ways to drop an item, beside the panel's tabs ---- */
-.dr-tabs { display: flex; align-items: center; }
+.dr-tabs { display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; row-gap: 4px; }   /* in a narrow drawer the quiet buttons drop to a second row */
 .dr-actions { align-items: center; }
 .dr-quiet { padding: 4px 8px; border: 0; border-radius: 8px; background: transparent; color: var(--muted); font: 600 12.5px var(--font); cursor: pointer; white-space: nowrap; }
 .dr-quiet:hover { background: var(--bg-hover); color: var(--ink); }

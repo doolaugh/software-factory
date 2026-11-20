@@ -41,6 +41,8 @@
     planPick: null,        // { key, ids:Set }: proposed sub-tasks ticked for release
     needSeen: null,        // keys of "needs you" entries already announced
     shots: {},             // screenshot key -> data URL
+    drawerWidth: undefined, // px the drawer was dragged to; null is the default width, undefined is "not read from the saved preferences yet"
+    drawerSave: null,      // timer: the dragged width is saved once it settles
   };
   // The review screen: one item's diff, your comments on its lines, and what to do with it.
   const R = { pid: null, id: null, item: null, data: null, files: [], comments: [], draft: null, confirmMerge: false, busy: false };
@@ -1101,6 +1103,70 @@
     return true;
   }
 
+  // The drawer's left edge drags. The chosen width lives in --drawer-w on the view, where styles.css
+  // clamps it again, so a width picked in a wide window can't crowd the board out of a narrow one.
+  /** The narrowest and widest the drawer may be in this window, in px: the limits styles.css sets. */
+  function drawerBounds() {
+    const view = $("#view-factory"), css = getComputedStyle(view);
+    const px = (name) => parseFloat(css.getPropertyValue(name)) || 0;
+    const min = px("--drawer-min");
+    return { min, max: Math.max(min, view.clientWidth - px("--board-min") - 24) };   // 24: the margins around the two panels
+  }
+
+  /** Tell assistive tech where the edge is; called when it takes focus and after every move. */
+  function describeResizer() {
+    const handle = $("#f-resizer"), { min, max } = drawerBounds();
+    handle.setAttribute("aria-valuemin", Math.round(min));
+    handle.setAttribute("aria-valuemax", Math.round(max));
+    handle.setAttribute("aria-valuenow", Math.round($("#f-drawer").getBoundingClientRect().width));
+  }
+
+  /** Use `width` px for the drawer (anything that isn't a positive number: the default width). */
+  function setDrawerWidth(width) {
+    F.drawerWidth = width > 0 ? Math.round(width) : null;
+    const style = $("#view-factory").style;
+    if (F.drawerWidth) style.setProperty("--drawer-w", `${F.drawerWidth}px`);
+    else style.removeProperty("--drawer-w");
+  }
+
+  /** The user moved the edge (or reset it with null): apply it within the limits and remember it across launches. */
+  function resizeDrawer(width) {
+    const { min, max } = drawerBounds();
+    setDrawerWidth(width === null ? null : Math.min(max, Math.max(min, width)));
+    describeResizer();
+    clearTimeout(F.drawerSave);
+    F.drawerSave = setTimeout(() => api().save_ui_pref("drawer_width", F.drawerWidth).catch(() => { /* not critical */ }), 400);
+  }
+
+  function wireResizer() {
+    const handle = $("#f-resizer"), view = $("#view-factory");
+    const width = () => $("#f-drawer").getBoundingClientRect().width;
+    let drag = null;   // { x, width, moved }: where the pointer went down and how wide the drawer was then
+    handle.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();   // a drag across the panels must not select their text
+      drag = { x: e.clientX, width: width() };
+      handle.setPointerCapture(e.pointerId);
+      view.classList.add("resizing");
+    });
+    handle.addEventListener("pointermove", (e) => {
+      if (!drag || (!drag.moved && e.clientX === drag.x)) return;   // a plain click (or the first half of a double-click) changes nothing
+      drag.moved = true;
+      resizeDrawer(drag.width + drag.x - e.clientX);   // the drawer is on the right: dragging left widens it
+    });
+    const end = () => { drag = null; view.classList.remove("resizing"); };
+    handle.addEventListener("pointerup", end);
+    handle.addEventListener("pointercancel", end);
+    handle.addEventListener("dblclick", () => resizeDrawer(null));
+    handle.addEventListener("focus", describeResizer);
+    handle.addEventListener("keydown", (e) => {
+      const dir = { ArrowLeft: 1, ArrowRight: -1 }[e.key];
+      if (!dir || e.metaKey || e.ctrlKey || e.altKey) return;
+      e.preventDefault();
+      resizeDrawer(width() + dir * (e.shiftKey ? 64 : 16));
+    });
+  }
+
   function stepperHtml(i) {
     const steps = i.kind === "prd" ? PRD_STEPS : TASK_STEPS;
     const working = i.status === "CLAIMED" || i.status === "RUNNING";
@@ -1963,12 +2029,14 @@
     $("#f-fix-form").onsubmit = submitFix;
     $("#f-fix-text").addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) submitFix(e); });
     document.addEventListener("visibilitychange", () => { if (F.active && !document.hidden) refresh(); });
+    wireResizer();
   }
 
   window.Factory = {
     /** The sidebar switched to Factory. */
     async enter() {
       F.active = true;
+      if (F.drawerWidth === undefined) setDrawerWidth(Number(window.CA.S.settings?.ui?.drawer_width));   // the width it was left at last time
       if (!F.overview) {
         $("#f-offline").hidden = $("#f-onboard").hidden = $("#f-main").hidden = true;
         $("#f-loading").hidden = false;
