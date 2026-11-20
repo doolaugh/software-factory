@@ -82,7 +82,7 @@ class LinearTracker(Tracker):
                 return issues
             after = page["pageInfo"]["endCursor"]
 
-    def list_backlog(self, label: str, limit: int = 100) -> list[Issue] | None:
+    def list_backlog(self, label: str, limit: int | None = 100) -> list[Issue] | None:
         query = ("query($team: String!, $after: String) { issues(first: 100, after: $after, orderBy: createdAt, filter: {"
                  'team: {key: {eq: $team}}, state: {type: {nin: ["completed", "canceled"]}}}) '
                  f"{{ nodes {{ {_ISSUE} }} pageInfo {{ hasNextPage endCursor }} }} }}")
@@ -91,7 +91,7 @@ class LinearTracker(Tracker):
             page = self._gql(query, {"team": self.team_key, "after": after})["issues"]
             seen += len(page["nodes"])
             issues.extend(i for i in (self._issue(raw) for raw in page["nodes"]) if label not in i.labels)
-            if not page["pageInfo"]["hasNextPage"] or len(issues) >= limit or seen >= limit * 3:
+            if not page["pageInfo"]["hasNextPage"] or (limit is not None and (len(issues) >= limit or seen >= limit * 3)):
                 return issues[:limit]
             after = page["pageInfo"]["endCursor"]
 

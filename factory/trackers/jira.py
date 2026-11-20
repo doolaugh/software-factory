@@ -80,22 +80,22 @@ class JiraTracker(Tracker):
             priority=priority if priority is not None else priority_from_labels(labels),
         )
 
-    def _search(self, jql: str, limit: int = 1000) -> list[Issue]:
+    def _search(self, jql: str, limit: int | None = 1000) -> list[Issue]:
         issues, token = [], None
         while True:
-            body = {"jql": jql, "fields": _FIELDS, "maxResults": min(100, limit)}
+            body = {"jql": jql, "fields": _FIELDS, "maxResults": min(100, limit or 100)}
             if token:
                 body["nextPageToken"] = token
             page = self._call("POST", "/search/jql", body) or {}
             issues.extend(self._issue(raw) for raw in page.get("issues", []))
             token = page.get("nextPageToken")
-            if not token or len(issues) >= limit:
+            if not token or (limit is not None and len(issues) >= limit):
                 return issues[:limit]
 
     def list_issues(self, label: str) -> list[Issue]:
         return self._search(f'project = "{self.key}" AND labels = "{label}" AND statusCategory != Done ORDER BY created ASC')
 
-    def list_backlog(self, label: str, limit: int = 100) -> list[Issue] | None:
+    def list_backlog(self, label: str, limit: int | None = 100) -> list[Issue] | None:
         # "labels != x" alone drops issues that have no labels at all, hence the EMPTY clause.
         return self._search(f'project = "{self.key}" AND statusCategory != Done AND (labels is EMPTY OR labels != "{label}") '
                             "ORDER BY created DESC", limit)

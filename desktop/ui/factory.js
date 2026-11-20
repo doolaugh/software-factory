@@ -15,10 +15,12 @@
     project: null,         // selected project id, or null for the overview
     tab: "board",
     board: null,           // factory_board(project)
-    done: null,            // factory_done(project): every finished item, for the "See all" view
+    all: null,             // key of the column whose "See all" view is open (the "all" tab): "backlog" or one of COLUMNS
+    done: null,            // factory_done(project): every finished item, for the Done column's "See all" view
     queueAt: 0,            // when the merge queue was last given a pass from here
     activity: null,
     backlog: null,         // factory_backlog(project): open issues not yet handed to agents
+    backlogWhole: false,   // F.backlog is every such issue (the Backlog's "See all" view asked), not just what the column loads
     repoMode: "existing",  // connect form: use an existing GitHub repo, or create one
     owners: null,          // factory_github_owners(), for the "create a repo" form
     accounts: null,        // factory_github_accounts(): the GitHub accounts a project can be connected through
@@ -143,7 +145,7 @@
     if (F.project !== id) return;
     noticeTransitions(id, board.items);
     F.board = board;
-    if (F.tab === "board") renderBoard();
+    renderColumns();
   }
 
   async function loadDone() {
@@ -153,7 +155,7 @@
     try { done = await api().factory_done(id); } catch { return; }
     if (F.project !== id) return;
     F.done = done;
-    if (F.tab === "done") renderDone();
+    if (F.tab === "all") renderAll();
   }
 
   async function loadActivity() {
@@ -166,13 +168,30 @@
   async function loadBacklog(force = false) {
     if (!F.project) return;
     const id = F.project;
-    let failed = false;
-    try { F.backlog = await api().factory_backlog(id, force); } catch { failed = true; }
-    if (F.project !== id) return;
+    // The column loads the newest issues the tracker lists; the Backlog's "See all" view asks for every one.
+    const whole = seeingAll("backlog");
+    let backlog = null;
+    try { backlog = await api().factory_backlog(id, force, whole); } catch { /* keep showing what we had */ }
+    if (F.project !== id || whole !== seeingAll("backlog")) return;   // answered for a view that has been left
     F.backlogSettled = true;
-    if (failed && F.backlog) return;   // keep showing what we had
-    if (F.tab === "board") renderBoard();
+    if (!backlog && F.backlog) return;
+    F.backlog = backlog;
+    F.backlogWhole = !!backlog && whole;
+    renderColumns();
     if (F.backlogItem) renderBacklogDrawer();
+  }
+
+  /** Is the "See all" view open (on this column)? */
+  function seeingAll(key) {
+    return F.tab === "all" && (!key || F.all === key);
+  }
+
+  /** Reload what the open "See all" view lists. Only Done and the Backlog are cut short on the
+   *  board; every other column's items all come with it. */
+  function loadAll(force = false) {
+    if (F.all === "done") return loadDone();
+    if (F.all === "backlog") return loadBacklog(force);
+    return loadBoard();
   }
 
   /** A macOS notification when something new starts waiting for the person. */
@@ -236,7 +255,7 @@
     await runMergeQueue();
     const jobs = [];
     if (F.project && F.tab === "board") jobs.push(loadBoard(), loadBacklog());
-    if (F.project && F.tab === "done") jobs.push(loadDone());
+    if (F.project && F.tab === "all") jobs.push(loadAll());
     if (F.project && F.tab === "activity") jobs.push(loadActivity());
     if (F.item) jobs.push(loadItem());
     await Promise.all(jobs);
@@ -384,7 +403,7 @@
       <span class="meta-sep">·</span>
       <span class="tag-chip">${esc(TRACKER_LABEL[p.tracker_type] || p.tracker_type)} · label “${esc(p.trigger_label)}”</span>
       <span class="meta-sep">·</span>${slotsHtml(p)}${usageHtml(p)}`, "meta");
-    const tab = (key, label, n) => `<button role="tab" class="tab" data-ftab="${key}" aria-selected="${F.tab === key || (key === "board" && F.tab === "done")}">${label} <kbd>⌘${n}</kbd></button>`;
+    const tab = (key, label, n) => `<button role="tab" class="tab" data-ftab="${key}" aria-selected="${F.tab === key || (key === "board" && F.tab === "all")}">${label} <kbd>⌘${n}</kbd></button>`;
     paint($("#f-tabs"), `
       ${tab("board", "Board", 1)}${tab("assistant", "Assistant", 2)}${tab("activity", "Activity", 3)}${tab("settings", "Configuration", 4)}
       <span class="spacer"></span>
@@ -496,9 +515,32 @@
     return n > 1 ? `<button class="btn btn-secondary btn-sm col-act" data-merge-all title="Merge all ${n} pull requests; conflicts are resolved by an agent">Merge all</button>` : "";
   }
 
+  /** Repaint the board, or the "See all" view of one of its columns, whichever is showing. */
+  function renderColumns() {
+    if (F.tab === "board") renderBoard();
+    else if (F.tab === "all") renderAll();
+  }
+
+  /** The items the board has for a column, in the column's order. */
+  function columnItems(c) {
+    const p = project();
+    const order = { CLAIMED: 0, RUNNING: 0 };
+    // A cancelled item whose issue is back in the Backlog column is shown there, not twice.
+    const inBacklog = new Set(F.backlog?.supported ? F.backlog.issues.map((i) => i.id) : []);
+    const items = F.board.items.filter((i) => c.statuses.includes(i.status) && !(i.status === "CANCELLED" && (inBacklog.has(i.item_id) || p.has_backlog)));
+    if (c.key === "queued") items.sort((x, y) => (x.blocked_by.length - y.blocked_by.length) || (x.priority ?? 5) - (y.priority ?? 5) || (x.created_at || 0) - (y.created_at || 0));
+    else if (c.key === "working") items.sort((x, y) => (order[x.status] - order[y.status]) || (x.claimed_at || 0) - (y.claimed_at || 0));
+    else items.sort((x, y) => (y.updated_at || 0) - (x.updated_at || 0));
+    return items;
+  }
+
+  /** The button at the foot of every column that opens all of the column's items as a list. */
+  function seeAllHtml(key, title, total = 0) {
+    return `<button class="btn btn-secondary btn-sm col-more" data-see-all="${key}" title="Every item in ${title}, as a list">See all${total ? ` ${total}` : ""}</button>`;
+  }
+
   function renderBoard() {
     const b = F.board;
-    const p = project();
     const shell = $("#f-body");
     if (!$("#f-board", shell)) {   // built once per visit, so typing in the box survives board refreshes
       shell.innerHTML = `
@@ -521,29 +563,22 @@
     if (!b) { paint(body, `<div class="loading"><span class="spinner"></span>Loading the board…</div>`, "board"); return; }
     const known = F.boardKnown || new Set();
     const first = !F.boardKnown;
-    const order = { CLAIMED: 0, RUNNING: 0 };
-    // A cancelled item whose issue is back in the Backlog column is shown there, not twice.
-    const inBacklog = new Set(F.backlog?.supported ? F.backlog.issues.map((i) => i.id) : []);
     // Every column the board has right now gets a toggle, whether it is switched off or not.
     const hidden = F.hiddenCols || new Set();
     const present = [];
     const backlog = backlogColumnHtml();
     if (backlog) present.push(["backlog", "Backlog"]);
     const cols = (hidden.has("backlog") ? "" : backlog) + COLUMNS.map((c) => {
-      let items = b.items.filter((i) => c.statuses.includes(i.status) && !(i.status === "CANCELLED" && (inBacklog.has(i.item_id) || p.has_backlog)));
+      const items = columnItems(c);
       if (c.optional && !items.length) return "";
       present.push([c.key, c.title]);
       if (hidden.has(c.key)) return "";
-      if (c.key === "queued") items.sort((x, y) => (x.blocked_by.length - y.blocked_by.length) || (x.priority ?? 5) - (y.priority ?? 5) || (x.created_at || 0) - (y.created_at || 0));
-      else if (c.key === "working") items.sort((x, y) => (order[x.status] - order[y.status]) || (x.claimed_at || 0) - (y.claimed_at || 0));
-      else items.sort((x, y) => (y.updated_at || 0) - (x.updated_at || 0));
       // The Done column holds only the newest few (factory_board caps it); the rest are behind "See all".
       const total = items.length + (c.key === "done" ? b.hidden_done || 0 : 0);
-      const more = c.key === "done" && b.hidden_done ? `<button class="btn btn-secondary btn-sm col-more" data-ftab="done" title="Every finished item in this project">See all ${total}</button>` : "";
       return `
         <section class="col c-${c.key}">
           <div class="col-head"><span class="mark"></span>${c.title}<span class="n">${total}</span>${c.key === "review" ? mergeAllHtml(b.items) : ""}</div>
-          <div class="col-body">${items.map((i) => cardHtml(i, !first && !known.has(`${i.item_id}:${c.key}`))).join("") || `<div class="col-empty">${c.empty}</div>`}</div>${more}
+          <div class="col-body">${items.map((i) => cardHtml(i, !first && !known.has(`${i.item_id}:${c.key}`))).join("") || `<div class="col-empty">${c.empty}</div>`}</div>${seeAllHtml(c.key, c.title, total)}
         </section>`;
     }).join("");
     // Keep each column's scroll position across a re-render.
@@ -567,30 +602,64 @@
     api().save_ui_pref("hidden_columns", [...hidden]).catch(() => { /* not critical */ });
   }
 
-  // ---------------------------------------------------------------- done
-  /** Every finished item of the project, newest first: what the Done column's "See all" opens
-   *  in place of the board. The column itself only holds the newest few. */
-  function renderDone() {
+  // ---------------------------------------------------------------- see all
+  /** What a "See all" row says about where its item stands: the card's chips, cut down to one. */
+  function rowStateHtml(i) {
+    if (i.status === "DONE") return `<span class="f-chip ok">${ICONS.check}merged</span>`;
+    if (i.status === "CANCELLED") return '<span class="f-chip">cancelled</span>';
+    if (i.status === "FAILED") return '<span class="f-chip bad">failed</span>';
+    if (i.status === "PLANNED") return `<span class="f-chip">${plural(i.plan_issues.length, "sub-task")}</span>`;
+    if (i.status === "CLAIMED" || i.status === "RUNNING") return `<span class="f-chip live"><span class="dot running"></span>${esc(PHASE_LABEL[i.phase] || "Starting sandbox")}</span>`;
+    if (i.status === "READY" && i.blocked_by.length) return `<span class="f-chip warn" title="Starts when these merge">${IC.lock}waiting on ${i.blocked_by.map(ref).map(esc).join(", ")}</span>`;
+    if (i.awaiting_approval) return `<span class="f-chip todo" title="Read the diff, then open the pull request">${IC.eye}review the diff</span>`;
+    if (i.conflicted) return `<span class="f-chip warn" title="Its pull request no longer merges cleanly">${i.status === "READY" ? "resolving conflict" : "merge conflict"}</span>`;
+    return `<span class="f-chip">${esc((STATUS_LABEL[i.status] || i.status).toLowerCase())}</span>`;
+  }
+
+  /** Every item of one column as a list, in place of the board: what the column's "See all" opens.
+   *  Done and the Backlog hold only the newest few on the board, so theirs are fetched whole; the
+   *  board already carries every item of the other columns. */
+  function renderAll() {
     const body = $("#f-body");
-    const d = F.done;
+    const col = COLUMNS.find((c) => c.key === F.all);
+    const backlog = F.all === "backlog";
+    const p = project();
+    let rows = null;   // null while what the view lists is still on its way
+    let empty = col?.empty || "Nothing here right now.";
+    if (backlog) {
+      const b = F.backlogWhole ? F.backlog : null;
+      if (b) {
+        rows = b.issues.map((i) => `
+          <button class="f-all-row backlog${i.id === F.backlogItem ? " active" : ""}" data-backlog-card="${esc(i.id)}">
+            <span class="f-id">${esc(ref(i.id))}</span>
+            <span class="t">${esc(i.title || "(untitled)")}</span>
+            <span class="pr">${i.prd ? '<span class="f-kind">PRD</span>' : ""}</span>
+            <span class="st"><span class="f-hand" data-backlog="hand" data-id="${esc(i.id)}" title="${i.prd ? "A planning agent breaks it into sub-tasks" : "Queue it for an agent now"}">${i.prd ? "Plan it" : "Hand to agents"}</span></span>
+          </button>`);
+        empty = b.error ? `Couldn't read the tracker: ${esc(b.error)}` : `No open issues are waiting to be handed to the agents${p ? ` (ones without the “${esc(p.trigger_label)}” label)` : ""}.`;
+      }
+    } else {
+      const items = !col ? [] : col.key === "done" ? F.done : F.board && columnItems(col);
+      if (items) {
+        rows = items.map((i) => `
+          <button class="f-all-row${i.item_id === F.item ? " active" : ""}" data-item="${esc(i.item_id)}">
+            <span class="f-id">${esc(ref(i.item_id))}</span>
+            <span class="t">${esc(i.title || "(untitled)")}</span>
+            <span class="pr">${i.pr_number ? `<span class="f-chip pr">${ICONS.pr}PR #${i.pr_number}</span>` : ""}</span>
+            <span class="st">${rowStateHtml(i)}</span>
+            <span class="a" title="${i.updated_at ? esc(new Date(i.updated_at * 1000).toLocaleString()) : ""}">${timeAgo(i.status === "CLAIMED" || i.status === "RUNNING" ? i.claimed_at : i.updated_at || i.created_at)}</span>
+          </button>`);
+      }
+    }
     const head = `
-      <div class="f-done-head">
+      <div class="f-all-head">
         <button class="btn btn-secondary btn-sm" data-ftab="board">${IC.back}Back to board</button>
-        <h3>Done</h3>${d ? `<span class="n">${d.length}</span>` : ""}
+        <h3>${backlog ? "Backlog" : esc(col?.title || "")}</h3>${rows ? `<span class="n">${rows.length}</span>` : ""}
       </div>`;
-    if (!d) { paint(body, `<div class="f-done">${head}<div class="loading"><span class="spinner"></span>Loading finished items…</div></div>`, "body"); return; }
-    const row = (i) => `
-      <button class="f-done-row${i.item_id === F.item ? " active" : ""}" data-item="${esc(i.item_id)}">
-        <span class="f-id">${esc(ref(i.item_id))}</span>
-        <span class="t">${esc(i.title || "(untitled)")}</span>
-        <span class="pr">${i.pr_number ? `<span class="f-chip pr">${ICONS.pr}PR #${i.pr_number}</span>` : ""}</span>
-        <span class="st">${i.status === "DONE" ? `<span class="f-chip ok">${ICONS.check}merged</span>` : '<span class="f-chip">cancelled</span>'}</span>
-        <span class="a" title="${i.updated_at ? esc(new Date(i.updated_at * 1000).toLocaleString()) : ""}">${timeAgo(i.updated_at)}</span>
-      </button>`;
-    const top = $(".f-done-list", body)?.scrollTop || 0;   // keep the place in the list across a refresh
-    const rows = d.map(row).join("") || '<div class="col-empty">Nothing has finished yet.</div>';
-    if (paint(body, `<div class="f-done">${head}<div class="f-done-list"><div class="f-done-rows">${rows}</div></div></div>`, "body")) {
-      $(".f-done-list", body).scrollTop = top;
+    if (!rows) { paint(body, `<div class="f-all">${head}<div class="loading"><span class="spinner"></span>Loading every item…</div></div>`, "body"); return; }
+    const top = $(".f-all-list", body)?.scrollTop || 0;   // keep the place in the list across a refresh
+    if (paint(body, `<div class="f-all">${head}<div class="f-all-list"><div class="f-all-rows">${rows.join("") || `<div class="col-empty">${empty}</div>`}</div></div></div>`, "body")) {
+      $(".f-all-list", body).scrollTop = top;
     }
   }
 
@@ -616,10 +685,11 @@
       </button>`;
     const empty = b.error ? `Couldn't read the tracker: ${esc(b.error)}`
       : `Issues not yet handed to the agents wait here: ones you save for later, or open on GitHub without the “${esc(p.trigger_label)}” label.`;
+    // No count on its "See all": the column holds the newest issues the tracker lists, which may not be all of them.
     return `
       <section class="col c-backlog">
         <div class="col-head"><span class="mark"></span>Backlog<span class="n">${b.issues.length}</span></div>
-        <div class="col-body">${b.issues.map(card).join("") || `<div class="col-empty">${empty}</div>`}</div>
+        <div class="col-body">${b.issues.map(card).join("") || `<div class="col-empty">${empty}</div>`}</div>${seeAllHtml("backlog", "Backlog")}
       </section>`;
   }
 
@@ -630,7 +700,7 @@
     F.backlogItem = String(id);
     $("#f-drawer").hidden = false;
     $("#view-factory").classList.add("has-drawer");
-    $$(".f-card").forEach((c) => c.classList.toggle("active", c.dataset.backlogCard === F.backlogItem));
+    $$(".f-card, .f-all-row").forEach((c) => c.classList.toggle("active", c.dataset.backlogCard === F.backlogItem));
     renderBacklogDrawer();
   }
 
@@ -672,7 +742,7 @@
       toast(prd || issue.prd ? `${ref(id)} is queued for planning` : `${ref(id)} handed to the agents`, "success");
       F.backlog.issues = F.backlog.issues.filter((i) => i.id !== id);
       if (F.backlogItem === id) closeDrawer();
-      if (F.tab === "board") renderBoard();
+      renderColumns();
       await loadBoard();
       loadOverview();
     });
@@ -1159,7 +1229,7 @@
     $("#f-drawer").hidden = false;
     $("#view-factory").classList.add("has-drawer");   // the board narrows to make room
     paint($("#f-drawer"), `<div class="loading"><span class="spinner"></span>Loading…</div>`, "drawer");
-    $$(".f-card, .f-done-row").forEach((c) => c.classList.toggle("active", c.dataset.item === F.item));
+    $$(".f-card, .f-all-row").forEach((c) => c.classList.toggle("active", c.dataset.item === F.item));
     requestAnimationFrame(() => $(".f-card.active")?.scrollIntoView({ block: "nearest", inline: "nearest" }));
     loadItem();
   }
@@ -1175,7 +1245,7 @@
     setDrawerWidth(null);              // a dragged width lasts while the drawer is open: the next open starts from the default
     delete F.sig.drawer;
     delete F.sig.drawerHead;
-    $$(".f-card.active, .f-done-row.active").forEach((c) => c.classList.remove("active"));
+    $$(".f-card.active, .f-all-row.active").forEach((c) => c.classList.remove("active"));
     return true;
   }
 
@@ -1485,7 +1555,7 @@
       else toast(`Closed ${ref(id)}${r.pr_closed ? ` and pull request #${prNumber}` : ""}`);
       closeDrawer();
       if (F.backlog) F.backlog.issues = F.backlog.issues.filter((x) => x.id !== id);
-      if (F.tab === "board") renderBoard();
+      renderColumns();
       await Promise.all([refresh(), loadBacklog(true)]);
     });
   }
@@ -1861,7 +1931,7 @@
     F.project = id || null;
     F.tab = tab;
     F.board = F.done = F.activity = F.backlog = null;
-    F.backlogSettled = false;
+    F.backlogSettled = F.backlogWhole = false;
     F.boardKnown = null;
     F.settingsFor = null;
     delete F.sig.body;
@@ -1879,7 +1949,7 @@
     if (tab !== "assistant" && !(F.item && F.drawerTab === "chat")) window.Assistant?.hide();
     if (tab === "assistant") { closeDrawer(); window.Assistant?.show(F.project, $("#f-body")); }
     else if (tab === "board") { renderBoard(); loadBoard(); loadBacklog(); }
-    else if (tab === "done") { renderDone(); loadDone(); }   // the board's "See all" view, not a tab of its own
+    else if (tab === "all") { renderAll(); loadAll(); }      // a column's "See all" view (F.all), not a tab of its own
     else if (tab === "activity") { renderActivity(); loadActivity(); }
     else { closeDrawer(); renderSettings(); }
   }
@@ -2003,7 +2073,7 @@
         try {
           const r = await call("factory_sync");
           toast(r.paused ? "The factory is paused, so nothing was started." : `Synced ${plural(r.synced || 0, "project")}, started ${plural(r.started || 0, "agent")}${r.reaped ? `, reassigned ${r.reaped}` : ""}.`, "success");
-          await Promise.all([refresh(), F.tab === "board" ? loadBacklog(true) : null]);
+          await Promise.all([refresh(), F.tab === "board" || seeingAll("backlog") ? loadBacklog(true) : null]);
         } finally { el.disabled = false; }
       });
     }
@@ -2049,6 +2119,8 @@
       if (link) { e.preventDefault(); return void api().open_url(link.href); }
       const tab = e.target.closest("[data-ftab]");
       if (tab) return void setTab(tab.dataset.ftab);
+      const all = e.target.closest("[data-see-all]");
+      if (all) { F.all = all.dataset.seeAll; return void setTab("all"); }
       const action = e.target.closest("[data-f]");
       if (action) return void shellAction(action.dataset.f, action);
       const rel = e.target.closest("[data-related]");
@@ -2068,7 +2140,7 @@
       const proj = e.target.closest(".f-project[data-project]");
       if (proj) return void selectProject(proj.dataset.project);
       // A click on the board's empty space closes the drawer.
-      if ((F.item || F.backlogItem) && !e.target.closest(".f-drawer") && e.target.closest(".board, .f-feed, .f-done")) closeDrawer();
+      if ((F.item || F.backlogItem) && !e.target.closest(".f-drawer") && e.target.closest(".board, .f-feed, .f-all")) closeDrawer();
     });
     $("#view-factory").addEventListener("change", (e) => {
       const w = e.target.dataset?.relatedWrite;

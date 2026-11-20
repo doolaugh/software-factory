@@ -33,10 +33,10 @@ class GitHub:
             "X-GitHub-Api-Version": "2022-11-28",
         })
 
-    def pages(self, path: str, limit: int = 1000, absolute: bool = False) -> list:
-        """Follow `Link: rel="next"` until the listing ends."""
+    def pages(self, path: str, limit: int | None = 1000, absolute: bool = False) -> list:
+        """Follow `Link: rel="next"` until the listing ends, or `limit` results are in (None: no limit)."""
         results, url = [], path
-        while url and len(results) < limit:
+        while url and (limit is None or len(results) < limit):
             page, headers = self.call("GET", url, absolute=absolute)
             results.extend(page or [])
             match = re.search(r'<([^>]+)>;\s*rel="next"', headers.get("Link", "") or headers.get("link", ""))
@@ -113,8 +113,8 @@ class GitHubTracker(Tracker):
         # The issues API also returns pull requests; those aren't work items.
         return [self._issue(r) for r in raw if "pull_request" not in r]
 
-    def list_backlog(self, label: str, limit: int = 100) -> list[Issue] | None:
-        raw = self.api.pages("/issues?state=open&per_page=100&sort=created&direction=desc", limit=limit * 2)
+    def list_backlog(self, label: str, limit: int | None = 100) -> list[Issue] | None:
+        raw = self.api.pages("/issues?state=open&per_page=100&sort=created&direction=desc", limit=limit and limit * 2)
         issues = [self._issue(r) for r in raw if "pull_request" not in r]
         return [i for i in issues if label not in i.labels][:limit]
 

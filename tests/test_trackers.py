@@ -208,3 +208,36 @@ def test_linear_lists_a_backlog_and_closes_by_moving_state(monkeypatch):
     assert sent[-1][1] == {"id": "uuid-2", "i": {"stateId": "canceled-a"}}
     tracker.close_issue("ENG-2", completed=True)
     assert sent[-1][1]["i"] == {"stateId": "completed-a"}
+
+
+def test_a_backlog_is_capped_unless_all_of_it_is_asked_for(monkeypatch):
+    """`limit=None` is what the board's "See all" asks for: every page the tracker has."""
+    # GitHub: two issues a page, the second page behind a Link header.
+    raw = lambda n: {"number": n, "title": f"T{n}", "html_url": f"u/{n}", "state": "open", "labels": []}  # noqa: E731
+    pages = lambda: [([raw(4), raw(3)], {"Link": '<https://api.github.com/next?page=2>; rel="next"'}), ([raw(2), raw(1)], {})]  # noqa: E731
+    tracker, calls = _github(monkeypatch, pages())
+    assert [i.id for i in tracker.list_backlog("factory", limit=1)] == ["4"] and len(calls) == 1
+    tracker, calls = _github(monkeypatch, pages())
+    assert [i.id for i in tracker.list_backlog("factory", limit=None)] == ["4", "3", "2", "1"] and len(calls) == 2
+
+    # Jira: one issue a page, three pages.
+    def jira_page(method, url, headers=None, body=None, timeout=20):
+        n = int(body.get("nextPageToken") or 1)
+        issue = {"key": f"ENG-{n}", "fields": {"summary": "Later", "labels": [], "status": {"statusCategory": {"key": "new"}}}}
+        return {"issues": [issue], **({"nextPageToken": str(n + 1)} if n < 3 else {})}, {}
+
+    monkeypatch.setattr(http, "request", jira_page)
+    tracker = jira.JiraTracker({"tracker": {"base_url": "https://acme.atlassian.net", "project_key": "ENG"}}, {"email": "b", "token": "x"})
+    assert [i.id for i in tracker.list_backlog("factory", limit=2)] == ["ENG-1", "ENG-2"]
+    assert [i.id for i in tracker.list_backlog("factory", limit=None)] == ["ENG-1", "ENG-2", "ENG-3"]
+
+    # Linear: one issue a page, three pages.
+    def linear_page(method, url, headers=None, body=None, timeout=20):
+        n = int(body["variables"]["after"] or 1)
+        node = {"id": f"uuid-{n}", "identifier": f"ENG-{n}", "title": f"T{n}", "state": {"type": "unstarted"}, "labels": {"nodes": []}}
+        return {"data": {"issues": {"nodes": [node], "pageInfo": {"hasNextPage": n < 3, "endCursor": str(n + 1)}}}}, {}
+
+    monkeypatch.setattr(http, "request", linear_page)
+    tracker = linear.LinearTracker({"tracker": {"type": "linear", "team_key": "ENG"}}, {"token": "t"})
+    assert [i.id for i in tracker.list_backlog("factory", limit=2)] == ["ENG-1", "ENG-2"]
+    assert [i.id for i in tracker.list_backlog("factory", limit=None)] == ["ENG-1", "ENG-2", "ENG-3"]

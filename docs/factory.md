@@ -139,12 +139,17 @@ Everything above is also in the desktop app (`cloudagent-desktop`, or
   The row of small switches above the columns has one per column: click a
   column's name to hide it, and again to bring it back. The choice is kept
   across launches and applies to every project's board.
+- **See all** at the bottom of every column opens that column as a list in
+  place of the board: every item in it, one per row, in the column's order,
+  with its pull request, where it stands, and when. Clicking a row opens the
+  item as a card does; **Back to board** (or the Board tab) returns to the
+  board.
 - **Done** keeps only the 5 most recently finished items, newest first; the
-  number in its header is the total. When there are more, **See all** at the
-  bottom of the column opens the full list in place of the board: every
-  finished item of the project, newest first, with its pull request, whether
-  it was merged or cancelled, and when. Clicking a row opens the item as a
-  card does; **Back to board** (or the Board tab) returns to the board.
+  number in its header is the total. Its **See all** lists every finished
+  item of the project, newest first, merged or cancelled.
+- **Backlog** shows the newest open issues the tracker lists (up to 100).
+  Its **See all** reads the whole backlog from the tracker, however long, and
+  each row can be handed to the agents from there.
 - Clicking a card opens it beside the board: every phase, the result of each
   check, the reviewer's findings, the run's artifacts (transcript, context
   pack, check output, patch), and a chat about that item. The item's number

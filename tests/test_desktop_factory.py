@@ -209,6 +209,44 @@ def test_backlog_lists_unlabelled_issues_and_hands_them_off(api, tracker, monkey
         api.factory_hand_off("demo", "999")
 
 
+def test_see_all_gets_the_whole_backlog_not_only_what_the_column_loaded(api, tracker, monkeypatch):
+    asked = []
+
+    def list_backlog(label, limit=3):       # a tracker that lists three issues unless asked for all of them
+        asked.append(limit)
+        return [i for i in tracker.issues.values() if i.open and label not in i.labels][:limit]
+
+    tracker.list_backlog = list_backlog
+    monkeypatch.setattr(FactoryApi, "_factory_backlogs", {})
+    for n in range(1, 6):
+        tracker.add(n, f"Someday {n}", labels=())
+
+    assert [i["id"] for i in api.factory_backlog("demo")["issues"]] == ["1", "2", "3"]              # the board's column
+    assert [i["id"] for i in api.factory_backlog("demo", False, True)["issues"]] == ["1", "2", "3", "4", "5"]
+    assert asked == [3, None]
+    # Each list is cached on its own: neither answers for the other, and neither asks the tracker again.
+    assert len(api.factory_backlog("demo")["issues"]) == 3 and len(api.factory_backlog("demo", full=True)["issues"]) == 5
+    assert asked == [3, None]
+
+    api.factory_hand_off("demo", "5")       # an issue the column never loaded: both lists are read again
+    assert [i["id"] for i in api.factory_backlog("demo", full=True)["issues"]] == ["1", "2", "3", "4"]
+    assert [i["id"] for i in api.factory_backlog("demo")["issues"]] == ["1", "2", "3"]
+    assert asked == [3, None, None, 3]
+    assert len(api.factory_backlog("demo", True, True)["issues"]) == 4 and asked[-1] is None        # refresh skips the cache
+
+
+def test_the_board_caps_no_column_but_done(api, tracker):
+    """"See all" lists the other columns from the board itself, so the board must carry every item of theirs."""
+    for n in range(1, 13):
+        tracker.add(n, f"Task {n}")
+    sync.sync_project(store.get_project("demo"))
+    for n, status in ((1, store.PLANNED), (2, store.IN_REVIEW), (3, store.IN_REVIEW), (4, store.FAILED)):
+        assert store.update_unlocked("demo", str(n), (store.READY,), status=status)
+    board = api.factory_board("demo")
+    assert len(board["items"]) == 12 and board["hidden_done"] == 0
+    assert sum(i["status"] == store.READY for i in board["items"]) == 8
+
+
 def test_backlog_is_unsupported_for_trackers_that_cannot_list(api, monkeypatch):
     monkeypatch.setattr(FactoryApi, "_factory_backlogs", {})
     assert api.factory_backlog("demo") == {"supported": False, "issues": []}

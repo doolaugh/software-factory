@@ -56,9 +56,10 @@ class Tracker:
 
     can_close = False
 
-    def list_backlog(self, label: str, limit: int = 100) -> list[Issue] | None:
+    def list_backlog(self, label: str, limit: int | None = 100) -> list[Issue] | None:
         """Open issues that do NOT carry `label`: work nobody has handed to the
-        agents yet. Optional - None means this tracker can't be browsed."""
+        agents yet, newest first. At most `limit` of them; None is every one.
+        Optional - returning None means this tracker can't be browsed."""
         return None
 
     def ref(self, issue_id: str) -> str:

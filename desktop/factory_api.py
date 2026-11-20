@@ -33,6 +33,7 @@ MAX_ARTIFACT_BYTES = 600_000
 ACTIVITY_ITEMS = 12        # items whose history feeds a project's Activity tab
 DONE_ON_BOARD = 5          # finished items kept on the board, newest first; "See all" lists the rest
 BACKLOG_CACHE_SECONDS = 20 # the board polls every few seconds; the tracker's API shouldn't be
+BACKLOG_ALL_CACHE_SECONDS = 120   # the whole backlog ("See all") can take many requests to the tracker: reread it less often
 
 MAX_RELATED_REPOS = 8
 # Where a repo names the other repos it belongs with.
@@ -87,7 +88,7 @@ def _locked(method):
 class FactoryApi:
     _factory_lock = threading.RLock()
     _factory_stack: tuple[float, str, dict] | None = None   # (expires, cache key, outputs)
-    _factory_backlogs: dict[str, tuple[float, dict]] = {}   # project id -> (expires, backlog)
+    _factory_backlogs: dict[str, dict[bool, tuple[float, dict]]] = {}   # project id -> {the whole backlog?: (expires, backlog)}
 
     # ---- connection --------------------------------------------------------
 
@@ -776,16 +777,20 @@ class FactoryApi:
     # ---- backlog -----------------------------------------------------------
 
     @_locked
-    def factory_backlog(self, project_id: str, refresh: bool = False) -> dict:
+    def factory_backlog(self, project_id: str, refresh: bool = False, full: bool = False) -> dict:
         """Open issues in the project's tracker that haven't been handed to
-        the agents: no trigger label, and not already an item in play."""
+        the agents: no trigger label, and not already an item in play. The
+        board's Backlog column gets the newest ones the tracker lists by
+        default; `full` is every one of them, for the "See all" view."""
         self._factory()
-        cached = FactoryApi._factory_backlogs.get(project_id)
+        full = bool(full)
+        cached = FactoryApi._factory_backlogs.get(project_id, {}).get(full)
         if cached and cached[0] > time.time() and not refresh:
             return cached[1]
         project = self._factory_project(project_id)
         try:
-            issues = trackers.for_project(project).list_backlog(project_setting(project, "trigger_label"))
+            tracker, trigger = trackers.for_project(project), project_setting(project, "trigger_label")
+            issues = tracker.list_backlog(trigger, limit=None) if full else tracker.list_backlog(trigger)
         except Exception as exc:  # noqa: BLE001 - the tab says why instead of the app erroring
             return {"supported": True, "error": str(exc)[:300], "issues": []}
         if issues is None:
@@ -800,7 +805,8 @@ class FactoryApi:
             {"id": i.id, "title": i.title, "url": i.url, "labels": i.labels, "prd": prd_label in i.labels,
              "excerpt": " ".join((i.body or "").split())[:220]}
             for i in issues if i.id not in in_play and not any(label.startswith("factory:") for label in i.labels)]}
-        FactoryApi._factory_backlogs[project_id] = (time.time() + BACKLOG_CACHE_SECONDS, backlog)
+        expires = time.time() + (BACKLOG_ALL_CACHE_SECONDS if full else BACKLOG_CACHE_SECONDS)
+        FactoryApi._factory_backlogs.setdefault(project_id, {})[full] = (expires, backlog)
         return backlog
 
     @staticmethod
