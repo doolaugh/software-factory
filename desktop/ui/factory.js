@@ -65,8 +65,7 @@
   // Columns of the board, left to right.
   const COLUMNS = [
     { key: "plans", title: "Plans", statuses: ["PLANNED"], empty: "", optional: true },
-    // Usually empty (agents start within a minute), so it only shows while something is actually waiting.
-    { key: "queued", title: "Queued", statuses: ["READY"], empty: "", optional: true },
+    { key: "queued", title: "Queued", statuses: ["READY"], empty: "Nothing is waiting for an agent." },
     { key: "working", title: "Working", statuses: ["CLAIMED", "RUNNING"], empty: "No agents at work." },
     { key: "review", title: "In review", statuses: ["IN_REVIEW"], empty: "Finished work waiting for you shows up here." },
     { key: "attention", title: "Needs attention", statuses: ["FAILED"], empty: "", optional: true },   // shows only when something failed

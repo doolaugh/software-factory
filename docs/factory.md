@@ -131,9 +131,8 @@ Everything above is also in the desktop app (`cloudagent-desktop`, or
   permission to create repositories: the `repo` scope on a classic token, or
   Administration write on a fine-grained one that covers all repositories.
 - **Board** shows the whole life of an issue, left to right: Backlog, Queued,
-  Working, In review, Needs attention and Done. Queued and Needs attention appear
-  only while they hold something (agents usually start within a minute, and
-  failures are also listed on Home). Backlog holds the tracker's
+  Working, In review, Needs attention and Done. Needs attention appears
+  only while it holds something (failures are also listed on Home). Backlog holds the tracker's
   open issues that haven't been handed to the agents; **Hand to agents** on
   a card queues it. Cards under Working show
   the pipeline step an agent is on, and queued cards say what they wait for.
