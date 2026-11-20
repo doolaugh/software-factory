@@ -104,6 +104,22 @@ def claude_models(foundation: list[dict], profiles: list[dict], region: str) -> 
     return unique
 
 
+def list_claude_models(region: str) -> list[dict]:
+    """claude_models() for `region`, listed live from Bedrock: what every model picker in
+    the app offers. Raises ClientError or BotoCoreError when Bedrock can't be read."""
+    bedrock = boto3.client("bedrock", region_name=region)
+    foundation = bedrock.list_foundation_models(byProvider="Anthropic")["modelSummaries"]
+    profiles, token = [], None
+    while True:
+        page = bedrock.list_inference_profiles(typeEquals="SYSTEM_DEFINED", maxResults=1000,
+                                               **({"nextToken": token} if token else {}))
+        profiles += page.get("inferenceProfileSummaries", [])
+        token = page.get("nextToken")
+        if not token:
+            break
+    return claude_models(foundation, profiles, region)
+
+
 def model_for_region(region: str) -> str:
     """Bedrock inference profiles are named for a geography; guess the one
     that serves `region`. The wizard verifies it with a real call."""
@@ -281,19 +297,10 @@ class SetupApi:
         region = config.get("region") or "us-west-2"
         current = config.get("model_id") or model_for_region(region)
         try:
-            bedrock = boto3.client("bedrock", region_name=region)
-            foundation = bedrock.list_foundation_models(byProvider="Anthropic")["modelSummaries"]
-            profiles, token = [], None
-            while True:
-                page = bedrock.list_inference_profiles(typeEquals="SYSTEM_DEFINED", maxResults=1000,
-                                                       **({"nextToken": token} if token else {}))
-                profiles += page.get("inferenceProfileSummaries", [])
-                token = page.get("nextToken")
-                if not token:
-                    break
+            models = list_claude_models(region)
         except (ClientError, BotoCoreError) as exc:
             return {"region": region, "current": current, "models": [], "error": _aws_message(exc)[:200]}
-        return {"region": region, "current": current, "models": claude_models(foundation, profiles, region), "error": ""}
+        return {"region": region, "current": current, "models": models, "error": ""}
 
     # ---- requirements ------------------------------------------------------
 

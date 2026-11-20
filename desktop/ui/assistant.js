@@ -31,7 +31,11 @@
     events: [], v: 0, running: false, timer: null,
     open: new Set(),      // expanded tool rows
     answered: new Set(),  // approvals already clicked
-    models: null, suggestions: null,
+    models: null,         // assistant_models(): { models, error }, the list a project's model picker offers
+    model: null,          // the assistant's own model id, "" while it follows the default; null until the chat has opened
+    defaultModel: "",     // what it uses with none chosen: the agents' model
+    customModel: false,   // "Other model id…" chosen: a text box sits next to the list
+    suggestions: null,
     drafts: {},           // chat -> unsent text
   };
   const chatKey = (project = A.project, item = A.item) => `${project}#${item || ""}`;
@@ -136,15 +140,63 @@
     if (ws && A.info) ws.hidden = !A.info.checked_out;
   }
 
+  // ---------------------------------------------------------------- model
+  /** Fill in the model picker: the same list and labels as a project's (modelFieldHtml in factory.js).
+      With `keep`, an id being typed in the "Other model id…" box is left alone. */
+  function renderModel(keep = false) {
+    const box = $("#as-model-box");
+    if (!box || A.model === null) return;
+    const M = A.models;
+    const list = M?.models || [];
+    const selected = A.model;   // "" is the default model
+    const name = (id) => list.find((m) => m.id === id)?.name || id;
+    // A saved id the list doesn't have is shown in the "Other model id…" box, not dropped.
+    const custom = A.customModel || (!!selected && !!M && !list.some((m) => m.id === selected));
+    const option = (value, label) => `<option value="${esc(value)}" ${!custom && value === selected ? "selected" : ""}>${esc(label)}</option>`;
+    $("#as-model").innerHTML = `
+      ${option("", A.defaultModel ? `Default model (${name(A.defaultModel)})` : "Default model")}
+      ${list.map((m) => option(m.id, `${m.name}${m.legacy ? " (legacy)" : ""}${m.scope === "global" ? " · global routing" : ""}`)).join("")}
+      ${!M && selected ? option(selected, selected) : ""}
+      <option value="__other" ${custom ? "selected" : ""}>Other model id…</option>`;
+    const input = $("#as-model-id");
+    if (!keep || input.hidden) input.value = selected;
+    input.hidden = !custom;
+    const note = $("#as-model-note");
+    note.hidden = !M?.error;
+    note.title = M?.error || "";
+    box.hidden = false;
+  }
+
+  /** The list or the "Other model id…" box changed: save the choice, or put the saved one back if it is refused. */
+  async function modelChanged(target) {
+    if (target.id === "as-model" && target.value === "__other") {
+      A.customModel = true;
+      renderModel();
+      return void $("#as-model-id")?.focus();
+    }
+    const value = target.value.trim();
+    A.customModel = false;
+    if (value || target.id === "as-model") {   // an emptied box is not a choice: "Default model" is in the list
+      try {
+        const used = await call("assistant_set_model", value);
+        A.model = value ? used : "";
+        if (A.info) A.info.model_id = used;
+        toast("Model updated", "success");
+      } catch { /* call() has said why */ }
+    }
+    renderModel();
+  }
+
   function skeleton(el) {
     el.innerHTML = `
       <div class="as">
         <div class="as-bar${A.item ? " compact" : ""}">
-          <label class="as-model" title="The Bedrock model that answers, called in your AWS account" ${A.item ? "hidden" : ""}>
-            <span>Model</span>
-            <input id="as-model" list="as-models" class="code" spellcheck="false" autocomplete="off">
-            <datalist id="as-models"></datalist>
-          </label>
+          ${A.item ? "" : `<div class="as-model" id="as-model-box" title="The Bedrock model that answers, called in your AWS account" hidden>
+            <label for="as-model">Model</label>
+            <select id="as-model"></select>
+            <input id="as-model-id" class="code" placeholder="us.anthropic.claude-sonnet-5-5" spellcheck="false" autocomplete="off" aria-label="Model id" title="Any Bedrock model id or inference profile your account can call" hidden>
+            <span class="as-model-note" id="as-model-note" hidden>Couldn't load the model list</span>
+          </div>`}
           <button class="meta-link" id="as-ws" hidden title="Show the local checkout in Finder"></button>
           <span class="spacer"></span>
           <button class="btn btn-ghost btn-sm" id="as-reset">New chat</button>
@@ -165,9 +217,8 @@
       if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); submit(); }
     });
     $("#as-form").addEventListener("submit", (e) => { e.preventDefault(); submit(); });
-    $("#as-model").addEventListener("change", async (e) => {
-      try { e.target.value = await call("assistant_set_model", e.target.value); toast("Model updated", "success"); } catch { e.target.value = A.info?.model_id || ""; }
-    });
+    $("#as-model-box")?.addEventListener("change", (e) => modelChanged(e.target));
+    renderModel();
     $("#as-ws").onclick = () => call("assistant_reveal", A.project).catch(() => {});
     $("#as-reset").onclick = reset;
     $("#as-convo").addEventListener("click", (e) => {
@@ -260,9 +311,9 @@
   }
 
   async function loadModels() {
-    if (!A.models) { try { A.models = await api().assistant_models(); } catch { A.models = []; } }
-    const list = $("#as-models");
-    if (list) list.innerHTML = A.models.map((m) => `<option value="${esc(m.id)}">${esc(m.name)}</option>`).join("");
+    if (A.models && !A.models.error) return;   // a list that failed to load is tried again
+    try { A.models = await api().assistant_models(); } catch (e) { A.models = { models: [], error: errMsg(e) }; }
+    renderModel(true);
   }
 
   /** Show a chat inside `el`: the project's, or with opts.item the one about that work item. */
@@ -273,6 +324,7 @@
     A.item = item;
     A.given = opts.suggestions || null;
     A.shown = true;
+    A.customModel = false;
     const key = chatKey();
     skeleton(el);
     let info;
@@ -284,7 +336,9 @@
     A.info = info;
     A.events = []; A.v = 0;
     merge(info);
-    $("#as-model").value = info.model_id;
+    A.model = info.assistant_model_id || "";
+    A.defaultModel = info.default_model_id || "";
+    renderModel();
     $("#as-ws").textContent = info.workspace;
     renderConvo(true);
     schedule();
