@@ -42,8 +42,7 @@
     planPick: null,        // { key, ids:Set }: proposed sub-tasks ticked for release
     needSeen: null,        // keys of "needs you" entries already announced
     shots: {},             // screenshot key -> data URL
-    drawerWidth: undefined, // px the drawer was dragged to; null is the default width, undefined is "not read from the saved preferences yet"
-    drawerSave: null,      // timer: the dragged width is saved once it settles
+    drawerWidth: null,     // px the open drawer was dragged to; null is the default width, which every open starts from
   };
   // The review screen: one item's diff, your comments on its lines, and what to do with it.
   const R = { pid: null, id: null, item: null, data: null, files: [], comments: [], draft: null, confirmMerge: false, busy: false };
@@ -604,7 +603,9 @@
   }
 
   function openBacklogIssue(id) {
+    const width = F.drawerWidth;
     closeDrawer();
+    setDrawerWidth(width);   // going from one issue straight to another isn't a reopen: the panel keeps its width
     F.backlogItem = String(id);
     $("#f-drawer").hidden = false;
     $("#view-factory").classList.add("has-drawer");
@@ -1139,6 +1140,7 @@
     if (F.drawerTab === "chat") window.Assistant?.hide();
     F.drawerTab = "details";
     $("#view-factory").classList.remove("has-drawer");
+    setDrawerWidth(null);              // a dragged width lasts while the drawer is open: the next open starts from the default
     delete F.sig.drawer;
     delete F.sig.drawerHead;
     $$(".f-card.active, .f-done-row.active").forEach((c) => c.classList.remove("active"));
@@ -1171,13 +1173,12 @@
     else style.removeProperty("--drawer-w");
   }
 
-  /** The user moved the edge (or reset it with null): apply it within the limits and remember it across launches. */
+  /** The user moved the edge (or reset it with null): apply it within the limits. It holds until the drawer closes. */
   function resizeDrawer(width) {
+    if ($("#f-drawer").hidden) return;   // closed mid-drag: nothing to size, and nothing to carry into the next open
     const { min, max } = drawerBounds();
     setDrawerWidth(width === null ? null : Math.min(max, Math.max(min, width)));
     describeResizer();
-    clearTimeout(F.drawerSave);
-    F.drawerSave = setTimeout(() => api().save_ui_pref("drawer_width", F.drawerWidth).catch(() => { /* not critical */ }), 400);
   }
 
   function wireResizer() {
@@ -2079,7 +2080,6 @@
     /** The sidebar switched to Factory. */
     async enter() {
       F.active = true;
-      if (F.drawerWidth === undefined) setDrawerWidth(Number(window.CA.S.settings?.ui?.drawer_width));   // the width it was left at last time
       if (!F.overview) {
         $("#f-offline").hidden = $("#f-onboard").hidden = $("#f-main").hidden = true;
         $("#f-loading").hidden = false;
