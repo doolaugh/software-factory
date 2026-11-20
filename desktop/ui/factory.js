@@ -1715,6 +1715,34 @@
     if (draft) { draft.focus(); draft.setSelectionRange(draft.value.length, draft.value.length); }
   }
 
+  /** Left/right arrow on the review screen, once a screenshot has been clicked open: show the
+   *  one before or after it. Like the strip itself, it stops at either end. Returns true when
+   *  the key was used. */
+  function stepShot(e) {
+    const dir = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
+    if (!dir || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return false;
+    if ($("#f-review-modal").hidden || !R.data || !R.shot) return false;
+    if ($$(".modal").some((m) => !m.hidden && m.id !== "f-review-modal")) return false;   // a dialog on top of the review has the keyboard
+    if (e.target.closest?.("textarea, input, select, [contenteditable]")) return false;   // the arrows move the caret there
+    const keys = latestShots(R.item).map((a) => a.key);
+    const at = keys.indexOf(R.shot);
+    if (at < 0) return false;
+    e.preventDefault();
+    const next = keys[at + dir];
+    if (!next) return true;   // already at the first or the last one
+    const scrolled = $("#f-review-body .shots")?.scrollLeft || 0;
+    R.shot = next;
+    renderReviewBody();
+    // The repaint rebuilt the strip: put it back where it was, then bring the new one into view.
+    const strip = $("#f-review-body .shots"), on = strip && $(".shot.on", strip);
+    if (!on) return true;
+    strip.scrollLeft = scrolled;
+    const a = strip.getBoundingClientRect(), b = on.getBoundingClientRect();
+    if (b.left < a.left) strip.scrollLeft -= a.left - b.left;
+    else if (b.right > a.right) strip.scrollLeft += b.right - a.right;
+    return true;
+  }
+
   function renderReviewFoot() {
     const i = R.item, d = R.data;
     if (!d) return;
@@ -2098,6 +2126,7 @@
     escape() { return closeDrawer(); },
     /** Keyboard shortcuts while the Factory is showing. Returns true when handled. */
     key(e, mod) {
+      if (stepShot(e)) return true;   // the review screen: ← and → step through the screenshots
       if (!mod || e.shiftKey) return false;
       const k = e.key.toLowerCase();
       if (["1", "2", "3", "4", "5"].includes(k)) {   // never let these reach the hidden Tasks tabs
