@@ -362,6 +362,13 @@ For looking and trying things out it has tools that run on your Mac:
 - it lists, reads and searches the checked-out code;
 - it runs shell commands in the checkout, including long-running ones such as a dev server, and opens `localhost` URLs in your browser.
 
+A message can carry screenshots, so you can ask about what you see ("what is
+wrong with this column?"): paste one into the message box, drop it there, or
+pick a file with the picture button. The model gets them as images along with
+your text, and the newest 20 stay part of the conversation. Up to 4 per message, as
+PNG, JPEG, GIF or WebP; anything larger than Bedrock takes (3.75 MB) is scaled
+down first. The model has to be one that accepts images.
+
 Every work item also has its own chat: open the item and choose **Chat**. It
 is a separate conversation that already knows the issue, its branch and its
 pull request, so "run it", "what changed?" or "have an agent fix the failing
@@ -375,7 +382,8 @@ item with a pull request opens the chat with that request filled in. **New
 chat** clears the conversation and stops anything left running; processes are
 also stopped when the app quits. Conversations are kept in
 `~/.cloudagent/assistant/<project>.json` (the project's) and
-`~/.cloudagent/assistant/<project>/items/` (one per item). All of a project's
+`~/.cloudagent/assistant/<project>/items/` (one per item), each with its
+screenshots in a `.images` folder beside it. All of a project's
 chats share one checkout, so let one finish before starting another that
 switches branches.
 

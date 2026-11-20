@@ -33,6 +33,9 @@
     answered: new Set(),  // approvals already clicked
     models: null, suggestions: null,
     drafts: {},           // chat -> unsent text
+    attached: {},         // chat -> screenshots waiting to go with the next message: [{ name, data }], data a data URL
+    attaching: Promise.resolve(),   // settles when every picked, pasted or dropped file has been read
+    shots: new Map(),     // image id -> the <img> showing it, kept so re-renders don't reload it
   };
   const chatKey = (project = A.project, item = A.item) => `${project}#${item || ""}`;
 
@@ -45,6 +48,114 @@
     }
     A.v = update.v;
     A.running = update.running;
+  }
+
+  // ---------------------------------------------------------------- screenshots
+  // Attached by pasting, dropping or picking a file, and sent with the message as image input for the
+  // model. Bedrock takes PNG, JPEG, GIF and WebP up to 3.75 MB each; anything else the webview can
+  // draw, and anything bigger (a Retina screenshot easily is), is redrawn smaller here first.
+  const SHOT = { max: 4, bytes: 3_750_000, edge: 2560, types: ["image/png", "image/jpeg", "image/gif", "image/webp"] };
+  const SHOT_ICON = '<svg viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/><circle cx="5.75" cy="6.5" r="1.1" fill="currentColor"/><path d="m2.5 11.5 3.5-3 2.5 2 2-1.75 3 2.75" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>';
+  const attached = (key = chatKey()) => A.attached[key] || (A.attached[key] = []);
+  const dataBytes = (url) => Math.floor((url.length - url.indexOf(",") - 1) * 3 / 4);
+
+  const readFile = (file) => new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(file);
+  });
+
+  const decode = (url) => new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error("That isn't an image."));
+    img.src = url;
+  });
+
+  /** A file as a data URL the assistant accepts: untouched when it already fits, otherwise redrawn. */
+  async function prepare(file) {
+    const url = await readFile(file);
+    const img = await decode(url);
+    const scale = Math.min(1, SHOT.edge / Math.max(img.naturalWidth, img.naturalHeight));
+    if (scale === 1 && file.size <= SHOT.bytes && SHOT.types.includes(file.type)) return url;
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+    canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+    const ctx = canvas.getContext("2d");
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    let out = canvas.toDataURL("image/png");
+    if (dataBytes(out) > SHOT.bytes) {
+      ctx.globalCompositeOperation = "destination-over";   // JPEG has no transparency: white behind it
+      ctx.fillStyle = "#fff";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      out = canvas.toDataURL("image/jpeg", 0.85);
+    }
+    if (dataBytes(out) > SHOT.bytes) throw new Error("That image is too large.");
+    return out;
+  }
+
+  async function attach(files, key) {
+    const images = files.filter((f) => f.type.startsWith("image/"));
+    if (images.length < files.length) toast("Only images can be attached.", "error");
+    for (const file of images) {
+      const name = file.name || "Screenshot";
+      if (attached(key).length >= SHOT.max) { toast(`A message takes at most ${SHOT.max} screenshots.`, "error"); break; }
+      try { attached(key).push({ name, data: await prepare(file) }); }
+      catch { toast(`${name} couldn't be attached. Use a PNG, JPEG, GIF or WebP image.`, "error"); }
+      if (key === chatKey()) renderAttached();
+    }
+  }
+
+  /** Attach files to the chat that is open now. One batch at a time, so the limit holds and Send can wait for it. */
+  function addFiles(fileList) {
+    const files = [...fileList], key = chatKey();
+    A.attaching = A.attaching.then(() => attach(files, key));
+    return A.attaching;
+  }
+
+  function renderAttached() {
+    const el = $("#as-attached");
+    if (!el) return;
+    const list = attached();
+    el.hidden = !list.length;
+    el.innerHTML = list.map((a, n) => `
+      <span class="as-shot" title="${esc(a.name)}">
+        <img src="${a.data}" alt="${esc(a.name)}">
+        <button type="button" data-unattach="${n}" aria-label="Remove ${esc(a.name)}" title="Remove">${ICONS.x}</button>
+      </span>`).join("");
+  }
+
+  function shotImage(id, name, url) {
+    const img = new Image();
+    img.className = "msg-shot";
+    img.alt = img.title = name || "Screenshot";
+    if (url) img.src = url;
+    A.shots.set(id, img);
+    return img;
+  }
+
+  /** The screenshots sent with a message. hydrateShots() swaps the real pictures in after each render. */
+  function shotsHtml(e) {
+    if (!e.images?.length) return "";
+    return `<div class="msg-shots${e.text ? " with-text" : ""}">${e.images.map((i) =>
+      `<img class="msg-shot" data-shot="${esc(i.id)}" data-name="${esc(i.name)}" alt="${esc(i.name)}">`).join("")}</div>`;
+  }
+
+  function hydrateShots(root) {
+    const project = A.project, item = A.item;
+    root.querySelectorAll("img[data-shot]").forEach((slot) => {
+      const id = slot.dataset.shot;
+      let img = A.shots.get(id);
+      if (!img) {
+        img = shotImage(id, slot.dataset.name);
+        api().assistant_image(project, id, item).then((url) => { img.src = url; }, () => {
+          img.classList.add("broken");
+          img.alt = `${img.alt} (no longer on this Mac)`;
+        });
+      }
+      slot.replaceWith(img);
+    });
   }
 
   // ---------------------------------------------------------------- render
@@ -109,7 +220,7 @@
       if (e.type === "tool" && e.state !== "pending") { tools.push(toolHtml(e)); continue; }
       flush();
       if (e.type === "tool") html += approvalHtml(e);
-      else if (e.type === "user") html += `<div class="turn"><div class="msg-user">${esc(e.text)}</div></div>`;
+      else if (e.type === "user") html += `<div class="turn"><div class="msg-user">${shotsHtml(e)}${esc(e.text)}</div></div>`;
       else if (e.type === "text") html += `<div class="turn msg-agent"><div class="md">${window.renderMarkdown(e.text)}</div></div>`;
       else if (e.type === "error") html += `<div class="turn"><div class="dr-note bad">${esc(e.text)}</div></div>`;
       else html += `<div class="turn"><div class="as-note">${esc(e.text)}</div></div>`;
@@ -129,6 +240,7 @@
     const pinned = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
     el.dataset.sig = String(html.length) + ":" + A.v;
     el.innerHTML = html;
+    hydrateShots(el);
     if (pinned || force) el.scrollTop = el.scrollHeight;
     const send = $("#as-send");
     if (send) { send.textContent = A.running ? "Stop" : "Send"; send.className = `btn btn-sm ${A.running ? "btn-secondary" : "btn-primary"}`; }
@@ -151,8 +263,11 @@
         </div>
         <div class="conversation" id="as-convo"><div class="loading"><span class="spinner"></span>Loading…</div></div>
         <form class="composer" id="as-form">
+          <div class="as-attached" id="as-attached" hidden></div>
           <textarea id="as-input" rows="1" placeholder="${A.item ? "Ask about this item, or ask for a fix…" : "Ask about the code, or ask to run it locally…"}"></textarea>
           <div class="composer-bar">
+            <button type="button" class="btn btn-icon btn-sm" id="as-attach" title="Attach a screenshot. You can also paste one, or drop it here." aria-label="Attach a screenshot">${SHOT_ICON}</button>
+            <input type="file" id="as-file" accept="${SHOT.types.join(",")}" multiple hidden>
             <span class="hint">↩ to send · ⇧↩ for a new line</span>
             <button type="submit" class="btn btn-primary btn-sm" id="as-send">Send</button>
           </div>
@@ -164,7 +279,36 @@
     input.addEventListener("keydown", (e) => {
       if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); submit(); }
     });
-    $("#as-form").addEventListener("submit", (e) => { e.preventDefault(); submit(); });
+    const form = $("#as-form"), picker = $("#as-file");
+    form.addEventListener("submit", (e) => { e.preventDefault(); submit(); });
+    $("#as-attach").onclick = () => picker.click();
+    picker.addEventListener("change", () => { addFiles(picker.files); picker.value = ""; input.focus(); });
+    input.addEventListener("paste", (e) => {
+      const clip = e.clipboardData;
+      const files = [...(clip?.files || [])].filter((f) => f.type.startsWith("image/"));
+      // Text copied from a document or a spreadsheet comes with a picture of itself; that is still a text paste.
+      const rich = clip && clip.getData("text/plain") && [...clip.types].some((t) => t === "text/html" || t === "text/rtf");
+      if (!files.length || rich) return;
+      e.preventDefault();
+      addFiles(files);
+    });
+    const dragsFiles = (e) => [...(e.dataTransfer?.types || [])].includes("Files");
+    form.addEventListener("dragover", (e) => { if (dragsFiles(e)) { e.preventDefault(); form.classList.add("dropping"); } });
+    form.addEventListener("dragleave", (e) => { if (!form.contains(e.relatedTarget)) form.classList.remove("dropping"); });
+    form.addEventListener("drop", (e) => {
+      if (!dragsFiles(e)) return;
+      e.preventDefault();
+      form.classList.remove("dropping");
+      addFiles(e.dataTransfer.files);
+    });
+    $("#as-attached").addEventListener("click", (e) => {
+      const remove = e.target.closest("[data-unattach]");
+      if (!remove) return;
+      attached().splice(Number(remove.dataset.unattach), 1);
+      renderAttached();
+      input.focus();
+    });
+    renderAttached();
     $("#as-model").addEventListener("change", async (e) => {
       try { e.target.value = await call("assistant_set_model", e.target.value); toast("Model updated", "success"); } catch { e.target.value = A.info?.model_id || ""; }
     });
@@ -223,11 +367,20 @@
   async function submit() {
     const input = $("#as-input");
     if (A.running) { await api().assistant_stop(A.project, A.item); return void poll(); }
+    const key = chatKey();
+    await A.attaching;
+    if (key !== chatKey()) return;
     const text = input.value.trim();
-    if (!text) return;
+    const images = [...attached()];
+    if (!text && !images.length) return;
     let update;
-    try { update = await call("assistant_send", A.project, text, A.item); } catch { return; }
-    input.value = ""; A.drafts[chatKey()] = ""; autosize(input);
+    try { update = await call("assistant_send", A.project, text, A.item, images); } catch { return; }
+    input.value = ""; A.drafts[key] = ""; autosize(input);
+    A.attached[key] = attached(key).filter((a) => !images.includes(a));
+    renderAttached();
+    // The message just sent is the last one: show its screenshots from what is already here.
+    const sent = [...update.events].reverse().find((e) => e.type === "user");
+    (sent?.images || []).forEach((i, n) => { if (images[n]) shotImage(i.id, i.name, images[n].data); });
     A.events = []; A.v = 0;
     merge(update);
     renderConvo(true);

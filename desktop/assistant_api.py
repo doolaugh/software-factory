@@ -10,6 +10,7 @@ Local state:
     ~/.cloudagent/workspaces/<project>/     the checkout the assistant works in
     ~/.cloudagent/assistant/<project>.json  the project's conversation
     ~/.cloudagent/assistant/<project>/      one conversation per work item, and logs of background commands
+    <conversation>.images/                  next to each conversation: the screenshots attached to its messages
 """
 
 import atexit
@@ -17,6 +18,7 @@ import base64
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import threading
@@ -40,6 +42,11 @@ MAX_OUTPUT_TOKENS = 16_000     # per model turn; a whole file can be one tool ca
 MAX_FAILED_ROUNDS = 4          # rounds in a row where every tool call failed, before giving up
 MAX_TOOL_CHARS = 12_000        # what one tool result may add to the conversation
 MAX_HISTORY_CHARS = 400_000    # older turns are dropped past this
+MAX_IMAGES = 4                 # screenshots attached to one message
+MAX_IMAGE_BYTES = 3_750_000    # Bedrock's limit for one image
+MAX_HISTORY_IMAGES = 20        # Bedrock's limit for one request; older screenshots are left out of what is sent
+IMAGE_ID = re.compile(r"[0-9a-f]{12}\.(png|jpeg|gif|webp)")
+IMAGE_GONE = "[The person attached a screenshot here. It is no longer part of the conversation.]"
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", ".next", "target"}
 OPENABLE = re.compile(r"^(http://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(/\S*)?|https://github\.com/\S*)$")
 
@@ -80,6 +87,7 @@ README and the package or build files to learn how it starts, install what it ne
 confirm from its output that it is up, then open it with open_url and tell the person the URL.
 - A plain static site can be served with `python3 -m http.server <port>` from the right folder.
 - If a command is declined or fails, say so plainly and suggest what to do next. Never claim something ran when it did not.
+- The person can attach screenshots to a message. Look at them and answer from what they show.
 - A good issue has a short imperative title and a body that says what should change, why, and how to tell it works \
 (acceptance criteria as a short list). Name the files or behavior involved when you know them. Use kind "prd" only for a \
 feature that needs several pull requests; otherwise "task".
@@ -142,6 +150,45 @@ def _clip(text: str, limit: int = MAX_TOOL_CHARS, tail: bool = False) -> str:
     return ("[earlier output cut]\n" + text[-limit:]) if tail else (text[:limit] + "\n[cut: output was longer]")
 
 
+def _image_format(data: bytes) -> str | None:
+    """The image format Bedrock should be told, read from the file's first bytes rather than its name."""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "jpeg"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    return None
+
+
+def _read_images(images) -> list[dict]:
+    """Check what the UI attached to a message: [{"name": ..., "data": base64 or a data URL}, ...]."""
+    if not images:
+        return []
+    if not isinstance(images, (list, tuple)) or len(images) > MAX_IMAGES:
+        raise ValueError(f"Attach at most {MAX_IMAGES} screenshots to one message.")
+    read = []
+    for image in images:
+        image = image if isinstance(image, dict) else {}
+        name = " ".join(str(image.get("name") or "").split())[:120] or "Screenshot"
+        encoded = str(image.get("data") or "")
+        if encoded.startswith("data:"):
+            encoded = encoded.partition(",")[2]
+        try:
+            data = base64.b64decode(encoded, validate=True)
+        except ValueError:
+            raise ValueError(f"{name} couldn't be read as an image.") from None
+        kind = _image_format(data)
+        if not kind:
+            raise ValueError(f"{name} isn't a PNG, JPEG, GIF or WebP image.")
+        if len(data) > MAX_IMAGE_BYTES:
+            raise ValueError(f"{name} is too large: a screenshot can be at most {MAX_IMAGE_BYTES / 1_000_000:.2f} MB.")
+        read.append({"name": name, "format": kind, "data": data})
+    return read
+
+
 def _kill(proc: subprocess.Popen) -> None:
     try:
         os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
@@ -156,6 +203,7 @@ class Chat:
     def __init__(self, project_id: str, item_id: str = ""):
         self.project_id, self.item_id = project_id, item_id
         self.path = CHATS / project_id / "items" / f"{item_id}.json" if item_id else CHATS / f"{project_id}.json"
+        self.images = self.path.with_suffix(".images")     # attached screenshots, one file each
         try:
             saved = json.loads(self.path.read_text())
         except (FileNotFoundError, json.JSONDecodeError):
@@ -197,13 +245,57 @@ class Chat:
         with self.lock:
             return {"events": [dict(e) for e in self.events if e["v"] > version], "v": self.version, "running": self.running}
 
-    def add_user_text(self, text: str) -> None:
+    def add_user_text(self, text: str, images: list[dict] | None = None) -> list[dict]:
         """Bedrock wants user and assistant turns to alternate, so text that
-        follows another user turn (after an error or a stop) joins it."""
+        follows another user turn (after an error or a stop) joins it.
+
+        `images` (from _read_images) go in ahead of the text. They are saved as files and the
+        conversation only names them, so it stays small and can be written as JSON;
+        outgoing() reads them back in. Returns what the UI needs to show them."""
+        shown, content = [], []
+        for image in images or []:
+            image_id = f"{uuid.uuid4().hex[:12]}.{image['format']}"
+            self.images.mkdir(parents=True, exist_ok=True)
+            (self.images / image_id).write_bytes(image["data"])
+            content.append({"image": {"format": image["format"], "source": {"file": image_id}}})
+            shown.append({"id": image_id, "name": image["name"]})
+        if text:
+            content.append({"text": text})
         if self.messages and self.messages[-1]["role"] == "user":
-            self.messages[-1]["content"].append({"text": text})
+            self.messages[-1]["content"].extend(content)
         else:
-            self.messages.append({"role": "user", "content": [{"text": text}]})
+            self.messages.append({"role": "user", "content": content})
+        return shown
+
+    def outgoing(self) -> list[dict]:
+        """The conversation as Bedrock takes it: each screenshot's bytes in place of its file name.
+        Only the newest MAX_HISTORY_IMAGES are sent; an older or missing one becomes a line of text."""
+        with self.lock:
+            messages = [{**m, "content": list(m["content"])} for m in self.messages]
+        room = MAX_HISTORY_IMAGES
+        for message in reversed(messages):
+            for n in reversed(range(len(message["content"]))):
+                image = message["content"][n].get("image")
+                if not image:
+                    continue
+                try:
+                    if room <= 0:
+                        raise FileNotFoundError
+                    data = (self.images / image["source"]["file"]).read_bytes()
+                except OSError:
+                    message["content"][n] = {"text": IMAGE_GONE}
+                    continue
+                room -= 1
+                message["content"][n] = {"image": {"format": image["format"], "source": {"bytes": data}}}
+        return messages
+
+    def forget_unanswered_images(self) -> bool:
+        """Take the screenshots out of a message the model refused, so that the next message isn't refused with it."""
+        last = self.messages[-1] if self.messages else None
+        if not last or last["role"] != "user" or not any("image" in b for b in last["content"]):
+            return False
+        last["content"] = [{"text": IMAGE_GONE} if "image" in b else b for b in last["content"]]
+        return True
 
     def trim(self) -> None:
         """Forget the oldest turns once the conversation is too long to send."""
@@ -299,19 +391,33 @@ class AssistantApi:
 
     # ---- talking -----------------------------------------------------------
 
-    def assistant_send(self, project_id: str, text: str, item_id: str = "") -> dict:
+    def assistant_send(self, project_id: str, text: str, item_id: str = "", images: list[dict] | None = None) -> dict:
+        """Send a message, optionally with screenshots: `images` is [{"name": ..., "data": base64 or a data URL}, ...].
+        The model gets them as image input, together with the text."""
         text = (text or "").strip()
-        if not text:
+        images = _read_images(images)
+        if not text and not images:
             raise ValueError("Type a message first.")
         chat = self._assistant_chat(project_id, item_id)
         with chat.lock:
             if chat.running:
                 raise RuntimeError("The assistant is still answering. Stop it first, or wait.")
+            shown = chat.add_user_text(text, images)
             chat.running, chat.stop = True, False
-            chat.emit("user", text=text)
-            chat.add_user_text(text)
+            chat.emit("user", text=text, **({"images": shown} if shown else {}))
         threading.Thread(target=self._assistant_run, args=(chat,), daemon=True).start()
         return chat.since(0)
+
+    def assistant_image(self, project_id: str, image_id: str, item_id: str = "") -> str:
+        """A screenshot attached to a message in this chat, as a data URL."""
+        chat = self._assistant_chat(project_id, item_id)
+        if not IMAGE_ID.fullmatch(image_id or ""):
+            raise ValueError("That isn't a screenshot from this chat.")
+        try:
+            data = (chat.images / image_id).read_bytes()
+        except OSError:
+            raise ValueError("That screenshot is no longer on this Mac.") from None
+        return f"data:image/{image_id.rsplit('.', 1)[1]};base64,{base64.b64encode(data).decode()}"
 
     def assistant_stop(self, project_id: str, item_id: str = "") -> None:
         chat = self._assistant_chat(project_id, item_id)
@@ -342,6 +448,7 @@ class AssistantApi:
         with AssistantApi._assistant_lock:
             AssistantApi._assistant_chats.pop(f"{project_id}#{chat.item_id}" if chat.item_id else project_id, None)
         chat.path.unlink(missing_ok=True)
+        shutil.rmtree(chat.images, ignore_errors=True)
 
     # ---- the loop ----------------------------------------------------------
 
@@ -494,7 +601,7 @@ class AssistantApi:
                     if not chat.stop:
                         preparing[tool_id] = chat.emit("tool", name=name, summary="", state="running", output="")
 
-                message, reason = self._assistant_converse(model_id, system, chat.messages, on_text, lambda: chat.stop, on_tool=on_tool)
+                message, reason = self._assistant_converse(model_id, system, chat.outgoing(), on_text, lambda: chat.stop, on_tool=on_tool)
                 if message["content"]:
                     chat.messages.append(message)
                 calls = [b["toolUse"] for b in message["content"] if "toolUse" in b]
@@ -527,6 +634,11 @@ class AssistantApi:
                 chat.emit("note", text="Stopped.")
         except Exception as exc:  # noqa: BLE001 - whatever went wrong belongs in the chat, not a dead thread
             chat.emit("error", text=self._assistant_error(exc))
+            # A request Bedrock calls invalid stays invalid: left in, the screenshots would fail every later message too.
+            if (isinstance(exc, ClientError) and exc.response.get("Error", {}).get("Code") == "ValidationException"
+                    and chat.forget_unanswered_images()):
+                chat.emit("note", text="The screenshots in that message were left out of the conversation, in case they are what "
+                                       "Bedrock refused (not every model takes images). Attach them again to retry.")
         finally:
             chat._repair()
             chat.save()

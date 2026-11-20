@@ -1,10 +1,13 @@
 """The Factory assistant: the tool loop, with the model scripted and a local git repo as GitHub."""
 
+import base64
+import json
 import subprocess
 import threading
 import time
 
 import pytest
+from botocore.exceptions import ClientError
 
 from desktop import assistant_api
 from desktop.assistant_api import AssistantApi
@@ -393,3 +396,139 @@ def test_a_cut_off_tool_call_is_reported_instead_of_run(origin):
     # The same failure over and over ends the turn instead of running to the step limit.
     assert len([e for e in events if e["type"] == "tool"]) == assistant_api.MAX_FAILED_ROUNDS
     assert events[-1]["type"] == "note" and "all failed" in events[-1]["text"]
+
+
+PNG_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+PNG = base64.b64decode(PNG_BASE64)
+JPEG = b"\xff\xd8\xff\xe0" + b"\x00" * 32
+
+
+def shot(data=PNG, name="board.png"):
+    """A screenshot the way the UI sends it."""
+    return {"name": name, "data": base64.b64encode(data).decode()}
+
+
+def images_sent(api):
+    """The image blocks in the last model request, in order."""
+    return [b["image"] for m in api.sent[-1][2] for b in m["content"] if "image" in b]
+
+
+def test_a_screenshot_reaches_the_model_with_the_text(origin):
+    api = Api(origin, [[{"text": "The Done column is empty."}], [{"text": "Yes."}]])
+    update = api.assistant_send("demo", "what is wrong with this column?",
+                                images=[{"name": "board.png", "data": f"data:image/png;base64,{PNG_BASE64}"}])
+    finish(api)
+    assert api.sent[-1][2] == [{"role": "user", "content": [{"image": {"format": "png", "source": {"bytes": PNG}}},
+                                                            {"text": "what is wrong with this column?"}]}]
+
+    # The chat shows that it is attached, and can draw it.
+    user = update["events"][0]
+    assert user["type"] == "user" and user["text"] == "what is wrong with this column?"
+    assert [i["name"] for i in user["images"]] == ["board.png"]
+    assert api.assistant_image("demo", user["images"][0]["id"]) == f"data:image/png;base64,{PNG_BASE64}"
+    with pytest.raises(ValueError):
+        api.assistant_image("demo", "../demo.json")
+
+    # A message without one is the same as ever, and the screenshot stays part of the conversation.
+    update = api.assistant_send("demo", "is that a bug?")
+    finish(api)
+    assert "images" not in [e for e in update["events"] if e["type"] == "user"][-1]
+    assert api.sent[-1][2][-1] == {"role": "user", "content": [{"text": "is that a bug?"}]}
+    assert images_sent(api) == [{"format": "png", "source": {"bytes": PNG}}]
+
+    # Saved, the conversation holds the name of the image file rather than its bytes, and it survives a restart.
+    chat = api._assistant_chat("demo")
+    assert PNG_BASE64 not in chat.path.read_text() and json.loads(chat.path.read_text())["events"][0]["images"] == user["images"]
+    assert [f.read_bytes() for f in chat.images.iterdir()] == [PNG]
+    AssistantApi._assistant_chats.clear()
+    api.script = [[{"text": "Still there."}]]
+    api.assistant_send("demo", "and now?")
+    finish(api)
+    assert images_sent(api) == [{"format": "png", "source": {"bytes": PNG}}]
+    assert api.assistant_open("demo")["events"][0]["images"] == user["images"]
+
+    # A new chat takes the screenshots with it.
+    api.assistant_reset("demo")
+    assert not chat.images.exists() and api.assistant_open("demo")["events"] == []
+
+
+class RecordingBedrock:
+    """Answers in one piece of text and keeps the request it was given."""
+
+    def __init__(self):
+        self.requests = []
+
+    def converse_stream(self, **kwargs):
+        self.requests.append(kwargs)
+        return {"stream": iter([{"contentBlockDelta": {"delta": {"text": "A red header."}}}, {"contentBlockStop": {}},
+                                {"messageStop": {"stopReason": "end_turn"}}])}
+
+
+def test_the_bedrock_request_carries_the_image(origin, monkeypatch):
+    bedrock = RecordingBedrock()
+    monkeypatch.setattr(assistant_api.boto3, "client", lambda *a, **k: bedrock)
+    api = RealStreamApi(origin, [])
+    api.assistant_send("demo", "what colour is the header?", images=[shot(JPEG, "header.jpg")])
+    events = finish(api)
+    assert bedrock.requests[0]["messages"] == [{"role": "user", "content": [
+        {"image": {"format": "jpeg", "source": {"bytes": JPEG}}}, {"text": "what colour is the header?"}]}]
+    assert events[-1]["text"] == "A red header."
+
+
+def test_screenshots_are_checked_before_anything_is_sent(origin):
+    api = Api(origin, [[{"text": "A board."}]])
+    for images, complaint in [
+        ([shot(b"<html>not an image</html>", "page.html")], "page.html isn't a PNG, JPEG, GIF or WebP image"),
+        ([{"name": "broken.png", "data": "not base64!"}], "broken.png couldn't be read"),
+        ([shot(PNG + b"\x00" * assistant_api.MAX_IMAGE_BYTES, "huge.png")], "huge.png is too large"),
+        ([shot()] * (assistant_api.MAX_IMAGES + 1), f"at most {assistant_api.MAX_IMAGES} screenshots"),
+    ]:
+        with pytest.raises(ValueError, match=complaint):
+            api.assistant_send("demo", "look", images=images)
+    with pytest.raises(ValueError, match="Type a message first"):
+        api.assistant_send("demo", " ", images=[])
+    chat = api._assistant_chat("demo")
+    assert chat.events == [] and chat.messages == [] and not chat.images.exists() and not chat.running
+
+    # Several at once, and no words, are both fine. The format comes from the bytes, not the name.
+    update = api.assistant_send("demo", "", images=[shot(PNG, "one.png"), shot(JPEG, "two.png")])
+    finish(api)
+    assert [i["name"] for i in update["events"][0]["images"]] == ["one.png", "two.png"]
+    assert api.sent[-1][2][0]["content"] == [{"image": {"format": "png", "source": {"bytes": PNG}}},
+                                             {"image": {"format": "jpeg", "source": {"bytes": JPEG}}}]
+
+
+def test_only_the_newest_screenshots_are_sent(origin, monkeypatch):
+    monkeypatch.setattr(assistant_api, "MAX_HISTORY_IMAGES", 2)
+    api = Api(origin, [[{"text": "OK."}]] * 2)
+    api.assistant_send("demo", "first", images=[shot(PNG), shot(JPEG)])
+    finish(api)
+    api.assistant_send("demo", "second", images=[shot(JPEG)])
+    finish(api)
+    first, _, second = api.sent[-1][2]
+    assert first["content"] == [{"text": assistant_api.IMAGE_GONE}, {"image": {"format": "jpeg", "source": {"bytes": JPEG}}}, {"text": "first"}]
+    assert second["content"] == [{"image": {"format": "jpeg", "source": {"bytes": JPEG}}}, {"text": "second"}]
+    # One whose file has gone missing is left out the same way, instead of failing the message.
+    chat = api._assistant_chat("demo")
+    for file in chat.images.iterdir():
+        file.unlink()
+    assert [b for m in chat.outgoing() for b in m["content"] if "image" in b] == []
+
+
+def test_a_refused_screenshot_does_not_block_the_next_message(origin):
+    api = Api(origin, [])
+
+    def refuse(*args, **kwargs):
+        raise ClientError({"Error": {"Code": "ValidationException", "Message": "This model doesn't support images."}}, "ConverseStream")
+    api._assistant_converse = refuse
+    api.assistant_send("demo", "what is this?", images=[shot()])
+    events = finish(api)
+    assert [e["type"] for e in events] == ["user", "error", "note"] and "left out" in events[-1]["text"]
+    assert events[0]["images"]      # still shown on the message it was sent with
+
+    del api._assistant_converse
+    api.script = [[{"text": "Hi."}]]
+    api.assistant_send("demo", "never mind, hello")
+    finish(api)
+    assert api.sent[-1][2] == [{"role": "user", "content": [
+        {"text": assistant_api.IMAGE_GONE}, {"text": "what is this?"}, {"text": "never mind, hello"}]}]

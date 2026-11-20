@@ -273,7 +273,8 @@ Each project also has an **Assistant** tab (⌘2): a chat answered by a Bedrock
 model in your own account (pick the model at the top of the chat). Ask it
 about the code, or to check a pull request out on your Mac and run it so you
 can try what the agents built. Ask it for a change and it hands the work to an
-agent in a cloud sandbox; it never edits or pushes code itself. It reads and
+agent in a cloud sandbox; it never edits or pushes code itself. Paste or drop
+a screenshot into a message to ask about what it shows. It reads and
 runs code in `~/.cloudagent/workspaces/<project>` and asks before running any
 command.
 
