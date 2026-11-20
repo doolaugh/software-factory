@@ -42,8 +42,7 @@
     planPick: null,        // { key, ids:Set }: proposed sub-tasks ticked for release
     needSeen: null,        // keys of "needs you" entries already announced
     shots: {},             // screenshot key -> data URL
-    drawerWidth: undefined, // px the drawer was dragged to; null is the default width, undefined is "not read from the saved preferences yet"
-    drawerSave: null,      // timer: the dragged width is saved once it settles
+    drawerWidth: null,     // px the open drawer was dragged to; null is the default width, which every open starts from
     hiddenCols: null,      // keys of the board columns switched off with their toggles; null is "not read from the saved preferences yet"
   };
   // The review screen: one item's diff, your comments on its lines, and what to do with it.
@@ -623,7 +622,9 @@
   }
 
   function openBacklogIssue(id) {
+    const width = F.drawerWidth;
     closeDrawer();
+    setDrawerWidth(width);   // going from one issue straight to another isn't a reopen: the panel keeps its width
     F.backlogItem = String(id);
     $("#f-drawer").hidden = false;
     $("#view-factory").classList.add("has-drawer");
@@ -1158,6 +1159,7 @@
     if (F.drawerTab === "chat") window.Assistant?.hide();
     F.drawerTab = "details";
     $("#view-factory").classList.remove("has-drawer");
+    setDrawerWidth(null);              // a dragged width lasts while the drawer is open: the next open starts from the default
     delete F.sig.drawer;
     delete F.sig.drawerHead;
     $$(".f-card.active, .f-done-row.active").forEach((c) => c.classList.remove("active"));
@@ -1190,13 +1192,12 @@
     else style.removeProperty("--drawer-w");
   }
 
-  /** The user moved the edge (or reset it with null): apply it within the limits and remember it across launches. */
+  /** The user moved the edge (or reset it with null): apply it within the limits. It holds until the drawer closes. */
   function resizeDrawer(width) {
+    if ($("#f-drawer").hidden) return;   // closed mid-drag: nothing to size, and nothing to carry into the next open
     const { min, max } = drawerBounds();
     setDrawerWidth(width === null ? null : Math.min(max, Math.max(min, width)));
     describeResizer();
-    clearTimeout(F.drawerSave);
-    F.drawerSave = setTimeout(() => api().save_ui_pref("drawer_width", F.drawerWidth).catch(() => { /* not critical */ }), 400);
   }
 
   function wireResizer() {
@@ -1734,6 +1735,34 @@
     if (draft) { draft.focus(); draft.setSelectionRange(draft.value.length, draft.value.length); }
   }
 
+  /** Left/right arrow on the review screen, once a screenshot has been clicked open: show the
+   *  one before or after it. Like the strip itself, it stops at either end. Returns true when
+   *  the key was used. */
+  function stepShot(e) {
+    const dir = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
+    if (!dir || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return false;
+    if ($("#f-review-modal").hidden || !R.data || !R.shot) return false;
+    if ($$(".modal").some((m) => !m.hidden && m.id !== "f-review-modal")) return false;   // a dialog on top of the review has the keyboard
+    if (e.target.closest?.("textarea, input, select, [contenteditable]")) return false;   // the arrows move the caret there
+    const keys = latestShots(R.item).map((a) => a.key);
+    const at = keys.indexOf(R.shot);
+    if (at < 0) return false;
+    e.preventDefault();
+    const next = keys[at + dir];
+    if (!next) return true;   // already at the first or the last one
+    const scrolled = $("#f-review-body .shots")?.scrollLeft || 0;
+    R.shot = next;
+    renderReviewBody();
+    // The repaint rebuilt the strip: put it back where it was, then bring the new one into view.
+    const strip = $("#f-review-body .shots"), on = strip && $(".shot.on", strip);
+    if (!on) return true;
+    strip.scrollLeft = scrolled;
+    const a = strip.getBoundingClientRect(), b = on.getBoundingClientRect();
+    if (b.left < a.left) strip.scrollLeft -= a.left - b.left;
+    else if (b.right > a.right) strip.scrollLeft += b.right - a.right;
+    return true;
+  }
+
   function renderReviewFoot() {
     const i = R.item, d = R.data;
     if (!d) return;
@@ -2100,7 +2129,6 @@
     /** The sidebar switched to Factory. */
     async enter() {
       F.active = true;
-      if (F.drawerWidth === undefined) setDrawerWidth(Number(window.CA.S.settings?.ui?.drawer_width));   // the width it was left at last time
       if (!F.hiddenCols) { const saved = window.CA.S.settings?.ui?.hidden_columns; F.hiddenCols = new Set(Array.isArray(saved) ? saved : []); }   // the columns left switched off last time
       if (!F.overview) {
         $("#f-offline").hidden = $("#f-onboard").hidden = $("#f-main").hidden = true;
@@ -2120,6 +2148,7 @@
     escape() { return closeDrawer(); },
     /** Keyboard shortcuts while the Factory is showing. Returns true when handled. */
     key(e, mod) {
+      if (stepShot(e)) return true;   // the review screen: ← and → step through the screenshots
       if (!mod || e.shiftKey) return false;
       const k = e.key.toLowerCase();
       if (["1", "2", "3", "4", "5"].includes(k)) {   // never let these reach the hidden Tasks tabs

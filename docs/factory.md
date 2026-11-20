@@ -161,7 +161,9 @@ Everything above is also in the desktop app (`cloudagent-desktop`, or
 - **Review and merge** on an item in review opens the review screen: the diff
   as GitHub has it now, the factory's check results, the reviewer agent's
   verdict, the state of the pull request's CI checks, whether it merges
-  cleanly, and the screenshots the agent took. Click a line number to comment
+  cleanly, and the screenshots the agent took. Click a screenshot to see it
+  full size; the left and right arrow keys then step through the others
+  (stopping at the first and the last). Click a line number to comment
   on that line. **Request changes** sends your comments (with the file, line
   and code each is about) to an agent, which reworks the branch. **Merge pull
   request** merges it (squash by default) and marks the item done. On a
