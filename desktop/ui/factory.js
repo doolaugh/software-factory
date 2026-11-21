@@ -15,6 +15,7 @@
     project: null,         // selected project id, or null for the overview
     tab: "board",
     tabMenu: false,        // the list of tabs under the collapsed tab control is open (the bar is too narrow for the pills)
+    colMenu: false,        // the list of columns under the board's collapsed "Columns" control is open (the row is too narrow for the switches)
     board: null,           // factory_board(project)
     all: null,             // key of the column whose "See all" view is open (the "all" tab): "backlog" or one of COLUMNS
     done: null,            // factory_done(project): every finished item, for the Done column's "See all" view
@@ -593,8 +594,10 @@
       shell.innerHTML = `
         <form class="f-describe" id="f-describe" autocomplete="off">
           <textarea id="f-describe-input" rows="1" placeholder="Describe what you want built or fixed, in your own words…"></textarea>
-          <button type="button" class="btn btn-ghost btn-sm" data-f="new-issue" title="Skip the draft and fill in the title and description yourself">Write it myself</button>
-          <button type="submit" class="btn btn-primary btn-sm" id="f-describe-go" title="A model in your AWS account drafts the issue for you to check before it's filed">Draft issue <kbd>⌘N</kbd></button>
+          <div class="f-describe-acts">
+            <button type="button" class="btn btn-ghost btn-sm" data-f="new-issue" title="Skip the draft and fill in the title and description yourself">Write it myself</button>
+            <button type="submit" class="btn btn-primary btn-sm" id="f-describe-go" title="A model in your AWS account drafts the issue for you to check before it's filed">Draft issue <kbd>⌘N</kbd></button>
+          </div>
         </form>
         <div id="f-board" class="f-board"></div>`;
       F.sig.body = "board-shell";
@@ -605,6 +608,7 @@
       input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); describeTask(); } });
       $("#f-describe").addEventListener("submit", (e) => { e.preventDefault(); describeTask(); });
       window.CA.autosize(input);
+      fitBoard();
     }
     const body = $("#f-board");
     if (!b) { paint(body, `<div class="loading"><span class="spinner"></span>Loading the board…</div>`, "board"); return; }
@@ -631,22 +635,91 @@
     // Keep each column's scroll position across a re-render.
     const scroll = $$(".col", body).map((c) => [c.className, $(".col-body", c).scrollTop]);
     const left = $(".board", body)?.scrollLeft || 0;
-    const toggles = present.map(([key, title]) => `<button class="col-toggle t-${key}" role="switch" aria-checked="${!hidden.has(key)}" data-col-toggle="${key}" title="${hidden.has(key) ? "Show" : "Hide"} the ${title} column"><span class="mark"></span>${title}</button>`).join("");
+    const hint = ([key, title]) => `${hidden.has(key) ? "Show" : "Hide"} the ${title} column`;
+    const toggles = present.map(([key, title]) => `<button class="col-toggle t-${key}" role="switch" aria-checked="${!hidden.has(key)}" data-col-toggle="${key}" title="${hint([key, title])}"><span class="mark"></span>${title}</button>`).join("");
+    // What the switches collapse into when the row is too narrow for them (fitBoard): one control that says how many columns are off, and a menu of them all.
+    const off = present.filter(([key]) => hidden.has(key)).length;
+    const choice = ([key, title]) => `<button class="t-${key}" role="menuitemcheckbox" aria-checked="${!hidden.has(key)}" data-col-toggle="${key}" title="${hint([key, title])}"><span class="mark"></span>${title}${ICONS.check}</button>`;
+    const pick = !present.length ? "" : `
+      <div class="menu-wrap col-pick">
+        <button class="col-toggle col-pick-btn" data-col-menu aria-haspopup="menu" aria-expanded="${!!F.colMenu}" title="Show or hide columns">Columns${off ? ` · ${off} hidden` : ""}${ICONS.chev}</button>
+        <div class="menu" role="menu" aria-label="Columns shown on the board"${F.colMenu ? "" : " hidden"}>${present.map(choice).join("")}</div>
+      </div>`;
     const none = '<div class="board-empty">Every column is hidden. Switch one back on above.</div>';
-    if (paint(body, `<div class="col-toggles" role="group" aria-label="Columns shown on the board">${toggles}</div><div class="board">${cols || none}</div>`, "board")) {
+    const held = document.activeElement?.closest?.(".col-toggles [data-col-toggle]")?.dataset.colToggle;   // the keyboard is on a column's switch or menu entry
+    if (paint(body, `<div class="col-toggles" role="group" aria-label="Columns shown on the board">${toggles}${pick}</div><div class="board">${cols || none}</div>`, "board")) {
       for (const [cls, top] of scroll) { const col = $$(".col", body).find((c) => c.className === cls); if (col) $(".col-body", col).scrollTop = top; }
       $(".board", body).scrollLeft = left;
+      fitBoard();
+      if (held) focusColumn(held);   // the repaint replaced what had the keyboard
     }
     F.boardKnown = new Set(b.items.map((i) => `${i.item_id}:${COLUMNS.find((c) => c.statuses.includes(i.status))?.key}`));
   }
 
-  /** A column's toggle was clicked: hide the column or show it again, and remember that across launches. */
+  /** A column's switch, or its entry in the "Columns" menu, was clicked: hide the column or show it again, and remember that across launches. */
   function toggleColumn(key) {
     const hidden = F.hiddenCols || (F.hiddenCols = new Set());
     if (!hidden.delete(key)) hidden.add(key);
-    renderBoard();
-    $(`[data-col-toggle="${key}"]`)?.focus();   // the board was repainted: keep the keyboard where it was
+    renderBoard();   // an open "Columns" menu stays open, so several columns can be changed
+    focusColumn(key);   // the board was repainted: keep the keyboard where it was
     api().save_ui_pref("hidden_columns", [...hidden]).catch(() => { /* not critical */ });
+  }
+
+  /** Put the keyboard on a column's control: its switch or its entry in the open "Columns" menu, whichever is showing. */
+  function focusColumn(key) {
+    const row = $(".col-toggles", $("#f-board"));
+    if (!row) return;
+    ($$(`[data-col-toggle="${key}"]`, row).find((el) => el.offsetParent) || $("[data-col-menu]", row))?.focus();
+  }
+
+  const DESCRIBE_TEXT_MIN = 180;   // px of text the "describe a task" box keeps beside its buttons before they drop below it
+
+  /** Keep the top of the Board tab tidy at whatever width the main panel has, the way fitTabs() does
+   *  for the tab bar: each part tries its layouts widest first and leaves the first that fits in
+   *  data-fit for styles.css. What fits depends only on the contents and the width, never on the
+   *  layout it was in, so nothing flips back and forth at a threshold.
+   *  The "describe a task" box: everything on one row (0), then without the ⌘N hint (1), then the
+   *  text on a row of its own above both buttons (2), then that drawn tighter (3).
+   *  The column switches: all on one row (0), or folded into one "Columns" control with a menu (1). */
+  function fitBoard() {
+    const box = $("#f-describe"), input = $("#f-describe-input");
+    if (!box || !box.clientWidth) return;   // another tab is showing, or the panel is hidden
+    const acts = $(".f-describe-acts", box);
+    let fit = 0;
+    for (; fit < 3; fit++) {
+      box.dataset.fit = fit;
+      if (fit < 2) { if (input.clientWidth >= DESCRIBE_TEXT_MIN) break; continue; }
+      const style = getComputedStyle(box);
+      if (acts.offsetWidth <= box.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight)) break;
+    }
+    box.dataset.fit = fit;
+
+    const row = $(".col-toggles", $("#f-board"));
+    const last = row && $$('.col-toggle[role="switch"]', row).pop();
+    if (!last) return;
+    row.dataset.fit = 0;
+    const room = row.getBoundingClientRect().right - (parseFloat(getComputedStyle(row).paddingRight) || 0);
+    const fits = last.getBoundingClientRect().right <= room + 0.5;   // the switches neither shrink nor wrap, so this is "they all fit"
+    row.dataset.fit = fits ? 0 : 1;
+    if (fits) closeColMenu();   // the switches are back: an open menu has nothing to hang from
+  }
+
+  /** Open or close the list of columns under the collapsed "Columns" control, and put the keyboard where it is. */
+  function toggleColMenu() {
+    if (closeColMenu()) return;
+    F.colMenu = true;
+    renderBoard();
+    $(".col-pick .menu button", $("#f-board"))?.focus();
+  }
+
+  function closeColMenu() {
+    if (!F.colMenu) return false;
+    const held = !!document.activeElement?.closest?.(".col-pick");   // the keyboard was in the menu: hand it back to the control
+    F.colMenu = false;
+    if (F.tab !== "board") return true;   // the board, and the menu with it, is gone already
+    renderBoard();
+    if (held) $(".col-pick-btn", $("#f-board"))?.focus();
+    return true;
   }
 
   // ---------------------------------------------------------------- see all
@@ -1977,7 +2050,7 @@
     closeDrawer();
     F.project = id || null;
     F.tab = tab;
-    F.tabMenu = false;
+    F.tabMenu = F.colMenu = false;
     F.board = F.done = F.activity = F.backlog = null;
     F.backlogSettled = F.backlogWhole = false;
     F.boardKnown = null;
@@ -1991,7 +2064,7 @@
   function setTab(tab) {
     if (!F.project) return;
     F.tab = tab;
-    F.tabMenu = false;
+    F.tabMenu = F.colMenu = false;
     F.settingsFor = null;
     delete F.sig.body;
     renderHeader();
@@ -2152,6 +2225,7 @@
       if (e.target.closest("[data-stop-merge-all]")) return void stopMergeAll();
       const colToggle = e.target.closest("[data-col-toggle]");
       if (colToggle) return void toggleColumn(colToggle.dataset.colToggle);
+      if (e.target.closest("[data-col-menu]")) return void toggleColMenu();
       const drawerBtn = e.target.closest("[data-item-action]");
       if (drawerBtn) return void itemAction(drawerBtn.dataset.itemAction);
       const drawerTab = e.target.closest("[data-drawer-tab]");
@@ -2268,17 +2342,23 @@
     $("#f-fix-form").onsubmit = submitFix;
     $("#f-fix-text").addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) submitFix(e); });
     document.addEventListener("visibilitychange", () => { if (F.active && !document.hidden) refresh(); });
-    // The collapsed tab control's menu: a click anywhere else closes it, and the arrow keys walk its entries.
-    document.addEventListener("click", (e) => { if (!e.target.closest(".f-tabpick")) closeTabMenu(); });
-    $("#f-tabs").addEventListener("keydown", (e) => {
+    // The menus of the collapsed tab control and of the board's collapsed "Columns" control: a click anywhere else closes one, and the arrow keys walk its entries.
+    document.addEventListener("click", (e) => {
+      if (!e.target.closest(".f-tabpick")) closeTabMenu();
+      if (!e.target.closest(".col-pick")) closeColMenu();
+    });
+    $("#f-main").addEventListener("keydown", (e) => {
       const step = { ArrowDown: 1, ArrowUp: -1 }[e.key];
-      const entries = step && e.target.closest(".f-tabpick .menu") ? $$(".f-tabpick .menu button") : [];
+      const menu = step && e.target.closest(".f-tabpick .menu, .col-pick .menu");
+      const entries = menu ? $$("button", menu) : [];
       if (!entries.length) return;
       e.preventDefault();
       entries[(entries.indexOf(e.target) + step + entries.length) % entries.length].focus();
     });
     // The tab bar refits whenever the main panel's width changes: the item panel opening, its edge being dragged, the window resizing.
     if (window.ResizeObserver) new ResizeObserver(() => { if (!closeTabMenu()) fitTabs(); }).observe($("#f-tabs"));
+    // So does the top of the Board tab: the "describe a task" box and the column switches.
+    if (window.ResizeObserver) new ResizeObserver(fitBoard).observe($("#f-body"));
     wireResizer();
   }
 
@@ -2301,8 +2381,8 @@
       else if (F.project) setTab(F.tab);
     },
     leave() { F.active = false; stopPolling(); window.Assistant?.hide(); },
-    /** Escape: close the open tab menu, or else the drawer. */
-    escape() { return closeTabMenu() || closeDrawer(); },
+    /** Escape: close the open tab or "Columns" menu, or else the drawer. */
+    escape() { return closeTabMenu() || closeColMenu() || closeDrawer(); },
     /** Keyboard shortcuts while the Factory is showing. Returns true when handled. */
     key(e, mod) {
       if (stepShot(e)) return true;   // the review screen: ← and → step through the screenshots
