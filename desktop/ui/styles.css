@@ -1001,6 +1001,7 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 /* See all: every item of one column as a list, in place of the board */
 .f-all { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .f-all-head { flex: none; display: flex; align-items: center; gap: 12px; padding: 14px 22px 12px; }
+.f-all-back { width: 28px; height: 28px; margin: 0 -4px 0 -6px; border-radius: 8px; }   /* just the arrow: back to the board */
 .f-all-head h3 { margin: 0; font: 650 15px var(--display); }
 .f-all-head .n { min-width: 20px; padding: 0 6px; border-radius: 999px; background: var(--bg-active); color: var(--muted); font: 700 11px/18px var(--font); text-align: center; }
 .f-all-list { flex: 1; min-height: 0; overflow-y: auto; padding: 0 22px 30px; }

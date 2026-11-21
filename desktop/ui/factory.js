@@ -653,7 +653,7 @@
     }
     const head = `
       <div class="f-all-head">
-        <button class="btn btn-secondary btn-sm" data-ftab="board">${IC.back}Back to board</button>
+        <button class="btn btn-icon f-all-back" data-ftab="board" title="Back to board" aria-label="Back to board">${IC.back}</button>
         <h3>${backlog ? "Backlog" : esc(col?.title || "")}</h3>${rows ? `<span class="n">${rows.length}</span>` : ""}
       </div>`;
     if (!rows) { paint(body, `<div class="f-all">${head}<div class="loading"><span class="spinner"></span>Loading every item…</div></div>`, "body"); return; }
