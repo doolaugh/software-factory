@@ -1764,7 +1764,7 @@
     const steps = (live?.steps || []).map(stepHtml).filter(Boolean).slice(-14);
     return `
       <section class="dr-section"><h5>Live${live?.at ? `<span class="live-when">${timeAgo(live.at) === "now" ? "just now" : `${timeAgo(live.at)} ago`}</span>` : ""}</h5>
-        <div class="live">${steps.join("") || '<div class="muted">The sandbox is starting. The agent’s steps appear here within a minute.</div>'}</div>
+        <div class="dr-live">${steps.join("") || '<div class="muted">The sandbox is starting. The agent’s steps appear here within a minute.</div>'}</div>
       </section>`;
   }
 

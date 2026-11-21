@@ -1479,7 +1479,7 @@ body.side-collapsed .sidebar-footer .side-toggle { order: -1; }
 
 /* ---- item panel: live steps, plan, notes ---- */
 .live-when { margin-left: 8px; font-weight: 500; color: var(--text-faint); text-transform: none; letter-spacing: 0; }
-.live { display: flex; flex-direction: column; gap: 5px; padding: 10px 12px; border-radius: 12px; background: var(--bg-subtle); font-size: 12px; line-height: 1.45; }
+.dr-live { display: flex; flex-direction: column; gap: 5px; padding: 10px 12px; border-radius: 12px; background: var(--bg-subtle); font-size: 12px; line-height: 1.45; }
 .lv { min-width: 0; overflow-wrap: anywhere; }
 .lv.st { color: var(--muted); font-weight: 650; }
 .lv.call { display: flex; gap: 8px; align-items: baseline; }
