@@ -819,7 +819,8 @@
       paint(body, `<div class="empty-state">${IC.clock}<h4>Nothing has happened yet</h4><p>Every step an agent takes on this project's items is recorded here.</p></div>`, "body");
       return;
     }
-    paint(body, `<div class="f-feed">${feed.map((e) => {
+    const top = $(".f-feed", body)?.scrollTop || 0;   // keep the place in the feed across a refresh
+    const painted = paint(body, `<div class="f-feed">${feed.map((e) => {
       const [cls, icon] = eventIcon(e);
       return `
         <button class="f-feed-row" data-item="${esc(e.item_id)}">
@@ -828,6 +829,7 @@
           <span class="what"><b>${esc(ref(e.item_id))} ${esc(e.title)}</b><span>${esc(e.message)}</span></span>
         </button>`;
     }).join("")}</div>`, "body");
+    if (painted) $(".f-feed", body).scrollTop = top;
   }
 
   // ---------------------------------------------------------------- project form
