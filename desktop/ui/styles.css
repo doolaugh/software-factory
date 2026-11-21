@@ -1282,7 +1282,8 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 .as-model-note { flex-shrink: 100; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-weight: 500; color: var(--amber); white-space: nowrap; }
 /* A narrow panel takes room from the bar in this order: the checkout path (cut short, then gone), the
    dropdown and the "Other model id…" box down to their 130px floor, the "Model" label, the bar's own
-   padding. "New chat" never moves out. An item's compact bar has no model picker and is left alone. */
+   padding. "New chat" never moves out. An item's compact bar has no model picker: there only the path
+   gives way, in the same two steps, and the buttons after it keep their width. */
 .as-ws-slot { display: flex; min-width: 0; container: as-ws / inline-size; }   /* the spacer, with the path in it: it gets only what is left over */
 .as-ws-slot .meta-link { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 @container as-ws (max-width: 72px) { .as-ws-slot .meta-link { display: none; } }   /* too little left to say anything */
@@ -1367,6 +1368,7 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 .dr-tabs { display: flex; gap: 4px; margin: 12px 0 -4px; }
 .dr-tabs .tab { padding: 5px 12px; font-size: 12.5px; }
 .as-bar.compact { padding: 6px 12px; justify-content: flex-end; }
+.as-bar.compact > .btn { flex: none; }   /* the checkout path gives way to the buttons (.as-ws-slot), never the other way round */
 .dr-main .as .turn, .dr-main .as .composer, .dr-main .as-empty { width: calc(100% - 32px); }
 .dr-main .as .composer { margin-bottom: 14px; }
 .dr-main .as-empty { margin-top: 5vh; }

@@ -122,12 +122,81 @@ def test_the_other_model_id_box_keeps_the_same_floor_and_new_chat_stays_in(brows
     page.close()
 
 
-def test_an_items_compact_bar_is_laid_out_as_before(browser):
-    page = open_chat(browser, item="7")
-    assert page.evaluate("[...document.querySelector('.as-bar.compact').children].map((el) => el.id || el.className)") == ["as-ws", "spacer", "as-reset"]
+# An item's compact bar: the path, any buttons after it, "New chat". No model picker.
+ITEM_WIDTHS = [640, 520, 468, 400, 340, 300]   # the item panel; 300px is the narrowest it gets (--drawer-min)
+HIDE_AT = 72   # with this much room or less the path says nothing worth showing
+# Stands in for a second button in the bar, such as "Turn into issues": 122px wide whatever the fonts here are.
+SECOND_BUTTON = '<button class="btn btn-secondary btn-sm" id="as-issues" style="width:122px;padding:0;justify-content:center">Turn into issues</button>'
+# `inner` is the bar inside its padding, `room` what the buttons leave for the path.
+ITEM_MEASURE = """() => {
+  const box = (s) => {
+    const el = document.querySelector(s), b = el?.getBoundingClientRect();
+    return b && b.width && b.height ? { left: b.left, right: b.right, width: b.width, height: b.height } : null;
+  };
+  const el = document.querySelector(".as-bar.compact"), bar = el.getBoundingClientRect(), style = getComputedStyle(el);
+  const ws = document.querySelector("#as-ws");
+  return { height: bar.height, inner: { left: bar.left + parseFloat(style.paddingLeft), right: bar.right - parseFloat(style.paddingRight) },
+           room: document.querySelector(".as-ws-slot").getBoundingClientRect().width, cut: ws.scrollWidth > ws.clientWidth,
+           path: box("#as-ws"), second: box("#as-issues"), reset: box("#as-reset") };
+}"""
+
+
+def measure_item(page, width):
+    page.evaluate("(w) => { document.querySelector('#host').style.width = `${w}px`; }", width)
+    return page.evaluate(ITEM_MEASURE)
+
+
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+@pytest.mark.parametrize("second_button", [False, True])
+def test_an_items_compact_bar_cuts_the_path_at_its_end_and_never_at_the_left(browser, scheme, second_button):
+    page = open_chat(browser, item="7", scheme=scheme)
+    if second_button:
+        page.evaluate("(html) => document.querySelector('#as-reset').insertAdjacentHTML('beforebegin', html)", SECOND_BUTTON)
+    bars = {w: measure_item(page, w) for w in ITEM_WIDTHS}
+    wide = bars[640]
+    whole = wide["path"]["width"]
+    assert not wide["cut"] and bool(wide["second"]) == second_button
+    for width, bar in bars.items():
+        inner = bar["inner"]
+        assert inner == {"left": 12, "right": width - 12}, (width, bar)
+        assert bar["height"] == wide["height"], (width, bar)
+        # One row, in order, nothing over anything else, all of it inside the bar's padding.
+        shown = [bar[part] for part in ("path", "second", "reset") if bar[part]]
+        for left, right in zip(shown, shown[1:]):
+            assert left["right"] <= right["left"] + 0.5, (width, bar)
+        assert shown[0]["left"] >= inner["left"] - 0.5, (width, bar)
+        # The buttons are where they are with all the room: full width, against the right edge.
+        assert bar["reset"]["right"] == pytest.approx(inner["right"], abs=0.5), (width, bar)
+        for part in ("second", "reset"):
+            if wide[part]:
+                assert bar[part]["width"] == wide[part]["width"], (width, bar)
+                assert width - bar[part]["right"] == pytest.approx(640 - wide[part]["right"], abs=0.5), (width, bar)
+        # The path starts at the left padding and has what the buttons leave: all of it, cut at its end, or gone.
+        if bar["room"] <= HIDE_AT:
+            assert not bar["path"], (width, bar)
+            continue
+        assert bar["path"]["left"] == pytest.approx(inner["left"], abs=0.5), (width, bar)
+        assert bar["path"]["width"] == pytest.approx(min(whole, bar["room"]), abs=0.5), (width, bar)
+        assert bar["path"]["height"] == wide["path"]["height"], (width, bar)   # still one line
+        if bar["room"] >= whole:
+            assert not bar["cut"], (width, bar)
+        elif bar["room"] < whole - 1:
+            assert bar["cut"], (width, bar)
+    # The narrowest panel cuts the path short beside "New chat" alone, and has no room for it beside two buttons.
+    if second_button:
+        assert not bars[300]["path"] and any(bar["path"] and bar["cut"] for bar in bars.values())
+    else:
+        assert bars[300]["path"] and bars[300]["cut"]
     styles = page.evaluate("""() => {
       const bar = getComputedStyle(document.querySelector(".as-bar")), ws = getComputedStyle(document.querySelector("#as-ws"));
-      return [bar.containerType, bar.paddingLeft, bar.columnGap, ws.overflow, ws.textOverflow, ws.minWidth];
+      return [bar.containerType, bar.columnGap, ws.overflow, ws.textOverflow, ws.whiteSpace];
     }""")
-    assert styles == ["normal", "12px", "14px", "visible", "clip", "auto"]
+    assert styles == ["normal", "14px", "hidden", "ellipsis", "nowrap"]   # not an as-bar container: those rules are the model picker's
+
+    # Cut short or not, a click on the path shows the checkout.
+    for width in (640, min(w for w, bar in bars.items() if bar["path"] and bar["cut"])):
+        measure_item(page, width)
+        page.click("#as-ws")
+    assert page.evaluate("window.revealed") == ["demo", "demo"]
+    assert page.get_attribute("#as-ws", "title") == "Show the local checkout in Finder"
     page.close()
