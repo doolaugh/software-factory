@@ -196,6 +196,15 @@ def _kill(proc: subprocess.Popen) -> None:
         pass
 
 
+def _shell() -> str:
+    """The shell run_command uses: the person's own ($SHELL) when it is there, otherwise
+    zsh as on a Mac, otherwise whichever of bash and sh this machine has."""
+    for shell in (os.environ.get("SHELL"), "/bin/zsh", "/bin/bash", "/bin/sh"):
+        if shell and os.path.isfile(shell) and os.access(shell, os.X_OK):
+            return shell
+    return "/bin/sh"
+
+
 class Chat:
     """One project's conversation: the Bedrock message list, the events the UI
     shows, and anything the assistant left running."""
@@ -876,7 +885,7 @@ class AssistantApi:
                                                "note": f"Runs in {str(workspace).replace(home, '~', 1)}"})
         env = {**os.environ, "PATH": tool_path()}
         env.pop("GITHUB_TOKEN", None)
-        shell = os.environ.get("SHELL") or "/bin/zsh"
+        shell = _shell()
         if args.get("background"):
             process_id = f"p{len(chat.procs) + 1}"
             log_path = CHATS / chat.project_id / f"{chat.item_id or 'project'}-{process_id}.log"

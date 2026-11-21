@@ -165,6 +165,26 @@ def test_commands_wait_for_approval(origin):
     assert not (assistant_api.WORKSPACES / "demo" / "made.txt").exists()
 
 
+def test_the_command_shell_is_one_this_machine_has(tmp_path, monkeypatch):
+    present = {"/bin/zsh", "/bin/bash", "/bin/sh"}
+    monkeypatch.setattr(assistant_api.os.path, "isfile", lambda path: str(path) in present)
+    monkeypatch.setattr(assistant_api.os, "access", lambda path, mode: True)
+
+    monkeypatch.delenv("SHELL", raising=False)
+    assert assistant_api._shell() == "/bin/zsh"                 # a Mac: zsh stays the choice
+    monkeypatch.setenv("SHELL", "/bin/bash")
+    assert assistant_api._shell() == "/bin/bash"                # the person's own shell wins
+    monkeypatch.setenv("SHELL", str(tmp_path / "gone"))
+    assert assistant_api._shell() == "/bin/zsh"                 # ...unless it points at nothing
+
+    present.discard("/bin/zsh")                                 # the sandbox image: no zsh
+    assert assistant_api._shell() == "/bin/bash"
+    monkeypatch.delenv("SHELL")
+    assert assistant_api._shell() == "/bin/bash"
+    present.discard("/bin/bash")
+    assert assistant_api._shell() == "/bin/sh"
+
+
 def test_background_commands_are_tracked_and_stopped(origin):
     api = Api(origin, [
         [use("checkout")],

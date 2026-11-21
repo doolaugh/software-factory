@@ -3,6 +3,8 @@ import tempfile
 
 # Before anything imports factory.config / agent.workspace.
 os.environ.update({
+    # FACTORY_REGION too: the sandbox runtime sets it, and factory.config prefers it over AWS_REGION.
+    "FACTORY_REGION": "us-west-2",
     "AWS_REGION": "us-west-2", "AWS_DEFAULT_REGION": "us-west-2", "AWS_ACCESS_KEY_ID": "test",
     "AWS_SECRET_ACCESS_KEY": "test", "FACTORY_TABLE": "factory-test", "FACTORY_BUCKET": "",
     "WORKSPACE_ROOT": tempfile.mkdtemp(prefix="cloudagent-test-"),
