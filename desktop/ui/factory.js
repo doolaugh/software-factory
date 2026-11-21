@@ -14,6 +14,7 @@
     overview: null,        // factory_overview()
     project: null,         // selected project id, or null for the overview
     tab: "board",
+    tabMenu: false,        // the list of tabs under the collapsed tab control is open (the bar is too narrow for the pills)
     board: null,           // factory_board(project)
     all: null,             // key of the column whose "See all" view is open (the "all" tab): "backlog" or one of COLUMNS
     done: null,            // factory_done(project): every finished item, for the Done column's "See all" view
@@ -379,7 +380,10 @@
   function renderHeader() {
     const o = F.overview;
     const p = project();
-    const sync = `<button class="btn btn-secondary btn-sm" data-f="sync" title="Check the tracker and start agents now instead of waiting for the next minute">${IC.sync}Sync now</button>`;
+    const sync = `<button class="btn btn-secondary btn-sm btn-icon" data-f="sync" aria-label="Sync now" title="Sync now: check the tracker and start agents now instead of waiting for the next minute">${IC.sync}</button>`;
+    // Pause keeps its words while the row has room for them; fitTabs() leaves only the icon when it doesn't.
+    const pause = (action, on, label, title) => `<button class="btn btn-secondary btn-sm f-pause" data-f="${action}" aria-label="${label}" title="${title}">${on ? IC.play : IC.pause}<span class="lbl">${label}</span></button>`;
+    const bar = (html) => { if (paint($("#f-tabs"), html, "tabs")) fitTabs(); };
     if (!p) {
       $("#f-title").textContent = o.needs.length ? `${o.needs.length} ${o.needs.length === 1 ? "thing needs" : "things need"} you` : "Nothing needs you";
       paint($("#f-meta"), `
@@ -387,12 +391,12 @@
         <span>${plural(o.projects.length, "project")}</span><span class="meta-sep">·</span>
         <span>${plural(o.working.length, "agent")} at work</span><span class="meta-sep">·</span>
         <button class="meta-link" data-f="dashboard">CloudWatch dashboard</button>`, "meta");
-      paint($("#f-tabs"), `
+      bar(`
         <span class="spacer"></span>
         <div class="f-actions">
           ${sync}
-          <button class="btn btn-secondary btn-sm" data-f="pause-all">${o.paused ? `${IC.play}Resume factory` : `${IC.pause}Pause factory`}</button>
-        </div>`, "tabs");
+          ${pause("pause-all", o.paused, o.paused ? "Resume factory" : "Pause factory", o.paused ? "Let agents start again on every project" : "Stop new agents starting on every project. Ones already working finish.")}
+        </div>`);
       return;
     }
     const paused = p.paused || o.paused;
@@ -403,14 +407,57 @@
       <span class="meta-sep">·</span>
       <span class="tag-chip">${esc(TRACKER_LABEL[p.tracker_type] || p.tracker_type)} · label “${esc(p.trigger_label)}”</span>
       <span class="meta-sep">·</span>${slotsHtml(p)}${usageHtml(p)}`, "meta");
-    const tab = (key, label, n) => `<button role="tab" class="tab" data-ftab="${key}" aria-selected="${F.tab === key || (key === "board" && F.tab === "all")}">${label} <kbd>⌘${n}</kbd></button>`;
-    paint($("#f-tabs"), `
-      ${tab("board", "Board", 1)}${tab("assistant", "Assistant", 2)}${tab("activity", "Activity", 3)}${tab("settings", "Configuration", 4)}
+    const TABS = [["board", "Board"], ["assistant", "Assistant"], ["activity", "Activity"], ["settings", "Configuration"]];
+    const current = F.tab === "all" ? "board" : F.tab;   // a column's "See all" view belongs to the board
+    const tab = ([key, label], n) => `<button role="tab" class="tab" data-ftab="${key}" aria-selected="${key === current}">${label} <kbd>⌘${n + 1}</kbd></button>`;
+    // What the pills collapse into when the row is too narrow for them (fitTabs): the current tab's name, and a menu of all four.
+    const name = TABS.find(([key]) => key === current)?.[1] || "Board";
+    const choice = ([key, label], n) => `<button role="menuitemradio" aria-checked="${key === current}" data-ftab="${key}">${label}<kbd>⌘${n + 1}</kbd></button>`;
+    bar(`
+      ${TABS.map(tab).join("")}
+      <div class="menu-wrap f-tabpick">
+        <button class="tab f-tabpick-btn" data-tab-menu aria-haspopup="menu" aria-expanded="${!!F.tabMenu}" aria-label="${name}: switch tab" title="Switch tab"><span class="lbl">${name}</span>${ICONS.chev}</button>
+        <div class="menu" role="menu" aria-label="Tabs"${F.tabMenu ? "" : " hidden"}>${TABS.map(choice).join("")}</div>
+      </div>
       <span class="spacer"></span>
       <div class="f-actions">
         ${sync}
-        <button class="btn btn-secondary btn-sm" data-f="pause-project" title="${p.paused ? "Let agents start on this project again" : "Stop new agents starting on this project. Ones already working finish."}">${p.paused ? `${IC.play}Resume` : `${IC.pause}Pause`}</button>
-      </div>`, "tabs");
+        ${pause("pause-project", p.paused, p.paused ? "Resume" : "Pause", p.paused ? "Let agents start on this project again" : "Stop new agents starting on this project. Ones already working finish.")}
+      </div>`);
+  }
+
+  /** Keep the tab bar on one row at whatever width the main panel has. Tries the row in full (0),
+   *  then with Pause as an icon (1), then with the tabs folded into one menu (2), and leaves the
+   *  first that fits in data-fit for styles.css. What fits depends only on the row's contents and
+   *  the width, never on the level it was at, so it cannot flip back and forth at a threshold. */
+  function fitTabs() {
+    const bar = $("#f-tabs"), actions = $(".f-actions", bar);
+    if (!actions || !bar.clientWidth) return;   // nothing painted yet, or the panel is hidden
+    const room = bar.getBoundingClientRect().right - (parseFloat(getComputedStyle(bar).paddingRight) || 0);
+    let fit = 0;
+    for (; fit < 2; fit++) {
+      bar.dataset.fit = fit;
+      if (actions.getBoundingClientRect().right <= room + 0.5) break;   // nothing in the row shrinks but the spacer, so this is "it all fits"
+    }
+    bar.dataset.fit = fit;
+    if (fit < 2) closeTabMenu();   // the pills are back: an open menu has nothing to hang from
+  }
+
+  /** Open or close the list of tabs under the collapsed control, and put the keyboard where it is. */
+  function toggleTabMenu() {
+    if (closeTabMenu()) return;
+    F.tabMenu = true;
+    renderHeader();
+    $('.f-tabpick [aria-checked="true"]', $("#f-tabs"))?.focus();
+  }
+
+  function closeTabMenu() {
+    if (!F.tabMenu) return false;
+    const held = !!document.activeElement?.closest?.(".f-tabpick");   // the keyboard was in the menu: hand it back to the control
+    F.tabMenu = false;
+    renderHeader();
+    if (held) $(".f-tabpick-btn", $("#f-tabs"))?.focus();
+    return true;
   }
 
   // ---------------------------------------------------------------- overview
@@ -1930,6 +1977,7 @@
     closeDrawer();
     F.project = id || null;
     F.tab = tab;
+    F.tabMenu = false;
     F.board = F.done = F.activity = F.backlog = null;
     F.backlogSettled = F.backlogWhole = false;
     F.boardKnown = null;
@@ -1943,6 +1991,7 @@
   function setTab(tab) {
     if (!F.project) return;
     F.tab = tab;
+    F.tabMenu = false;
     F.settingsFor = null;
     delete F.sig.body;
     renderHeader();
@@ -2117,6 +2166,7 @@
       if (href) return void api().open_url(href.dataset.href);
       const link = e.target.closest(".dr-desc a[href]");
       if (link) { e.preventDefault(); return void api().open_url(link.href); }
+      if (e.target.closest("[data-tab-menu]")) return void toggleTabMenu();
       const tab = e.target.closest("[data-ftab]");
       if (tab) return void setTab(tab.dataset.ftab);
       const all = e.target.closest("[data-see-all]");
@@ -2218,6 +2268,17 @@
     $("#f-fix-form").onsubmit = submitFix;
     $("#f-fix-text").addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) submitFix(e); });
     document.addEventListener("visibilitychange", () => { if (F.active && !document.hidden) refresh(); });
+    // The collapsed tab control's menu: a click anywhere else closes it, and the arrow keys walk its entries.
+    document.addEventListener("click", (e) => { if (!e.target.closest(".f-tabpick")) closeTabMenu(); });
+    $("#f-tabs").addEventListener("keydown", (e) => {
+      const step = { ArrowDown: 1, ArrowUp: -1 }[e.key];
+      const entries = step && e.target.closest(".f-tabpick .menu") ? $$(".f-tabpick .menu button") : [];
+      if (!entries.length) return;
+      e.preventDefault();
+      entries[(entries.indexOf(e.target) + step + entries.length) % entries.length].focus();
+    });
+    // The tab bar refits whenever the main panel's width changes: the item panel opening, its edge being dragged, the window resizing.
+    if (window.ResizeObserver) new ResizeObserver(() => { if (!closeTabMenu()) fitTabs(); }).observe($("#f-tabs"));
     wireResizer();
   }
 
@@ -2240,8 +2301,8 @@
       else if (F.project) setTab(F.tab);
     },
     leave() { F.active = false; stopPolling(); window.Assistant?.hide(); },
-    /** Escape: close the drawer. */
-    escape() { return closeDrawer(); },
+    /** Escape: close the open tab menu, or else the drawer. */
+    escape() { return closeTabMenu() || closeDrawer(); },
     /** Keyboard shortcuts while the Factory is showing. Returns true when handled. */
     key(e, mod) {
       if (stepShot(e)) return true;   // the review screen: ← and → step through the screenshots

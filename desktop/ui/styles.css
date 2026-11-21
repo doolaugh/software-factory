@@ -883,6 +883,23 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 }
 .f-main .tabs { min-height: 53px; }
 .f-actions { display: flex; align-items: center; gap: 8px; }
+/* The project tab bar is one row at any width. Nothing in it shrinks but the spacer, so factory.js (fitTabs)
+   can tell when the row is too wide for the panel; it sets data-fit to how much has to collapse:
+   1 leaves Pause as an icon, 2 also folds the four tabs into one control with a menu. */
+.f-main .tabs > :not(.spacer) { flex: none; }
+.f-actions .btn-icon, .tabs[data-fit="1"] .f-pause, .tabs[data-fit="2"] .f-pause { width: 29px; padding: 0; justify-content: center; }
+.f-actions .btn-icon { color: inherit; }
+.tabs[data-fit="1"] .f-pause .lbl, .tabs[data-fit="2"] .f-pause .lbl { display: none; }
+.f-tabpick { display: none; }
+.tabs[data-fit="2"] > .tab { display: none; }
+.tabs[data-fit="2"] > .f-tabpick { display: block; flex: 0 1 auto; min-width: 0; }   /* the one thing that gives, should even this be too wide */
+.tab.f-tabpick-btn, .tab.f-tabpick-btn:hover { max-width: 100%; color: var(--panel); background: var(--ink); }
+.f-tabpick-btn .lbl { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.f-tabpick-btn .chev { color: inherit; opacity: 0.7; transform: rotate(90deg); }
+.f-tabpick-btn[aria-expanded="true"] .chev { transform: rotate(-90deg); }
+.f-tabpick .menu { left: 0; right: auto; min-width: 190px; }
+.f-tabpick .menu button { display: flex; align-items: center; }
+.f-tabpick .menu button[aria-checked="true"] { background: var(--bg-active); font-weight: 650; }
 .f-body { overflow: hidden; }
 .status-pill.paused { background: var(--amber-soft); color: var(--amber); }
 .status-pill.paused .dot { background: var(--amber); }
@@ -1276,7 +1293,6 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 
 /* While the item panel is open the main panel is narrower: drop what won't fit. */
 .has-drawer .f-main .band-scene, .has-drawer .f-main .tab kbd, .has-drawer .f-main .f-actions kbd { display: none; }
-.has-drawer .f-main .tabs { flex-wrap: wrap; row-gap: 8px; }
 .has-drawer .f-main .session-meta { flex-wrap: wrap; row-gap: 4px; }
 /* Beside a wide drawer the "describe a task" box is too tight for one row: its buttons drop below the text. */
 .has-drawer .f-describe { flex-wrap: wrap; justify-content: flex-end; row-gap: 6px; }

@@ -180,8 +180,14 @@ Everything above is also in the desktop app (`cloudagent-desktop`, or
   the item's history. A note on a queued item is read when the agent starts.
 - **Request changes**, **Retry**, **Retry with instructions**, **Try it
   locally** and **Approve plan** are buttons on the item; **Pause** and **Sync
-  now** are beside the tabs. Request changes and notes have a **remember
-  this** box that adds the text to the project's instructions.
+  now** (the circular arrow) are beside the tabs. Request changes and notes
+  have a **remember this** box that adds the text to the project's
+  instructions.
+- **The tab bar stays on one row.** When the main panel is too narrow for it
+  (an item is open and its panel dragged wide, or the window is small), Pause
+  shrinks to its icon first, and then the four tabs fold into one button that
+  shows the current tab and opens a list of all four. ⌘1 to ⌘4 work either
+  way.
 - **A PRD's plan** is listed on the item in dependency order, with each
   sub-task's size and what it waits for. Untick sub-tasks to release only
   part of the plan; a task brings the tasks it depends on with it, and the
