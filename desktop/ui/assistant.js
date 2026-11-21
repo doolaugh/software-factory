@@ -300,17 +300,19 @@
   }
 
   function skeleton(el) {
+    const ws = '<button class="meta-link" id="as-ws" hidden title="Show the local checkout in Finder"></button>';
+    // Next to the model picker the path sits inside the spacer, so it only ever gets the room nothing
+    // else in the bar wants (.as-ws-slot in styles.css). An item's compact bar keeps the two apart.
     el.innerHTML = `
       <div class="as">
         <div class="as-bar${A.item ? " compact" : ""}">
           ${A.item ? "" : `<div class="as-model" id="as-model-box" title="The Bedrock model that answers, called in your AWS account" hidden>
             <label for="as-model">Model</label>
-            <select id="as-model"></select>
+            <select id="as-model" aria-label="Model"></select>
             <input id="as-model-id" class="code" placeholder="us.anthropic.claude-sonnet-5-5" spellcheck="false" autocomplete="off" aria-label="Model id" title="Any Bedrock model id or inference profile your account can call" hidden>
             <span class="as-model-note" id="as-model-note" hidden>Couldn't load the model list</span>
           </div>`}
-          <button class="meta-link" id="as-ws" hidden title="Show the local checkout in Finder"></button>
-          <span class="spacer"></span>
+          ${A.item ? `${ws}<span class="spacer"></span>` : `<span class="spacer as-ws-slot">${ws}</span>`}
           <button class="btn btn-ghost btn-sm" id="as-reset">New chat</button>
         </div>
         <div class="conversation" id="as-convo"><div class="loading"><span class="spinner"></span>Loading…</div></div>

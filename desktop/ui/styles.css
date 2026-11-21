@@ -1242,11 +1242,40 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 .as-bar { display: flex; align-items: center; gap: 14px; padding: 9px 20px; border-bottom: 1.5px solid var(--line); font-size: 12.5px; }
 .as-model { display: flex; align-items: center; gap: 8px; min-width: 0; color: var(--text-muted); font-weight: 650; }
 .as-model label { flex: none; }
-.as-model select, .as-model input { min-width: 0; height: 30px; padding: 0 9px; border: 1.5px solid var(--line); border-radius: 9px; background: var(--bg-subtle); color: var(--text); outline: 0; }
-.as-model select { max-width: 300px; font: inherit; font-weight: 500; }
+.as-model select, .as-model input { min-width: 130px; height: 30px; padding: 0 9px; border: 1.5px solid var(--line); border-radius: 9px; background: var(--bg-subtle); color: var(--text); outline: 0; }
+.as-model select { max-width: 300px; font: inherit; font-weight: 500; text-overflow: ellipsis; }
 .as-model input { width: 290px; font: 12px var(--mono); }
 .as-model select:focus, .as-model input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
-.as-model-note { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-weight: 500; color: var(--amber); white-space: nowrap; }
+.as-model-note { flex-shrink: 100; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-weight: 500; color: var(--amber); white-space: nowrap; }
+/* A narrow panel takes room from the bar in this order: the checkout path (cut short, then gone), the
+   dropdown and the "Other model id…" box down to their 130px floor, the "Model" label, the bar's own
+   padding. "New chat" never moves out. An item's compact bar has no model picker and is left alone. */
+.as-ws-slot { display: flex; min-width: 0; container: as-ws / inline-size; }   /* the spacer, with the path in it: it gets only what is left over */
+.as-ws-slot .meta-link { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@container as-ws (max-width: 72px) { .as-ws-slot .meta-link { display: none; } }   /* too little left to say anything */
+/* These widths are the bar's content box, 40px less than the panel. A container can't restyle itself,
+   so its padding and gaps are pulled in from its children. With the text box showing, each step comes
+   140px sooner, and under 400px of panel the two fields share what is left rather than push "New chat" out. */
+.as-bar:not(.compact) { container: as-bar / inline-size; }
+@container as-bar (max-width: 300px) {
+  .as-model label, .as-model-note { display: none; }   /* the select carries aria-label="Model" */
+}
+@container as-bar (max-width: 250px) {
+  .as-model { margin-left: -8px; }
+  .as-ws-slot { margin-inline: -6px; }
+  #as-reset { margin-right: -8px; }
+}
+@container as-bar (max-width: 440px) {
+  .as-model:has(input:not([hidden])) :is(label, .as-model-note) { display: none; }
+}
+@container as-bar (max-width: 390px) {
+  .as-bar:has(.as-model input:not([hidden])) .as-model { margin-left: -8px; }
+  .as-bar:has(.as-model input:not([hidden])) .as-ws-slot { margin-inline: -6px; }
+  .as-bar:has(.as-model input:not([hidden])) #as-reset { margin-right: -8px; }
+}
+@container as-bar (max-width: 359px) {
+  .as-model:has(input:not([hidden])) :is(select, input) { min-width: 56px; }
+}
 .as .conversation { padding-top: 20px; }
 .as .composer { flex: none; }
 .as-empty { margin: 9vh auto 0; width: min(620px, 100% - 48px); display: flex; flex-direction: column; gap: 10px; text-align: center; }
