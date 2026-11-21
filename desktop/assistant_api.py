@@ -32,7 +32,7 @@ from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
 from cli import sessions
-from desktop.setup_api import model_for_region, tool_path
+from desktop.setup_api import _aws_message, list_claude_models, model_for_region, tool_path
 from factory import secrets
 
 WORKSPACES = sessions.STATE_DIR / "workspaces"
@@ -330,10 +330,13 @@ class AssistantApi:
     def _assistant_settings(self) -> dict:
         return self._config() if hasattr(self, "_config") else {}
 
-    def _assistant_model(self) -> str:
+    def _assistant_default_model(self) -> str:
+        """The agents' model, which the assistant uses until one is chosen for it."""
         settings = self._assistant_settings()
-        return (settings.get("assistant_model_id") or settings.get("model_id")
-                or model_for_region(settings.get("region") or "us-west-2"))
+        return settings.get("model_id") or model_for_region(settings.get("region") or "us-west-2")
+
+    def _assistant_model(self) -> str:
+        return self._assistant_settings().get("assistant_model_id") or self._assistant_default_model()
 
     def _assistant_chat(self, project_id: str, item_id: str = "") -> Chat:
         """The project's chat, or with `item_id` the chat about that one work item."""
@@ -358,23 +361,23 @@ class AssistantApi:
         chat = self._assistant_chat(project_id, item_id)
         workspace = self._assistant_workspace(project_id)
         home = str(Path.home())
+        # model_id is the model in use; assistant_model_id is "" while it follows the default.
         return {**chat.since(0), "model_id": self._assistant_model(),
+                "assistant_model_id": self._assistant_settings().get("assistant_model_id") or "",
+                "default_model_id": self._assistant_default_model(),
                 "workspace": str(workspace).replace(home, "~", 1), "checked_out": (workspace / ".git").exists()}
 
     def assistant_poll(self, project_id: str, since: int = 0, item_id: str = "") -> dict:
         return self._assistant_chat(project_id, item_id).since(int(since or 0))
 
-    def assistant_models(self) -> list[dict]:
-        """Claude inference profiles this account can call, for the model picker."""
+    def assistant_models(self) -> dict:
+        """The Claude models the model picker offers: the list a project's Configuration
+        offers (setup_api.claude_models). Empty with an error if Bedrock can't be read."""
         region = self._assistant_settings().get("region") or "us-west-2"
         try:
-            pages = boto3.client("bedrock", region_name=region).get_paginator("list_inference_profiles").paginate()
-            profiles = [p for page in pages for p in page.get("inferenceProfileSummaries", [])]
-        except (ClientError, BotoCoreError):
-            return []
-        models = [{"id": p["inferenceProfileId"], "name": p.get("inferenceProfileName", p["inferenceProfileId"])}
-                  for p in profiles if "anthropic" in p["inferenceProfileId"] and p.get("status", "ACTIVE") == "ACTIVE"]
-        return sorted(models, key=lambda m: m["name"])
+            return {"models": list_claude_models(region), "error": ""}
+        except (ClientError, BotoCoreError) as exc:
+            return {"models": [], "error": _aws_message(exc)[:200]}
 
     def assistant_set_model(self, model_id: str) -> str:
         model_id = (model_id or "").strip()

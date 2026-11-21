@@ -9,7 +9,7 @@ import time
 import pytest
 from botocore.exceptions import ClientError
 
-from desktop import assistant_api
+from desktop import assistant_api, setup_api
 from desktop.assistant_api import AssistantApi
 
 
@@ -217,6 +217,89 @@ def test_model_setting(origin):
     with pytest.raises(ValueError):
         api.assistant_set_model("not a model id!")
     assert api.assistant_set_model("") == "us.anthropic.claude-sonnet-5"      # back to the default
+
+
+class Bedrock:
+    """What the model picker lists from: Bedrock's Anthropic models and inference profiles, or an error."""
+
+    FOUNDATION = [
+        {"modelId": "anthropic.claude-sonnet-4-5-20250929-v1:0", "modelName": "Claude Sonnet 4.5", "modelLifecycle": {"status": "LEGACY"}},
+        {"modelId": "anthropic.claude-opus-4-1-20250805-v1:0", "modelName": "Claude Opus 4.1"},          # too old for the list
+        {"modelId": "anthropic.claude-opus-5-5", "modelName": "Claude Opus 5.5"},
+        {"modelId": "anthropic.claude-sonnet-5", "modelName": "Claude Sonnet 5"},
+        {"modelId": "anthropic.claude-sonnet-5-5", "modelName": "Claude Sonnet 5.5"},
+        {"modelId": "anthropic.claude-fable-5-2", "modelName": "Claude Fable 5.2"},
+        {"modelId": "anthropic.claude-haiku-5-5", "modelName": "Claude Haiku 5.5"},
+    ]
+    PROFILES = [{"inferenceProfileId": f"{scope}.{m['modelId']}"} for m in FOUNDATION[:-1] for scope in ("us", "global")] + [
+        {"inferenceProfileId": "global.anthropic.claude-haiku-5-5"}]
+
+    def __init__(self, error=None):
+        self.error = error
+
+    def list_foundation_models(self, **_):
+        if self.error:
+            raise self.error
+        return {"modelSummaries": self.FOUNDATION}
+
+    def list_inference_profiles(self, nextToken=None, **_):          # two pages
+        half = len(self.PROFILES) // 2
+        return {"inferenceProfileSummaries": self.PROFILES[half:]} if nextToken else {
+            "inferenceProfileSummaries": self.PROFILES[:half], "nextToken": "more"}
+
+
+def test_the_model_picker_lists_every_model_whichever_is_in_use(origin, monkeypatch):
+    monkeypatch.setattr(assistant_api.boto3, "client", lambda service, **_: Bedrock())
+    api = Api(origin, [])
+    api.settings["model_id"] = "us.anthropic.claude-fable-5-2"
+    got = api.assistant_models()
+    # One entry per model from 4.5 on, most capable family first and newest first within it,
+    # with what the labels are made of: the same list a project's Configuration offers.
+    assert got["error"] == "" and [(m["id"], m["name"]) for m in got["models"]] == [
+        ("us.anthropic.claude-fable-5-2", "Claude Fable 5.2"),
+        ("us.anthropic.claude-opus-5-5", "Claude Opus 5.5"),
+        ("us.anthropic.claude-sonnet-5-5", "Claude Sonnet 5.5"),
+        ("us.anthropic.claude-sonnet-5", "Claude Sonnet 5"),
+        ("us.anthropic.claude-sonnet-4-5-20250929-v1:0", "Claude Sonnet 4.5"),
+        ("global.anthropic.claude-haiku-5-5", "Claude Haiku 5.5"),
+    ]
+    assert got["models"] == setup_api.claude_models(Bedrock.FOUNDATION, Bedrock.PROFILES, "us-west-2")
+    assert got["models"][4]["legacy"] and got["models"][5]["scope"] == "global"
+    # Until a model is chosen for the assistant it follows the agents' one: the picker's "Default model".
+    opened = api.assistant_open("demo")
+    assert (opened["model_id"], opened["assistant_model_id"], opened["default_model_id"]) == (
+        "us.anthropic.claude-fable-5-2", "", "us.anthropic.claude-fable-5-2")
+
+
+def test_the_chosen_model_is_saved_and_used_and_the_default_clears_it(origin):
+    api = Api(origin, [[{"text": "Hello."}], [{"text": "Hello again."}]])
+    api.settings["model_id"] = "us.anthropic.claude-fable-5-2"
+    # An id the list doesn't have (an older model, through its global profile) is kept and reported as chosen.
+    assert api.assistant_set_model("global.anthropic.claude-opus-4-1-20250805-v1:0") == "global.anthropic.claude-opus-4-1-20250805-v1:0"
+    assert api.settings["assistant_model_id"] == "global.anthropic.claude-opus-4-1-20250805-v1:0"
+    opened = api.assistant_open("demo")
+    assert (opened["model_id"], opened["assistant_model_id"], opened["default_model_id"]) == (
+        "global.anthropic.claude-opus-4-1-20250805-v1:0", "global.anthropic.claude-opus-4-1-20250805-v1:0", "us.anthropic.claude-fable-5-2")
+    api.assistant_send("demo", "hi")
+    finish(api)
+    assert api.sent[-1][0] == "global.anthropic.claude-opus-4-1-20250805-v1:0"
+    # "Default model": nothing saved for the assistant, so it follows the agents' model again.
+    assert api.assistant_set_model("") == "us.anthropic.claude-fable-5-2"
+    assert api.settings["assistant_model_id"] == "" and api.assistant_open("demo")["assistant_model_id"] == ""
+    api.assistant_send("demo", "hi again")
+    finish(api)
+    assert api.sent[-1][0] == "us.anthropic.claude-fable-5-2"
+
+
+def test_the_model_picker_still_has_the_current_model_when_bedrock_cannot_be_listed(origin, monkeypatch):
+    denied = ClientError({"Error": {"Code": "AccessDeniedException", "Message": "not allowed to list models"}}, "ListFoundationModels")
+    monkeypatch.setattr(assistant_api.boto3, "client", lambda service, **_: Bedrock(denied))
+    api = Api(origin, [])
+    api.assistant_set_model("us.anthropic.claude-opus-5-5")
+    assert api.assistant_models() == {"models": [], "error": "AccessDeniedException: not allowed to list models"}
+    opened = api.assistant_open("demo")
+    assert opened["assistant_model_id"] == "us.anthropic.claude-opus-5-5" and opened["default_model_id"] == "us.anthropic.claude-sonnet-5"
+    assert api.assistant_set_model("eu.anthropic.claude-opus-5-5") == "eu.anthropic.claude-opus-5-5"       # an id can still be typed
 
 
 def test_drafting_an_issue_from_a_description(origin):

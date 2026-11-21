@@ -1238,9 +1238,13 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 /* ---------- Factory assistant (assistant.js) ---------- */
 .as { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .as-bar { display: flex; align-items: center; gap: 14px; padding: 9px 20px; border-bottom: 1.5px solid var(--line); font-size: 12.5px; }
-.as-model { display: flex; align-items: center; gap: 8px; color: var(--text-muted); font-weight: 650; }
-.as-model input { width: 290px; padding: 5px 9px; border: 1.5px solid var(--line); border-radius: 9px; background: var(--bg-subtle); font: 12px var(--mono); color: var(--text); outline: 0; }
-.as-model input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.as-model { display: flex; align-items: center; gap: 8px; min-width: 0; color: var(--text-muted); font-weight: 650; }
+.as-model label { flex: none; }
+.as-model select, .as-model input { min-width: 0; height: 30px; padding: 0 9px; border: 1.5px solid var(--line); border-radius: 9px; background: var(--bg-subtle); color: var(--text); outline: 0; }
+.as-model select { max-width: 300px; font: inherit; font-weight: 500; }
+.as-model input { width: 290px; font: 12px var(--mono); }
+.as-model select:focus, .as-model input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.as-model-note { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-weight: 500; color: var(--amber); white-space: nowrap; }
 .as .conversation { padding-top: 20px; }
 .as .composer { flex: none; }
 .as-empty { margin: 9vh auto 0; width: min(620px, 100% - 48px); display: flex; flex-direction: column; gap: 10px; text-align: center; }

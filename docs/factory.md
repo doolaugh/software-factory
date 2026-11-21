@@ -341,8 +341,21 @@ before it does.
 
 The **Assistant** tab in a project is a chat with a Bedrock model in your own
 AWS account. The model defaults to the one the agents use; change it in the
-box at the top of the chat (any inference profile or model id your account can
-call, saved as `assistant_model_id` in `~/.cloudagent/config.json`).
+**Model** dropdown at the top of the chat. It lists the same models as a
+project's Configuration tab: every Claude model from 4.5 on that your account
+can call in the factory's region, newest first within each family. The choice
+is saved as `assistant_model_id` in `~/.cloudagent/config.json` and applies
+from the next message.
+
+- **Default model** follows the agents' model again (it clears
+  `assistant_model_id`).
+- **Other model id…** opens a box for any Bedrock model id or inference
+  profile your account can call, such as an older model or a global profile. A
+  saved model that is not in the list is shown there.
+- If the list can't be read from Bedrock, the dropdown says so and still shows
+  the model in use and **Other model id…**, so an id can be typed.
+
+The chat in an item's drawer uses the same model and has no picker of its own.
 
 Code is changed in one place only: by an agent in a cloud sandbox, where the
 project's checks and the reviewer agent run before anything is published. The
