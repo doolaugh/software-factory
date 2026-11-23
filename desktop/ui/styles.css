@@ -976,7 +976,7 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 /* One small switch per column, above the board, so a hidden column can be brought back. They are one row at any
    width: nothing in it shrinks or wraps, so factory.js (fitBoard) can tell when the switches are too wide for the
    panel; it sets data-fit to 1 to fold them into one "Columns" control with a menu of them all. */
-.col-toggles { flex: none; display: flex; align-items: center; gap: 2px; padding: 8px 16px 0; background: var(--paper); }
+.col-toggles { flex: none; display: flex; align-items: center; gap: 2px; padding: 5px 16px 0; background: var(--paper); }   /* 5px and the 3px under the describe box's contents (.f-describe) put the switches 8px below them */
 .col-toggles > * { flex: none; }
 .col-toggles:empty { display: none; }
 .col-toggles + .board { padding-top: 8px; }
@@ -1347,8 +1347,10 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 
 /* ---------- Board: describe a task ---------- */
 /* The bordered box holds only the text. The two buttons are outside it, on its right, level with its first line: the
-   box grows downward with the text, to 6 lines and then it scrolls, and the buttons stay where they were. */
-.f-describe { --one-line: 51px; flex: none; display: flex; align-items: flex-start; gap: 10px; margin: 14px 16px 0; }   /* --one-line: how tall the box is around one line of text, 21 + 2 × (13 + 2) */
+   box grows downward with the text, to 6 lines and then it scrolls, and the buttons stay where they were.
+   The form keeps 3px under its contents for the shadow under the box and under "Draft issue", whichever is lowest:
+   the column switches' row below is opaque and would paint over a shadow that hung out of the form. */
+.f-describe { --one-line: 51px; flex: none; display: flex; align-items: flex-start; gap: 10px; margin: 14px 16px 0; padding-bottom: 3px; }   /* --one-line: how tall the box is around one line of text, 21 + 2 × (13 + 2) */
 .f-describe-box { flex: 1; min-width: 0; display: flex; padding: 13px 0; border: 2px solid var(--line); border-radius: 16px; background: var(--panel); box-shadow: 0 3px 0 var(--line); cursor: text; transition: border-color 0.15s, box-shadow 0.15s; }
 .f-describe-box:focus-within { border-color: var(--accent); box-shadow: 0 3px 0 color-mix(in srgb, var(--accent) 45%, var(--line)); }
 .f-describe textarea { flex: 1; min-width: 0; max-height: 126px; resize: none; padding: 0 14px; border: 0; outline: 0; background: transparent; font-size: 14px; line-height: 1.5; }   /* no padding above or below, so 126px is 6 whole lines; its scrollbar is at the box's edge */

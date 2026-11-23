@@ -20,6 +20,8 @@ FIVE = ["Backlog", "Queued", "Working", "In review", "Done"]
 SEVEN = ["Backlog", "Plans", "Queued", "Working", "In review", "Needs attention", "Done"]
 # The two buttons as wide as the issue measured them in the app on macOS; the fonts here are narrower.
 MAC_BUTTONS = '.f-describe [data-f="new-issue"] { min-width: 114px; } #f-describe-go { min-width: 91px; }'
+SHADOW = 3                                          # how far the shadow under the box, and under "Draft issue", reaches below them
+SWITCHES_BELOW, BOARD_BELOW = 8, 30                 # the column switches and the board under the lowest of the box and the buttons
 
 # What app.js and factory.js ask the Python side for (window.pywebview.api); anything else answers {}.
 BRIDGE = """
@@ -70,6 +72,32 @@ MEASURE = """async (width) => {
     hint: box(form.querySelector("kbd")),
     row: box(row), switches: [...row.querySelectorAll('[role="switch"]')].map(box).filter(Boolean), pick: box(row.querySelector("[data-col-menu]")),
   };
+}"""
+
+# The shadow under the box and under "Draft issue", once the main panel has risen into place and a hovered or pressed
+# button has settled: neither is where it will be drawn while it is still moving. A shadow is no part of
+# an element's box, so `under` is what each pixel row of the shadow lands on, at the element's middle: the form
+# when the shadow is drawn there, and whatever else is painted over it when it is not. Chromium looks at the
+# 1px square that starts at the point it is asked about, so the points are at the top of each row.
+SHADOWS = """async () => {
+  const form = document.querySelector("#f-describe"), row = document.querySelector(".col-toggles");
+  const parts = { box: form.querySelector(".f-describe-box"), draft: form.querySelector("#f-describe-go") };
+  await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
+  const moves = Object.values(parts);
+  for (let el = form; el; el = el.parentElement) moves.push(el);
+  await Promise.all(moves.flatMap((el) => el.getAnimations().map((moving) => moving.finished)));
+  const shown = [...row.querySelectorAll('[role="switch"], [data-col-menu]')].find((el) => el.offsetParent);
+  const all = { form: form.getBoundingClientRect().bottom, first: shown.getBoundingClientRect().top, board: document.querySelector(".board").getBoundingClientRect().top };
+  for (const [name, el] of Object.entries(parts)) {
+    const b = el.getBoundingClientRect(), depth = parseFloat(getComputedStyle(el).boxShadow.match(/(-?[\\d.]+)px -?[\\d.]+px -?[\\d.]+px$/)[1]);
+    const under = [];
+    for (let line = 0; line < depth; line++) {
+      const hit = document.elementFromPoint((b.left + b.right) / 2, b.bottom + line);
+      under.push(form.contains(hit) ? "form" : row.contains(hit) ? "switches" : hit ? hit.tagName : "nothing");
+    }
+    all[name] = { bottom: b.bottom, depth, under };
+  }
+  return all;
 }"""
 
 
@@ -248,6 +276,52 @@ def test_buttons_too_wide_for_the_narrowest_panel_still_share_a_row_under_a_box_
     assert {w: top["fit"] for w, top in tops.items()} == {300: "2", 260: "3"}
     assert tops[260]["form"]["left"] - tops[260]["main"]["left"] < tops[300]["form"]["left"] - tops[300]["main"]["left"]
     assert tops[260]["draft"]["left"] - tops[260]["write"]["right"] < tops[300]["draft"]["left"] - tops[300]["write"]["right"]
+    page.close()
+
+
+def assert_shadows_show(look, width):
+    """Both shadows are drawn inside the form, on the form: nothing after it can be painted over them."""
+    for part in ("box", "draft"):
+        assert look[part]["under"] == ["form"] * look[part]["depth"], (width, part, look)
+        assert look[part]["bottom"] + look[part]["depth"] <= look["form"] + 0.01, (width, part, look)
+
+
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+@pytest.mark.parametrize("drawer", [True, False], ids=["item panel open", "item panel closed"])
+def test_nothing_covers_the_shadow_under_the_box_or_under_draft_issue(browser, scheme, drawer):
+    page = open_board(browser, scheme=scheme, drawer=drawer, css=MAC_BUTTONS)
+    under = {}
+    for width in (900, 640, 460, 400, 340, 300, 260):
+        top = measure(page, width)
+        under[width] = rows(top)
+        rest = page.evaluate(SHADOWS)
+        assert (rest["box"]["depth"], rest["draft"]["depth"]) == (SHADOW, SHADOW), (width, rest)
+        assert_shadows_show(rest, width)
+        # The lowest of the two has exactly its shadow's room, and what is below is where it was: the switches 8px under it, then the board.
+        lowest = rest["box" if rows(top) == 1 else "draft"]["bottom"]
+        assert lowest == max(rest["box"]["bottom"], rest["draft"]["bottom"]), (width, rest)
+        assert rest["form"] == pytest.approx(lowest + SHADOW, abs=0.01), (width, rest)
+        assert rest["first"] == pytest.approx(lowest + SWITCHES_BELOW, abs=0.01), (width, rest)
+        assert rest["board"] == pytest.approx(lowest + BOARD_BELOW, abs=0.01), (width, rest)
+        # Under the pointer the button lifts by a pixel over a deeper shadow, and pressed it sinks into a shallower one: the shadow ends where it did.
+        page.hover("#f-describe-go")
+        hovered = page.evaluate(SHADOWS)
+        page.mouse.down()
+        pressed = page.evaluate(SHADOWS)
+        page.mouse.up()       # the box is empty, so there is nothing to draft
+        page.mouse.move(2, 2)
+        assert (hovered["draft"]["depth"], pressed["draft"]["depth"]) == (SHADOW + 1, SHADOW - 2), (width, hovered, pressed)
+        for look in (hovered, pressed):
+            assert look["draft"]["bottom"] + look["draft"]["depth"] == pytest.approx(rest["draft"]["bottom"] + SHADOW, abs=0.01), (width, look)
+            assert_shadows_show(look, width)
+            assert (look["form"], look["first"], look["board"]) == (rest["form"], rest["first"], rest["board"]), (width, look)
+    assert under == {900: 1, 640: 1, 460: 2, 400: 2, 340: 2, 300: 2, 260: 2}   # the box is the lowest at the first two, "Draft issue" at the rest
+    # A box grown to its 6 lines beside the buttons is still the lowest, with its shadow showing.
+    measure(page, 640, LONG)
+    tall = page.evaluate(SHADOWS)
+    assert tall["box"]["bottom"] > tall["draft"]["bottom"] + 3 * LINE and tall["form"] == pytest.approx(tall["box"]["bottom"] + SHADOW, abs=0.01), tall
+    assert_shadows_show(tall, 640)
+    assert page.evaluate("window.drafted") == [] and page.errors == []
     page.close()
 
 
