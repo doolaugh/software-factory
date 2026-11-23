@@ -882,6 +882,11 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
   animation: rise 0.4s cubic-bezier(0.2, 0.8, 0.2, 1) both;
 }
 .f-main .tabs { min-height: 53px; }
+/* The labels under a project's title (and Home's) wrap onto further rows as whole labels at any width, each on one line,
+   so none runs under the illustration beside them. One wider than the whole row is cut short with an ellipsis. */
+.f-main .session-meta { flex-wrap: wrap; row-gap: 4px; }
+.f-main .session-meta > * { flex: none; max-width: 100%; white-space: nowrap; }
+.f-main .session-meta > :not(.status-pill, .slots, .meta-sep) { display: block; overflow: hidden; text-overflow: ellipsis; }   /* not .slots: its pips pulse past its box */
 .f-actions { display: flex; align-items: center; gap: 8px; }
 /* The project tab bar is one row at any width. Nothing in it shrinks but the spacer, so factory.js (fitTabs)
    can tell when the row is too wide for the panel; it sets data-fit to how much has to collapse:
@@ -1339,7 +1344,6 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 
 /* While the item panel is open the main panel is narrower: drop what won't fit. */
 .has-drawer .f-main .band-scene, .has-drawer .f-main .tab kbd, .has-drawer .f-main .f-actions kbd { display: none; }
-.has-drawer .f-main .session-meta { flex-wrap: wrap; row-gap: 4px; }
 
 /* ---------- Board: describe a task ---------- */
 .f-describe { flex: none; display: flex; align-items: flex-end; gap: 10px; margin: 14px 16px 0; padding: 8px 8px 8px 14px; border: 2px solid var(--line); border-radius: 16px; background: var(--panel); box-shadow: 0 3px 0 var(--line); transition: border-color 0.15s, box-shadow 0.15s; }
