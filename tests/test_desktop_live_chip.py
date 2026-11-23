@@ -42,7 +42,8 @@ window.pywebview = { api: new Proxy(backend, { get: (target, name) => target[nam
 # How one element is laid out. `mark` is the dot or icon it starts with and `label` the text after it.
 BOX = """(el) => {
   const rect = (r) => ({ left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height, middle: (r.top + r.bottom) / 2 });
-  const style = getComputedStyle(el), text = [...el.childNodes].find((n) => n.nodeType === Node.TEXT_NODE && n.textContent.trim());
+  // A card's chip has its text in a span of its own (.f-chip-text), which is what is cut short in a narrow column.
+  const style = getComputedStyle(el), text = [...(el.querySelector(".f-chip-text") || el).childNodes].find((n) => n.nodeType === Node.TEXT_NODE && n.textContent.trim());
   const range = document.createRange();
   if (text) range.selectNodeContents(text);
   return {

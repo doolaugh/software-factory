@@ -520,23 +520,24 @@
   function cardHtml(i, fresh) {
     const working = i.status === "CLAIMED" || i.status === "RUNNING";
     const chips = [];
+    const text = (label) => `<span class="f-chip-text">${label}</span>`;   // the part of a chip that is cut short, with an ellipsis, in a narrow column
     if (working) {
-      chips.push(`<span class="f-chip live"><span class="dot running"></span>${esc(PHASE_LABEL[i.phase] || "Starting sandbox")}</span>`);
-      if (i.attempts > 1) chips.push(`<span class="f-chip warn">attempt ${i.attempts}</span>`);
+      chips.push(`<span class="f-chip live"><span class="dot running"></span>${text(esc(PHASE_LABEL[i.phase] || "Starting sandbox"))}</span>`);
+      if (i.attempts > 1) chips.push(`<span class="f-chip warn">${text(`attempt ${i.attempts}`)}</span>`);
     }
     if (i.status === "READY") {
-      if (i.blocked_by.length) chips.push(`<span class="f-chip warn" title="Starts when these merge">${IC.lock}waiting on ${i.blocked_by.map(ref).map(esc).join(", ")}</span>`);
-      else if (i.rework_count && !i.conflicted) chips.push(`<span class="f-chip">rework ${i.rework_count}</span>`);
-      else if (i.attempts) chips.push(`<span class="f-chip warn">retrying</span>`);
+      if (i.blocked_by.length) chips.push(`<span class="f-chip warn" title="Starts when these merge">${IC.lock}${text(`waiting on ${i.blocked_by.map(ref).map(esc).join(", ")}`)}</span>`);
+      else if (i.rework_count && !i.conflicted) chips.push(`<span class="f-chip">${text(`rework ${i.rework_count}`)}</span>`);
+      else if (i.attempts) chips.push(`<span class="f-chip warn">${text("retrying")}</span>`);
     }
-    if (i.pr_number && i.status !== "READY") chips.push(`<span class="f-chip pr">${ICONS.pr}PR #${i.pr_number}</span>`);
-    if (i.awaiting_approval) chips.push(`<span class="f-chip todo" title="Read the diff, then open the pull request">${IC.eye}review the diff</span>`);
-    if (i.conflicted) chips.push(`<span class="f-chip warn" title="Its pull request no longer merges cleanly">${working || i.status === "READY" ? "resolving conflict" : "merge conflict"}</span>`);
-    if (i.automerge) chips.push(`<span class="f-chip live" title="Merge all: this merges on its own as soon as it can">${ICONS.pr}${i.status === "IN_REVIEW" ? "merging" : "merges when resolved"}</span>`);
-    if (i.status === "IN_REVIEW" && i.rework_exhausted) chips.push(`<span class="f-chip warn">rework limit reached</span>`);
-    if (i.status === "PLANNED") chips.push(`<span class="f-chip">${plural(i.plan_issues.length, "sub-task")}</span>`);
-    if (i.status === "CANCELLED") chips.push(`<span class="f-chip">cancelled</span>`);
-    if (i.status === "DONE") chips.push(`<span class="f-chip ok">${ICONS.check}merged</span>`);
+    if (i.pr_number && i.status !== "READY") chips.push(`<span class="f-chip pr">${ICONS.pr}${text(`PR #${i.pr_number}`)}</span>`);
+    if (i.awaiting_approval) chips.push(`<span class="f-chip todo" title="Read the diff, then open the pull request">${IC.eye}${text("review the diff")}</span>`);
+    if (i.conflicted) chips.push(`<span class="f-chip warn" title="Its pull request no longer merges cleanly">${text(working || i.status === "READY" ? "resolving conflict" : "merge conflict")}</span>`);
+    if (i.automerge) chips.push(`<span class="f-chip live" title="Merge all: this merges on its own as soon as it can">${ICONS.pr}${text(i.status === "IN_REVIEW" ? "merging" : "merges when resolved")}</span>`);
+    if (i.status === "IN_REVIEW" && i.rework_exhausted) chips.push(`<span class="f-chip warn">${text("rework limit reached")}</span>`);
+    if (i.status === "PLANNED") chips.push(`<span class="f-chip">${text(plural(i.plan_issues.length, "sub-task"))}</span>`);
+    if (i.status === "CANCELLED") chips.push(`<span class="f-chip">${text("cancelled")}</span>`);
+    if (i.status === "DONE") chips.push(`<span class="f-chip ok">${ICONS.check}${text("merged")}</span>`);
     let pipe = "";
     if (working) {
       const steps = i.kind === "prd" ? PRD_STEPS : TASK_STEPS;

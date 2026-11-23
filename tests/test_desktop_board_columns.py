@@ -1,0 +1,457 @@
+"""The Board tab's columns are all the same width whatever text their cards hold, and a card's parts
+stay inside it. The real index.html, styles.css, app.js and factory.js, laid out in a headless
+Chromium with the Python side stubbed. Skipped where Playwright has no browser to run."""
+
+import json
+from pathlib import Path
+
+import pytest
+
+sync_api = pytest.importorskip("playwright.sync_api")
+
+UI = Path(__file__).parent.parent / "desktop" / "ui"
+WIDTHS = [1300, 1000, 760]        # the main panel with the item panel closed
+DRAWER_WIDTHS = [520, 340, 260]   # with the item panel open; 260px is the narrowest it gets (--board-min)
+COL_MIN, COL_MAX, GAP = 146, 340, 12   # .col's flex-basis and max-width, and the gap between columns
+UNBREAKABLE = 200                 # px: the long words below are all wider than this
+SIX = ["backlog", "queued", "working", "review", "attention", "done"]
+SEVEN = ["backlog", "plans", "queued", "working", "review", "attention", "done"]
+
+# What the cards say. "long" is the text that used to widen a column: an error and titles with no spaces in them.
+TEXTS = {
+    "short": {
+        "error": "Checks failed",
+        "review": "Fix the login page",
+        "backlog": "For later",
+        "plan": "Billing",
+    },
+    "long": {
+        "error": "ReadTimeoutError: AWSHTTPSConnectionPool(host='bedrock-runtime.us-east-1.amazonaws.com', port=443): Read timed out. (read timeout=60)\nTraceback (most recent call last):",
+        "review": "Rename FactoryWorkspaceCheckoutDirectoryResolverConfigurationError everywhere it is raised, caught or logged, and in the docs that mention it too",
+        "backlog": "Drop desktop_factory_backlog_refresh_interval_seconds_override from the settings",
+        "plan": "Split BillingInvoiceReconciliationSchedulerRegistryFactory into parts",
+    },
+}
+
+# What app.js and factory.js ask the Python side for (window.pywebview.api); anything else answers {}.
+BRIDGE = """
+const item = (id, status, more = {}) => ({ item_id: id, title: `Item ${id}`, status, kind: "task", blocked_by: [], plan_issues: [],
+                                           priority: 3, attempts: 0, created_at: 1700000000, updated_at: 1700000000, events: [], ...more });
+const items = [item("1", "READY"), item("2", "RUNNING", { phase: "coding", claimed_at: 1700000000 }), item("3", "IN_REVIEW", { pr_number: 9 }), item("4", "DONE")];
+if (TEXT) {
+  items.push(
+    item("11", "READY", { blocked_by: ["2", "PLATFORM-10482"] }),
+    item("INFRASTRUCTURE-PLATFORM-10483", "READY"),
+    item("12", "RUNNING", { phase: "publishing", attempts: 2, claimed_at: 1700000000, conflicted: true, pr_number: 31 }),
+    item("13", "IN_REVIEW", { title: TEXT.review, pr_number: 12, conflicted: true, automerge: true, rework_exhausted: true }),
+    item("14", "IN_REVIEW", { pr_number: 14, awaiting_approval: true }),
+    item("PLATFORM-10482", "FAILED", { title: "Fix the flaky upload", error: TEXT.error }),
+    item("16", "FAILED", { error: "Checks failed" }),
+  );
+  if (PLANS) items.push(item("PLATFORM-10501", "PLANNED", { kind: "prd", title: TEXT.plan, plan_issues: ["21", "22", "23"] }));
+}
+const issues = [{ id: "7", title: "For later" }];
+if (TEXT) issues.push({ id: "8", title: TEXT.backlog }, { id: "PLATFORM-10511", title: TEXT.plan, prd: true });
+const project = { id: "demo", repo_url: "https://github.com/acme/demo", tracker_type: "github", trigger_label: "agent", max_agents: 2,
+                  busy: 1, paused: false, has_backlog: true, counts: { READY: 1, IN_REVIEW: 1, FAILED: 0 } };
+const backend = {
+  get_settings: async () => ({ arn: "arn:aws:bedrock-agentcore:us-east-1:1:runtime/demo", region: "us-east-1", ui: {} }),
+  list_sessions: async () => [], recent_repos: async () => [],
+  check_connection: async () => ({ account: "1", runtime: { status: "READY" } }),
+  factory_overview: async () => ({ connected: true, paused: false, projects: [project], working: [], needs: [] }),
+  factory_board: async () => ({ items, hidden_done: 0 }),
+  factory_backlog: async () => (BACKLOG_ERROR ? { supported: true, issues: [], error: BACKLOG_ERROR } : { supported: true, issues }),
+  factory_item: async (pid, id) => ({ ...items.find((i) => i.item_id === id), deps: [], deps_detail: [], plan_detail: [], plan: [], artifacts: [] }),
+};
+window.pywebview = { api: new Proxy(backend, { get: (target, name) => target[name] || (async () => ({})) }) };
+"""
+
+# Set the main panel's width, let the layout settle, and report where the board's columns and their cards are.
+MEASURE = """async (width) => {
+  const main = document.querySelector("#f-main");
+  main.style.flex = "none"; main.style.width = `${width}px`;
+  await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
+  const box = (el) => {
+    const b = el.getBoundingClientRect();
+    return { left: b.left, right: b.right, top: b.top, bottom: b.bottom, width: b.width, height: b.height };
+  };
+  // The room inside an element's border and padding.
+  const inner = (el) => {
+    const b = box(el), s = getComputedStyle(el), edge = (side) => parseFloat(s[`border${side}Width`]) + parseFloat(s[`padding${side}`]);
+    return { left: b.left + edge("Left"), right: b.right - edge("Right"), top: b.top + edge("Top"), bottom: b.bottom - edge("Bottom") };
+  };
+  // A piece of text: its lines, how many of them show, how far right any of them reaches, and its longest unbreakable piece.
+  const words = (el) => {
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    const lines = [...range.getClientRects()].filter((r) => r.width), b = box(el);
+    const tops = (rects) => new Set(rects.map((r) => Math.round(r.top))).size;
+    const probe = document.createElement("span");
+    probe.style.cssText = "position: absolute; visibility: hidden; white-space: nowrap; font: inherit";
+    el.append(probe);
+    const longest = Math.max(...el.textContent.split(/\\s+/).map((word) => { probe.textContent = word; return probe.getBoundingClientRect().width; }));
+    probe.remove();
+    return { ...b, text: el.textContent, lines: tops(lines), shown: tops(lines.filter((r) => r.top < b.bottom - 1)), reach: Math.max(...lines.map((r) => r.right)),
+             longest, across: [el.clientWidth, el.scrollWidth], wrap: getComputedStyle(el).overflowWrap };
+  };
+  // Something that is one line: `cut` says its text is wider than the room it has, and `how` what is drawn where the text stops.
+  // `holds` is what a chip has beside its text: a dot or an icon.
+  const label = (el) => {
+    const cut = [el, ...el.children].find((part) => part.scrollWidth > part.clientWidth);
+    return { ...box(el), text: el.textContent, cut: !!cut, how: cut ? getComputedStyle(cut).textOverflow : "",
+             holds: [...el.children].filter((part) => !part.matches(".f-chip-text")).map(box) };
+  };
+  const board = document.querySelector(".board"), style = getComputedStyle(board);
+  return {
+    frame: { ...box(board), inner: inner(board), across: [board.clientWidth, board.scrollWidth], gap: parseFloat(style.columnGap) },
+    columns: [...board.querySelectorAll(".col")].map((col) => ({
+      ...box(col), key: [...col.classList].find((name) => name.startsWith("c-")).slice(2),
+      head: { ...box(col.querySelector(".col-head")), inner: inner(col.querySelector(".col-head")), holds: [...col.querySelectorAll(".col-head > *")].map(box) },
+      body: { ...box(col.querySelector(".col-body")), across: [col.querySelector(".col-body").clientWidth, col.querySelector(".col-body").scrollWidth] },
+      more: box(col.querySelector(".col-more")), empty: col.querySelector(".col-empty") && words(col.querySelector(".col-empty")),
+      cards: [...col.querySelectorAll(".f-card")].map((card) => ({
+        ...box(card), id: card.dataset.item || card.dataset.backlogCard, inner: inner(card), across: [card.clientWidth, card.scrollWidth],
+        rows: [...card.children].map((row) => ({ ...box(row), name: row.className })),
+        top: [...card.querySelectorAll(".f-card-top > :not(.spacer)")].map(label),
+        title: words(card.querySelector(".f-card-title")),
+        error: card.querySelector(".f-card-err") && words(card.querySelector(".f-card-err")),
+        chips: [...card.querySelectorAll(".f-chip, .f-hand")].map(label),
+        steps: [...card.querySelectorAll(".f-pipe i")].map(box),
+      })),
+    })),
+  };
+}"""
+
+
+@pytest.fixture(scope="module")
+def browser():
+    with sync_api.sync_playwright() as p:
+        try:
+            chromium = p.chromium.launch()
+        except sync_api.Error as e:
+            pytest.skip(f"no Chromium for Playwright: {str(e).splitlines()[0]}")
+        yield chromium
+        chromium.close()
+
+
+def open_board(browser, text=None, plans=False, scheme="light", drawer=False, backlog_error=""):
+    """The app on its one project's Board tab. `text` names the TEXTS its extra cards hold; with none, the board
+    has only a few plain cards. The item panel is open beside the board when `drawer` is on. With a
+    `backlog_error` the tracker could not be read, and the Backlog column says so in place of its cards."""
+    page = browser.new_page(viewport={"width": 1500, "height": 900}, color_scheme=scheme)
+    page.errors = []
+    page.on("pageerror", lambda e: page.errors.append(str(e)))
+    page.add_init_script(f"const TEXT = {json.dumps(TEXTS.get(text))}, PLANS = {json.dumps(plans)}, BACKLOG_ERROR = {json.dumps(backlog_error)};{BRIDGE}")
+    page.goto((UI / "index.html").as_uri())
+    page.wait_for_selector(".board .c-backlog .f-card, .board .c-backlog .col-empty:not(:has(.spinner))")   # the board and the backlog have both loaded
+    if drawer:
+        page.click('.f-card[data-item="1"]')
+        page.wait_for_selector("#view-factory.has-drawer #f-drawer:not([hidden])")
+    page.mouse.move(2, 2)   # off the board: a card under the pointer lifts by a pixel
+    return page
+
+
+def measure(page, width):
+    return page.evaluate(MEASURE, width)
+
+
+def card(board, item):
+    return next(c for col in board["columns"] for c in col["cards"] if c["id"] == item)
+
+
+def assert_columns_are_equal(board, width, columns):
+    """Every column is as wide as the others: the board's width shared between them, no narrower than the
+    146px they start from. Only columns that wide in total make the board scroll sideways."""
+    cols = board["columns"]
+    assert [col["key"] for col in cols] == columns, width
+    room = board["frame"]["inner"]["right"] - board["frame"]["inner"]["left"] - GAP * (len(cols) - 1)
+    share = max(COL_MIN, min(COL_MAX, room / len(cols)))
+    assert board["frame"]["gap"] == GAP
+    for col in cols:
+        assert col["width"] == pytest.approx(share, abs=0.5), (width, col["key"], [c["width"] for c in cols])
+    for left, right in zip(cols, cols[1:]):
+        assert right["left"] == pytest.approx(left["right"] + GAP, abs=0.5), (width, left["key"], right["key"])
+    if share > COL_MIN:
+        assert board["frame"]["across"][1] == board["frame"]["across"][0], (width, board["frame"]["across"])
+
+
+def assert_cards_hold_their_parts(board, width):
+    """No card is wider than its column, nothing in a card is outside the card's padding, and the title
+    and the error line wrap inside it: at most 3 and 2 lines, none of them reaching past the right edge."""
+    for col in board["columns"]:
+        where = (width, col["key"])
+        assert col["body"]["across"][1] == col["body"]["across"][0], where       # nothing to scroll sideways to
+        for part in [col["head"], col["body"], col["more"]]:
+            assert col["left"] - 0.5 <= part["left"] and part["right"] <= col["right"] + 0.5, (where, part)
+        for part in col["head"]["holds"]:
+            assert col["head"]["inner"]["left"] - 0.5 <= part["left"] and part["right"] <= col["head"]["inner"]["right"] + 0.5, (where, part)
+        for c in col["cards"]:
+            where = (width, col["key"], c["id"])
+            assert col["body"]["left"] - 0.5 <= c["left"] and c["right"] <= col["body"]["right"] + 0.5, where
+            assert c["across"][1] == c["across"][0], where
+            inner = c["inner"]
+            for part in c["rows"] + c["top"] + c["chips"] + c["steps"] + [c["title"]] + ([c["error"]] if c["error"] else []):
+                assert inner["left"] - 0.5 <= part["left"] and part["right"] <= inner["right"] + 0.5, (where, part)
+                assert inner["top"] - 0.5 <= part["top"] and part["bottom"] <= inner["bottom"] + 0.5, (where, part)
+            for row, below in zip(c["rows"], c["rows"][1:]):
+                assert row["bottom"] <= below["top"] + 0.5, (where, row, below)   # no row is drawn over the next
+            for text, most in [(c["title"], 3), (c["error"], 2)]:
+                if not text:
+                    continue
+                assert 1 <= text["shown"] <= most, (where, text)
+                assert text["reach"] <= text["right"] + 0.5, (where, text)       # no line is cut off at the right edge
+                assert text["across"][1] == text["across"][0], (where, text)
+                assert text["wrap"] == "anywhere", (where, text)
+            # The top row: each part is one line, in order or on a line below, and the id is all that is ever cut.
+            for left, right in zip(c["top"], c["top"][1:]):
+                assert left["right"] <= right["left"] + 0.5 or left["bottom"] <= right["top"] + 0.5, (where, c["top"])
+            for part in c["top"]:
+                assert part["height"] < 20, (where, part)
+            for part in c["top"][1:]:
+                assert not part["cut"], (where, part)
+            # A chip is one line, and what it holds beside its text (a dot, an icon) keeps its place in it.
+            for chip in c["chips"]:
+                assert chip["height"] < 30, (where, chip)
+                for held in chip["holds"]:
+                    assert chip["left"] <= held["left"] and held["right"] <= chip["right"] and held["width"] >= 6, (where, chip)
+            assert len(c["steps"]) in (0, 5), where
+            assert all(step["width"] > 4 for step in c["steps"]), (where, c["steps"])   # the progress bar's steps still show
+
+
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+@pytest.mark.parametrize("plans", [False, True])
+def test_columns_are_the_same_width_whatever_their_cards_hold(browser, scheme, plans):
+    columns = SEVEN if plans else SIX
+    boards = {}
+    for text in ("short", "long"):
+        page = open_board(browser, text, plans, scheme)
+        boards[text] = {width: measure(page, width) for width in WIDTHS}
+        assert not page.errors
+        page.close()
+
+    for width in WIDTHS:
+        short, long = boards["short"][width], boards["long"][width]
+        # The cards hold what the issue describes: unbreakable text wider than 200px, and an In review card with at least three chips.
+        failed, review = card(long, "PLATFORM-10482"), card(long, "13")
+        assert failed["error"]["longest"] > UNBREAKABLE and review["title"]["longest"] > UNBREAKABLE, width
+        assert card(long, "8")["title"]["longest"] > UNBREAKABLE, width
+        assert len(review["chips"]) >= 3, width
+        assert failed["error"]["text"].startswith("ReadTimeoutError") and "Traceback" not in failed["error"]["text"]
+
+        for board in (short, long):
+            assert_columns_are_equal(board, width, columns)
+            assert_cards_hold_their_parts(board, width)
+        assert long["frame"]["across"] == short["frame"]["across"], width
+        assert [col["width"] for col in long["columns"]] == [col["width"] for col in short["columns"]], width
+
+        # Long text is wrapped and then cut by the line clamp; short text is left on its one line.
+        assert failed["error"]["shown"] == 2 and failed["error"]["lines"] > 2, (width, failed["error"])
+        assert review["title"]["shown"] == 3 and review["title"]["lines"] > 3, (width, review["title"])
+        assert card(short, "PLATFORM-10482")["error"]["lines"] == 1, width
+        assert card(short, "13")["title"]["lines"] <= 2, width
+        # The Backlog's cards are no different.
+        later = card(long, "8")
+        assert later["title"]["shown"] == 3 and later["title"]["lines"] > 3, (width, later["title"])
+        assert [chip["text"] for chip in later["chips"]] == ["Hand to agents"] and not later["chips"][0]["cut"], (width, later["chips"])
+
+
+def draws_an_ellipsis(found):
+    """Whether what `found` locates looks different once its text is only clipped where it stops."""
+    found.page.add_style_tag(content="* { animation: none !important; transition: none !important; }")   # a pulsing dot is no difference
+    drawn = found.screenshot(animations="disabled")
+    found.evaluate("(el) => { for (const part of [el, ...el.children]) part.style.textOverflow = 'clip'; }")
+    return found.screenshot(animations="disabled") != drawn
+
+
+def test_a_chip_too_long_for_its_column_ends_in_an_ellipsis_and_does_not_widen_it(browser):
+    page = open_board(browser, "long")
+    boards = {width: measure(page, width) for width in [1700, *WIDTHS]}
+    wide, narrow = boards[1700], boards[760]
+    assert wide["columns"][0]["width"] > 250 and narrow["columns"][0]["width"] == COL_MIN
+
+    def chip(board, item, text):
+        return next(c for c in card(board, item)["chips"] if c["text"] == text)
+
+    # In a wide column the chip is whole. In the narrowest it is as wide as the card has room for and its text ends
+    # in an ellipsis, with the dot or icon it starts with still whole (assert_cards_hold_their_parts).
+    long = [("13", "rework limit reached", 0), ("11", "waiting on #2, PLATFORM-10482", 1), ("12", "Opening pull request", 1)]
+    for item, text, marks in long:
+        whole, cut = chip(wide, item, text), chip(narrow, item, text)
+        assert not whole["cut"] and len(whole["holds"]) == marks, whole
+        inner = card(narrow, item)["inner"]
+        assert cut["cut"] and cut["how"] == "ellipsis" and len(cut["holds"]) == marks, cut
+        assert cut["left"] == pytest.approx(inner["left"], abs=0.5) and cut["right"] == pytest.approx(inner["right"], abs=0.5), cut
+        assert cut["height"] == whole["height"], (cut, whole)
+        if marks:
+            assert cut["holds"][0]["width"] == whole["holds"][0]["width"], (cut, whole)
+    for width, board in boards.items():
+        # A chip that fits is left alone, at any width.
+        for item, text in [("3", "PR #9"), ("12", "attempt 2"), ("13", "merging"), ("4", "merged")]:
+            assert not chip(board, item, text)["cut"], (item, text)
+        # So is the Backlog's control.
+        for item, text in [("7", "Hand to agents"), ("8", "Hand to agents"), ("PLATFORM-10511", "Plan it")]:
+            assert not chip(board, item, text)["cut"], (item, text)
+        assert_cards_hold_their_parts(board, width)
+
+    measure(page, 760)
+    for item, text, _ in long:
+        assert draws_an_ellipsis(page.locator(f'.f-card[data-item="{item}"] .f-chip').filter(has_text=text)), text
+    assert not page.errors
+    page.close()
+
+
+def test_the_backlogs_control_is_never_wider_than_its_card(browser):
+    page = open_board(browser, "long")
+    # Text about 15% wider than this Chromium draws it, which is roughly what the app's fonts are on macOS.
+    page.add_style_tag(content=".f-hand { letter-spacing: 0.085em; }")
+    text = """() => [...document.querySelectorAll(".f-card-foot .f-hand")].map((el) => {
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      const pill = el.getBoundingClientRect(), words = range.getBoundingClientRect();
+      return [el.textContent, pill.left, words.left, words.right, pill.right, range.getClientRects().length];
+    })"""
+    whole = 0
+    for width in [1700, *WIDTHS]:
+        board = measure(page, width)
+        assert_columns_are_equal(board, width, SIX)
+        assert_cards_hold_their_parts(board, width)     # the control is inside its card's padding
+        found = card(board, "7")
+        control, room = found["chips"][0], found["inner"]["right"] - found["inner"]["left"]
+        whole = whole or control["width"]                # as wide as its text and padding where there is room: more than the narrowest card has
+        assert control["width"] == pytest.approx(min(whole, room), abs=0.5), (width, control, room)
+        assert whole > 105 and (room < whole) == (width in (1000, 760)), (width, whole, room)
+        # All of its text is inside it, on one line, as far from one end as from the other.
+        for label, left, start, end, right, lines in page.evaluate(text):
+            assert left < start and end < right and lines == 1, (width, label)
+            assert start - left == pytest.approx(right - end, abs=0.5), (width, label)
+            assert room < whole or start - left == pytest.approx(10, abs=0.5), (width, label)
+    assert not page.errors
+    page.close()
+
+
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+def test_a_long_id_takes_a_line_of_its_own_and_one_wider_than_the_card_ends_in_an_ellipsis(browser, scheme):
+    page = open_board(browser, "long", True, scheme)
+    boards = {width: measure(page, width) for width in [1700, *WIDTHS]}
+    wide, narrow = boards[1700], boards[760]
+    assert narrow["columns"][0]["width"] == COL_MIN
+
+    def same_line(left, right):
+        return abs((left["top"] + left["bottom"]) / 2 - (right["top"] + right["bottom"]) / 2) <= 1.5 and left["right"] <= right["left"]
+
+    for width, board in boards.items():
+        for item in ("13", "PLATFORM-10482", "PLATFORM-10501", "PLATFORM-10511", "INFRASTRUCTURE-PLATFORM-10483"):
+            found = card(board, item)
+            top, inner = found["top"], found["inner"]
+            assert [part["text"] for part in top] == [item if "-" in item else f"#{item}", *(["PRD"] if item in ("PLATFORM-10501", "PLATFORM-10511") else []),
+                                                       *([] if item == "PLATFORM-10511" else ["Nov 14"])], (width, top)
+            assert top[0]["left"] == pytest.approx(inner["left"], abs=0.5), (width, top)                 # the id starts the row
+            if item != "PLATFORM-10511":
+                assert top[-1]["right"] == pytest.approx(inner["right"], abs=0.5), (width, top)          # the age ends it, on whichever line it is
+            if item == "13" or (width == 1700 and item.startswith("PLATFORM")):
+                assert all(same_line(left, right) for left, right in zip(top, top[1:])), (width, top)   # one line where there is room, as before
+                assert not top[0]["cut"], (width, top)
+
+    # In the narrowest column an id from a tracker like Jira is whole on the first line, with the tag and the age under it.
+    for item in ("PLATFORM-10482", "PLATFORM-10501", "PLATFORM-10511"):
+        top = card(narrow, item)["top"]
+        assert not top[0]["cut"] and top[0]["bottom"] <= top[1]["top"], top
+        assert top[1]["top"] - top[0]["bottom"] <= 4, top
+    tag, age = card(narrow, "PLATFORM-10501")["top"][1:]
+    assert same_line(tag, age) and tag["left"] == pytest.approx(card(narrow, "PLATFORM-10501")["inner"]["left"], abs=0.5), (tag, age)
+    assert card(narrow, "PLATFORM-10511")["top"][1]["left"] == pytest.approx(card(narrow, "PLATFORM-10511")["inner"]["left"], abs=0.5)
+
+    # An id wider than the card is cut short on its line, as wide as the card has room for.
+    found = card(narrow, "INFRASTRUCTURE-PLATFORM-10483")
+    long = found["top"][0]
+    assert long["cut"] and long["how"] == "ellipsis", long
+    assert long["right"] == pytest.approx(found["inner"]["right"], abs=0.5), long
+    assert not card(wide, "INFRASTRUCTURE-PLATFORM-10483")["top"][0]["cut"]
+    measure(page, 760)
+    assert draws_an_ellipsis(page.locator('.f-card[data-item="INFRASTRUCTURE-PLATFORM-10483"] .f-id'))
+    assert not page.errors
+    page.close()
+
+
+def test_a_columns_action_goes_under_its_title_in_a_column_too_narrow_for_both(browser):
+    page = open_board(browser, "short")
+    assert page.locator(".c-review .col-head .col-act").inner_text() == "Stop merging"   # item 13 merges on its own
+    heads = {}
+    for width in [1700, *WIDTHS]:
+        board = measure(page, width)
+        assert_columns_are_equal(board, width, SIX)
+        assert_cards_hold_their_parts(board, width)     # the head's parts are inside it, and it is inside its column
+        heads[width] = {col["key"]: col["head"] for col in board["columns"]}
+    for width, head in heads.items():
+        mark, count, action = head["review"]["holds"]
+        assert (mark["width"], mark["height"]) == (9, 9) and count["left"] >= mark["right"], (width, head["review"])
+        assert action["right"] == pytest.approx(head["review"]["inner"]["right"], abs=0.5), (width, action)
+        assert action["width"] == heads[1700]["review"]["holds"][2]["width"], (width, action)   # never squeezed
+        if width == 1700:
+            assert action["top"] < count["bottom"] and action["left"] >= count["right"], (width, head["review"])   # beside the title
+        else:
+            assert action["top"] >= count["bottom"], (width, head["review"])                     # on a row of its own under it
+            assert count["height"] == heads[1700]["review"]["holds"][1]["height"], width
+        # A head with no action is as it was: one row, however narrow.
+        assert len(head["queued"]["holds"]) == 2 and head["queued"]["height"] == heads[1700]["queued"]["height"], width
+    assert not page.errors
+    page.close()
+
+
+def test_a_long_error_in_place_of_the_backlogs_cards_wraps_inside_the_column(browser):
+    error = "HTTPSConnectionPool(host='api.github.com', port=443): Max retries exceeded with url: /repos/acme/demo/issues?state=open&per_page=100&labels=agent"
+    page = open_board(browser, "long", backlog_error=error)
+    for width in WIDTHS:
+        board = measure(page, width)
+        assert_columns_are_equal(board, width, SIX)
+        assert_cards_hold_their_parts(board, width)
+        backlog = board["columns"][0]
+        empty = backlog["empty"]
+        assert not backlog["cards"] and empty["text"] == f"Couldn't read the tracker: {error}" and empty["longest"] > UNBREAKABLE, width
+        assert backlog["left"] <= empty["left"] and empty["right"] <= backlog["right"], (width, empty)
+        assert empty["reach"] <= empty["right"] + 0.5 and empty["across"][1] == empty["across"][0], (width, empty)
+        assert empty["shown"] == empty["lines"] > 3, (width, empty)     # all of it is there to read
+    assert not page.errors
+    page.close()
+
+
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+@pytest.mark.parametrize("text", ["short", "long"])
+def test_columns_are_equal_at_their_narrowest_beside_the_item_panel(browser, scheme, text):
+    page = open_board(browser, text, True, scheme, drawer=True)
+    for width in DRAWER_WIDTHS:
+        board = measure(page, width)
+        assert_columns_are_equal(board, width, SEVEN)
+        assert all(col["width"] == COL_MIN for col in board["columns"]), width
+        assert board["frame"]["across"][1] == 2 * 16 + 7 * COL_MIN + 6 * GAP, width     # it scrolls sideways across seven narrow columns, and no further
+        assert_cards_hold_their_parts(board, width)
+    assert not page.errors
+    page.close()
+
+
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+def test_a_board_of_plain_cards_is_laid_out_as_it_was(browser, scheme):
+    page = open_board(browser, scheme=scheme)
+    for width, share in zip(WIDTHS, [243.6, 183.6, 146]):   # five columns (there is no failed item), as wide as they were before
+        board = measure(page, width)
+        assert_columns_are_equal(board, width, [key for key in SIX if key != "attention"])
+        assert all(col["width"] == pytest.approx(share, abs=0.5) for col in board["columns"]), width
+        assert_cards_hold_their_parts(board, width)
+        for col in board["columns"]:
+            assert col["head"]["height"] == board["columns"][0]["head"]["height"], (width, col["key"])
+            for c in col["cards"]:
+                where = (width, c["id"])
+                assert c["title"]["lines"] == 1 and not any(part["cut"] for part in c["top"] + c["chips"]), where
+                # The top row is one line, with the id at the card's left and the age at its right.
+                assert c["rows"][0]["height"] < 20 and c["top"][0]["left"] == pytest.approx(c["inner"]["left"], abs=0.5), where
+                if col["key"] != "backlog":
+                    assert len(c["top"]) == 2 and c["top"][1]["right"] == pytest.approx(c["inner"]["right"], abs=0.5), where
+    styles = page.evaluate("""() => {
+      const of = (selector) => getComputedStyle(document.querySelector(selector));
+      const col = of(".col"), chip = of(".f-chip"), title = of(".f-card-title"), top = of(".f-card-top"), foot = of(".f-card-foot");
+      return [col.flexGrow, col.flexShrink, col.flexBasis, col.maxWidth, col.minWidth, chip.display, chip.columnGap, chip.whiteSpace,
+              title.webkitLineClamp, top.columnGap, foot.flexWrap, foot.columnGap];
+    }""")
+    assert styles == ["1", "0", "146px", "340px", "0px", "flex", "5px", "nowrap", "3", "6px", "wrap", "5px"]
+    assert not page.errors
+    page.close()
