@@ -1342,19 +1342,23 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 .has-drawer .f-main .session-meta { flex-wrap: wrap; row-gap: 4px; }
 
 /* ---------- Board: describe a task ---------- */
-.f-describe { flex: none; display: flex; align-items: flex-end; gap: 10px; margin: 14px 16px 0; padding: 8px 8px 8px 14px; border: 2px solid var(--line); border-radius: 16px; background: var(--panel); box-shadow: 0 3px 0 var(--line); transition: border-color 0.15s, box-shadow 0.15s; }
-.f-describe:focus-within { border-color: var(--accent); box-shadow: 0 3px 0 color-mix(in srgb, var(--accent) 45%, var(--line)); }
-.f-describe textarea { flex: 1; min-width: 0; max-height: 160px; resize: none; padding: 5px 0; border: 0; outline: 0; background: transparent; font-size: 14px; line-height: 1.5; }
+/* The bordered box holds only the text. The two buttons are outside it, on its right, level with its first line: the
+   box grows downward with the text, to 6 lines and then it scrolls, and the buttons stay where they were. */
+.f-describe { --one-line: 51px; flex: none; display: flex; align-items: flex-start; gap: 10px; margin: 14px 16px 0; }   /* --one-line: how tall the box is around one line of text, 21 + 2 × (13 + 2) */
+.f-describe-box { flex: 1; min-width: 0; display: flex; padding: 13px 0; border: 2px solid var(--line); border-radius: 16px; background: var(--panel); box-shadow: 0 3px 0 var(--line); cursor: text; transition: border-color 0.15s, box-shadow 0.15s; }
+.f-describe-box:focus-within { border-color: var(--accent); box-shadow: 0 3px 0 color-mix(in srgb, var(--accent) 45%, var(--line)); }
+.f-describe textarea { flex: 1; min-width: 0; max-height: 126px; resize: none; padding: 0 14px; border: 0; outline: 0; background: transparent; font-size: 14px; line-height: 1.5; }   /* no padding above or below, so 126px is 6 whole lines; its scrollbar is at the box's edge */
 .f-describe textarea::placeholder { color: var(--text-faint); }
-.f-describe-acts { flex: none; display: flex; align-items: center; gap: 10px; }   /* the two buttons stay side by side */
+.f-describe-acts { flex: none; display: flex; align-items: center; gap: 10px; min-height: var(--one-line); }   /* the two buttons stay side by side, centred on the box's first line */
 .f-describe .btn { flex: none; }
-/* The box has two layouts: everything on one row, or the text on a row of its own with both buttons under it, on the
-   right. factory.js (fitBoard) picks by the box's real width and leaves it in data-fit: 1 drops the ⌘N hint to keep
-   one row, 2 moves the buttons below once the text would have under 180px, 3 also draws the box tighter so that
-   both buttons still fit side by side in the narrowest panel. */
-.f-describe[data-fit="2"], .f-describe[data-fit="3"] { flex-wrap: wrap; justify-content: flex-end; row-gap: 6px; }
-.f-describe[data-fit="2"] textarea, .f-describe[data-fit="3"] textarea { flex-basis: 100%; }
-.f-describe[data-fit="3"] { margin-inline: 8px; padding-left: 8px; }
+/* Two layouts: the buttons beside the box, or on a row of their own under it, on the right. factory.js (fitBoard)
+   picks by the panel's width, never by what is typed, and leaves it in data-fit: 1 drops the ⌘N hint to keep the
+   buttons beside the box, 2 moves them below once the text would have under 180px, 3 also draws it tighter should
+   both buttons not fit side by side in the narrowest panel. */
+.f-describe[data-fit="2"], .f-describe[data-fit="3"] { flex-wrap: wrap; justify-content: flex-end; row-gap: 10px; }
+.f-describe[data-fit="2"] .f-describe-box, .f-describe[data-fit="3"] .f-describe-box { flex-basis: 100%; }
+.f-describe[data-fit="2"] .f-describe-acts, .f-describe[data-fit="3"] .f-describe-acts { min-height: 0; }
+.f-describe[data-fit="3"] { margin-inline: 8px; }
 .f-describe[data-fit="3"] .f-describe-acts { gap: 6px; }
 .f-board { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .f-body:has(.f-describe) { background: var(--paper); }

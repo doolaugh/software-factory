@@ -593,7 +593,7 @@
     if (!$("#f-board", shell)) {   // built once per visit, so typing in the box survives board refreshes
       shell.innerHTML = `
         <form class="f-describe" id="f-describe" autocomplete="off">
-          <textarea id="f-describe-input" rows="1" placeholder="Describe what you want built or fixed, in your own words…"></textarea>
+          <div class="f-describe-box"><textarea id="f-describe-input" rows="1" placeholder="${DESCRIBE_HINTS[0]}"></textarea></div>
           <div class="f-describe-acts">
             <button type="button" class="btn btn-ghost btn-sm" data-f="new-issue" title="Skip the draft and fill in the title and description yourself">Write it myself</button>
             <button type="submit" class="btn btn-primary btn-sm" id="f-describe-go" title="A model in your AWS account drafts the issue for you to check before it's filed">Draft issue <kbd>⌘N</kbd></button>
@@ -607,6 +607,7 @@
       input.addEventListener("input", () => { F.describe[F.project] = input.value; window.CA.autosize(input); });
       input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); describeTask(); } });
       $("#f-describe").addEventListener("submit", (e) => { e.preventDefault(); describeTask(); });
+      $(".f-describe-box").addEventListener("mousedown", (e) => { if (e.target !== input) { e.preventDefault(); input.focus(); } });   // a click on the box's own padding lands in the text
       window.CA.autosize(input);
       fitBoard();
     }
@@ -672,27 +673,36 @@
     ($$(`[data-col-toggle="${key}"]`, row).find((el) => el.offsetParent) || $("[data-col-menu]", row))?.focus();
   }
 
-  const DESCRIBE_TEXT_MIN = 180;   // px of text the "describe a task" box keeps beside its buttons before they drop below it
+  const DESCRIBE_TEXT_MIN = 180;   // px of text the "describe a task" box keeps beside the buttons before they drop below it
+  // What the empty box says, longest first: it shows the first that fits on one line, so that it is no taller than a box with a word in it.
+  const DESCRIBE_HINTS = ["Describe what you want built or fixed, in your own words…", "Describe what you want built or fixed…", "Describe what you want…"];
 
   /** Keep the top of the Board tab tidy at whatever width the main panel has, the way fitTabs() does
    *  for the tab bar: each part tries its layouts widest first and leaves the first that fits in
    *  data-fit for styles.css. What fits depends only on the contents and the width, never on the
    *  layout it was in, so nothing flips back and forth at a threshold.
-   *  The "describe a task" box: everything on one row (0), then without the ⌘N hint (1), then the
-   *  text on a row of its own above both buttons (2), then that drawn tighter (3).
+   *  The "describe a task" box: the buttons beside the box (0), then without the ⌘N hint (1), then
+   *  on a row of their own under the box (2), then that drawn tighter (3). The room for the text is
+   *  measured without the scrollbar a long text brings, so what is typed never moves the buttons.
+   *  Its placeholder is the longest of DESCRIBE_HINTS that the room has on one line.
    *  The column switches: all on one row (0), or folded into one "Columns" control with a menu (1). */
   function fitBoard() {
-    const box = $("#f-describe"), input = $("#f-describe-input");
-    if (!box || !box.clientWidth) return;   // another tab is showing, or the panel is hidden
-    const acts = $(".f-describe-acts", box);
+    const form = $("#f-describe");
+    if (!form || !form.clientWidth) return;   // another tab is showing, or the panel is hidden
+    const input = $("#f-describe-input"), acts = $(".f-describe-acts", form);
+    const style = getComputedStyle(input);
+    const textRoom = () => input.offsetWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
     let fit = 0;
     for (; fit < 3; fit++) {
-      box.dataset.fit = fit;
-      if (fit < 2) { if (input.clientWidth >= DESCRIBE_TEXT_MIN) break; continue; }
-      const style = getComputedStyle(box);
-      if (acts.offsetWidth <= box.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight)) break;
+      form.dataset.fit = fit;
+      if (fit < 2 ? textRoom() >= DESCRIBE_TEXT_MIN : acts.offsetWidth <= form.clientWidth) break;
     }
-    box.dataset.fit = fit;
+    form.dataset.fit = fit;
+    const pen = document.createElement("canvas").getContext("2d");
+    pen.font = `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+    const space = textRoom();
+    input.placeholder = DESCRIBE_HINTS.find((text) => pen.measureText(text).width + 1 <= space) || DESCRIBE_HINTS[DESCRIBE_HINTS.length - 1];
+    window.CA.autosize(input);   // the lines are as long as the box is wide
 
     const row = $(".col-toggles", $("#f-board"));
     const last = row && $$('.col-toggle[role="switch"]', row).pop();
