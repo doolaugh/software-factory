@@ -2075,17 +2075,23 @@
 
   function setTab(tab) {
     if (!F.project) return;
+    // Another tab: the item panel goes, since what it shows is picked out nowhere in the new one. It goes
+    // before anything is drawn, because the tab bar and the board lay themselves out by the width they have.
+    // A column's "See all" view belongs to the board, and showing the same tab again changes nothing.
+    const shown = (t) => (t === "all" ? "board" : t);
+    if (shown(tab) !== shown(F.tab)) closeDrawer();
     F.tab = tab;
     F.tabMenu = F.colMenu = false;
     F.settingsFor = null;
     delete F.sig.body;
     renderHeader();
+    // The panel is still open only when the tab is the same one, and then its chat goes on.
     if (tab !== "assistant" && !(F.item && F.drawerTab === "chat")) window.Assistant?.hide();
-    if (tab === "assistant") { closeDrawer(); window.Assistant?.show(F.project, $("#f-body")); }
+    if (tab === "assistant") window.Assistant?.show(F.project, $("#f-body"));
     else if (tab === "board") { renderBoard(); loadBoard(); loadBacklog(); }
     else if (tab === "all") { renderAll(); loadAll(); }      // a column's "See all" view (F.all), not a tab of its own
     else if (tab === "activity") { renderActivity(); loadActivity(); }
-    else { closeDrawer(); renderSettings(); }
+    else renderSettings();
   }
 
   function openIssue(queue = true, draft = null) {

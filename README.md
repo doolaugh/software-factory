@@ -283,7 +283,8 @@ on line by line, with its check results and CI status, and buttons to request
 changes or merge the pull request. **Home** lists everything waiting for you
 across projects. An item's panel opens beside the board; drag its left edge to
 make it narrower or wider (double-click the edge to reset). The width lasts
-until the panel is closed: it opens at its default width every time.
+until the panel is closed: it opens at its default width every time. Switching
+to another of the project's tabs closes the panel.
 
 The setup wizard opens on first launch and saves the AWS profile, region and
 runtime ARN to `~/.cloudagent/config.json` (Settings still lets you point at a
