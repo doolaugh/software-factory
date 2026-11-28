@@ -107,7 +107,8 @@ The usual path is `READY → CLAIMED → RUNNING → IN_REVIEW → DONE`. The si
 - **Cancel**: `READY`, `FAILED` or `IN_REVIEW` becomes `CANCELLED`, and the issue loses its trigger
   label. Leaving the label on would make the next sync queue it straight back.
 - **Stop**: the same for an item an agent is working on right now. The agent's lock is revoked; it
-  stops at its next step and publishes nothing.
+  stops at its next step and publishes nothing. Stopping also releases the slot recorded on the
+  item straight away, so the next queued item can start.
 - **The label doesn't come off in the same instant**, and a sync can run in between: removing a
   label sends a webhook, which starts one. "Cancelled, but labelled" would then read as "someone
   wants it again" and a second agent would start. So the write that cancels an item also sets
@@ -177,8 +178,9 @@ In order:
    - the project's monthly token budget is spent;
    - the project has no free slot (the rest of that project's items are skipped too).
 
-   Otherwise take a slot, claim the item, and start a sandbox. If the sandbox can't be started, the
-   item goes back to `READY` and the slot is released.
+   Otherwise take a slot, claim the item, and start a sandbox. The slot number is recorded on the
+   item in the same write as the claim. If the sandbox can't be started, the item goes back to
+   `READY` and the slot is released.
 
 Two details:
 

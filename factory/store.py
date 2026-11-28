@@ -270,15 +270,21 @@ def upsert_item(project_id: str, item_id: str, fields: dict) -> dict | None:
     return existing
 
 
-def claim_item(project_id: str, item_id: str, owner: str, ttl: int | None = None) -> dict | None:
+def claim_item(project_id: str, item_id: str, owner: str, ttl: int | None = None, *,
+               slot: int | None = None) -> dict | None:
     """Atomically lock a READY item for `owner`. Returns the locked item
-    (carrying the new `fence`), or None if another agent got there first."""
+    (carrying the new `fence`), or None if another agent got there first.
+    `slot` is the agent slot `owner` took for this item: it is recorded on the item in the
+    same write, so whoever stops the agent can free it. Without it no `slot` is written."""
     now = int(time.time())
+    sets = {"status": CLAIMED, "gsi1pk": f"STATUS#{CLAIMED}", "lock_owner": owner, "session_id": owner,
+            "lock_expires": now + (ttl or config.LOCK_TTL_SECONDS), "claimed_at": _iso(now), "updated_at": _iso(now),
+            "phase": "starting"}
+    if slot is not None:
+        sets["slot"] = slot
     return _update(
         _item_key(project_id, item_id),
-        {"status": CLAIMED, "gsi1pk": f"STATUS#{CLAIMED}", "lock_owner": owner, "session_id": owner,
-         "lock_expires": now + (ttl or config.LOCK_TTL_SECONDS), "claimed_at": _iso(now), "updated_at": _iso(now),
-         "phase": "starting"},
+        sets,
         adds={"fence": 1, "attempts": 1},
         removes=("error",),
         condition="#st = :ready AND (attribute_not_exists(lock_owner) OR lock_expires < :now)",

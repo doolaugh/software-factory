@@ -190,7 +190,7 @@ def dispatch(projects: dict, start=None, deadline: float | None = None) -> int:
         if slot is None:
             full.add(pid)
             continue
-        claimed = store.claim_item(pid, item_id, session_id)
+        claimed = store.claim_item(pid, item_id, session_id, slot=slot)
         if claimed is None:  # another dispatcher locked it between our query and now
             store.release_slot(pid, slot, session_id)
             continue

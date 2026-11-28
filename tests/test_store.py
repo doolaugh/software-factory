@@ -47,6 +47,18 @@ def test_a_held_item_cannot_be_claimed_or_moved(table):
     assert store.get_item("demo", "1")["lock_owner"] == "a"
 
 
+def test_a_claim_records_the_slot_only_when_given_one(table):
+    _item()
+    _item("2")
+    with_slot = store.claim_item("demo", "1", "a", slot=1)
+    assert with_slot["slot"] == 1 and store.get_item("demo", "1")["slot"] == 1
+    assert with_slot["status"] == store.CLAIMED and with_slot["lock_owner"] == "a" and with_slot["fence"] == 1
+    without = store.claim_item("demo", "2", "b")
+    assert without["status"] == store.CLAIMED and "slot" not in without and "slot" not in store.get_item("demo", "2")
+    assert store.claim_item("demo", "1", "c", slot=0) is None     # a lost claim writes nothing
+    assert store.get_item("demo", "1")["slot"] == 1
+
+
 def test_expired_lease_is_reaped_and_the_old_owner_is_fenced_off(table):
     _item()
     first = store.claim_item("demo", "1", "a", ttl=-5)          # a lease that has already run out

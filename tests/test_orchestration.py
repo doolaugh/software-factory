@@ -54,6 +54,7 @@ def test_dispatch_honours_dependencies_and_the_agent_limit(project, tracker):
     payload = sandboxes.started[0]
     item = store.get_item("demo", "1")
     assert item["status"] == store.CLAIMED and payload["lock"] == {"owner": item["lock_owner"], "fence": 1, "slot": 0}
+    assert item["slot"] == payload["lock"]["slot"]                # the slot is on the item, for whoever stops the agent
     assert board.IN_PROGRESS in tracker.issues["1"].labels
     assert dispatch.dispatch(_projects(), start=sandboxes) == 0   # nothing new while both slots are busy
 
@@ -80,6 +81,80 @@ def test_a_sandbox_that_fails_to_start_puts_the_item_back(project, tracker):
     assert item["status"] == store.READY and "lock_owner" not in item and "no capacity" in item["error"]
     assert store.busy_slots("demo") == 0
     assert dispatch.dispatch(_projects(), start=Sandboxes()) == 1  # and it can be picked up again
+
+
+def test_stopping_a_working_agent_frees_its_slot_at_once(project, tracker):
+    tracker.add(1)
+    sync.sync_project(project)
+    assert dispatch.dispatch(_projects(), start=Sandboxes()) == 1
+    assert store.busy_slots("demo") == 1
+
+    assert sync.stop(project, "1", "stopped")["was"] == "working"
+    assert store.get_item("demo", "1")["status"] == store.CANCELLED
+    assert store.busy_slots("demo") == 0                          # no waiting for the lease to run out
+
+
+def test_stopping_the_only_agent_lets_the_next_queued_item_start(project, tracker):
+    store.update_project("demo", max_agents=1)
+    tracker.add(1, "first")
+    tracker.add(2, "second")
+    sync.sync_project(project)
+    sandboxes = Sandboxes()
+    assert dispatch.dispatch(_projects(), start=sandboxes) == 1
+    assert [p["item"]["item_id"] for p in sandboxes.started] == ["1"]
+    assert dispatch.dispatch(_projects(), start=sandboxes) == 0   # the one slot is busy
+
+    assert sync.stop(project, "1", "stopped")["was"] == "working"
+    assert dispatch.dispatch(_projects(), start=sandboxes) == 1
+    assert [p["item"]["item_id"] for p in sandboxes.started] == ["1", "2"]
+    assert store.get_item("demo", "2")["status"] == store.CLAIMED and store.busy_slots("demo") == 1
+
+
+def test_an_item_stopped_queued_again_and_stopped_again_leaves_no_slot_behind(project, tracker):
+    tracker.add(1)
+    sync.sync_project(project)
+    sandboxes = Sandboxes()
+    assert dispatch.dispatch(_projects(), start=sandboxes) == 1
+    first = sync.stop(project, "1", "stopped")
+    assert first["was"] == "working" and store.busy_slots("demo") == 0
+
+    assert sync.requeue(project, "1", "retry requested")
+    assert dispatch.dispatch(_projects(), start=sandboxes) == 1
+    again = store.get_item("demo", "1")
+    assert again["lock_owner"] != first["session_id"]             # a new session, with the slot it took
+    assert again["slot"] == sandboxes.started[-1]["lock"]["slot"] and store.busy_slots("demo") == 1
+
+    second = sync.stop(project, "1", "stopped again")
+    assert second == {"was": "working", "session_id": again["lock_owner"]}
+    assert store.busy_slots("demo") == 0
+    assert not [i for i in store.list_items("demo") if i["status"] in store.ACTIVE]
+
+
+def test_a_slot_number_left_from_an_earlier_attempt_never_frees_another_agents_slot(project, tracker):
+    tracker.add(1)
+    sync.sync_project(project)
+    sandboxes = Sandboxes()
+    assert dispatch.dispatch(_projects(), start=sandboxes) == 1
+    first = store.get_item("demo", "1")
+    assert first["slot"] == 0
+
+    # That attempt fails and gives its slot back; the number stays on the item. It is then
+    # claimed without a slot, as items claimed before slots were recorded were.
+    store.update_locked("demo", "1", first["lock_owner"], first["fence"], status=store.READY, release=True)
+    store.release_slot("demo", 0, first["lock_owner"])
+    assert store.claim_item("demo", "1", "an-older-dispatcher")
+    assert store.get_item("demo", "1")["slot"] == 0
+
+    # Another agent starts on another item and takes slot 0.
+    tracker.add(2)
+    sync.sync_project(project)
+    assert dispatch.dispatch(_projects(), start=sandboxes) == 1
+    other = sandboxes.started[-1]
+    assert other["item"]["item_id"] == "2" and other["lock"]["slot"] == 0
+
+    assert sync.stop(project, "1", "stopped")["was"] == "working"
+    assert store.busy_slots("demo") == 1                          # the other agent's slot is still counted...
+    assert store.renew_slot("demo", 0, other["lock"]["owner"])    # ...and still its own
 
 
 def test_paused_projects_and_the_global_pause_start_nothing(project, tracker, monkeypatch):
