@@ -587,7 +587,7 @@
 
   /** The button at the foot of every column that opens all of the column's items as a list. */
   function seeAllHtml(key, title, total = 0) {
-    return `<button class="btn btn-secondary btn-sm col-more" data-see-all="${key}" title="Every item in ${title}, as a list">See all${total ? ` ${total}` : ""}</button>`;
+    return `<button class="btn btn-ghost btn-sm col-more" data-see-all="${key}" title="Every item in ${title}, as a list">See all${total ? ` ${total}` : ""}</button>`;
   }
 
   function renderBoard() {

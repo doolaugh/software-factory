@@ -1047,8 +1047,9 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 .f-pipe i.done { background: var(--accent); }
 .f-pipe i.now { background: var(--accent); animation: glowbar 1.4s ease-in-out infinite; }
 @keyframes glowbar { 50% { opacity: 0.35; } }
-/* "See all" sits under a column's cards and opens every item of the column as a list. */
-.col-more { flex: none; margin: 6px 8px 10px; justify-content: center; }
+/* "See all" sits under a column's cards and opens every item of the column as a list. It is plain text to click, as "Stop merging"
+   is (.btn-ghost), in the colour of the column's own text rather than the muted one. */
+.col-more { flex: none; margin: 6px 8px 10px; justify-content: center; color: var(--text); }
 /* A column's action ("Merge all") is a row of its own between the title and the cards: as wide as the cards and as tall as "See all",
    and it stays put while the cards scroll. Its 6px and the 2px above the first card (.col-body) leave the 8px there is between cards. */
 .col-act { flex: none; margin: 0 8px 6px; justify-content: center; }

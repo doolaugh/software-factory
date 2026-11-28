@@ -534,3 +534,51 @@ def test_a_board_of_plain_cards_is_laid_out_as_it_was(browser):
                     assert len(c["top"]) == 2 and c["top"][1]["right"] == pytest.approx(c["inner"]["right"], abs=0.5), where
     assert not page.errors
     page.close()
+
+
+# What a "See all" button's text was drawn in while the button had an outline: the colour of the column's own text.
+SEE_ALL_INK = {"light": "rgb(35, 47, 62)", "dark": "rgb(241, 244, 249)"}
+# How a button is drawn around its text: nothing at all, for one that is plain text to click.
+CHROME = """(el) => { const c = getComputedStyle(el);
+  return { text: el.textContent, color: c.color, background: c.backgroundColor, shadow: c.boxShadow, outline: c.outlineStyle,
+           border: ["Top", "Right", "Bottom", "Left"].map((side) => c[`border${side}Color`]), cursor: c.cursor,
+           column: getComputedStyle(el.closest(".col")).color }; }"""
+NOTHING = "rgba(0, 0, 0, 0)"
+
+
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+def test_every_see_all_is_plain_text_to_click_as_stop_merging_is_in_the_colour_it_had(browser, scheme):
+    page = open_board(browser, "short", scheme=scheme)
+    page.add_style_tag(content="* { animation: none !important; transition: none !important; }")
+    page.mouse.move(2, 2)                               # a button under the pointer is drawn as hovered
+    stop = page.locator(".c-review > .col-act[data-stop-merge-all]").evaluate(CHROME)
+    more = page.locator(".board .col-more").evaluate_all(f"(all) => all.map({CHROME})")
+    assert len(more) == page.locator(".board .col").count() == len(SIX)   # one under every column, the Backlog's included
+    for button in more:
+        assert button["text"].startswith("See all"), button
+        # No background, border, shadow or outline: what "Stop merging" has around it, which is nothing.
+        assert button["background"] == stop["background"] == NOTHING, button
+        assert button["border"] == stop["border"] == [NOTHING] * 4, button
+        assert button["shadow"] == stop["shadow"] == "none" and button["outline"] == stop["outline"] == "none", button
+        assert button["cursor"] == "pointer", button
+        # The text is the colour it was, the column's own, and not the muted one of "Stop merging".
+        assert button["color"] == button["column"] == SEE_ALL_INK[scheme] != stop["color"], button
+
+    # Under the pointer it is what "Stop merging" is there: a tint behind the same text, and still no border.
+    hovered = {}
+    for name, selector in (("more", ".c-queued > .col-more"), ("stop", ".c-review > .col-act")):
+        page.hover(selector)
+        hovered[name] = page.locator(selector).evaluate(CHROME)
+    assert hovered["more"]["background"] == hovered["stop"]["background"] != NOTHING, hovered
+    assert hovered["more"]["color"] == hovered["stop"]["color"] == SEE_ALL_INK[scheme], hovered
+    assert hovered["more"]["border"] == [NOTHING] * 4 and hovered["more"]["shadow"] == "none", hovered
+
+    # A click still opens the column's items as a list, and the arrow there still leads back to the board.
+    for key, title in (("queued", "Queued"), ("backlog", "Backlog")):
+        page.click(f".c-{key} > .col-more")
+        page.wait_for_selector(".f-all-head h3")
+        assert page.locator(".f-all-head h3").inner_text() == title and page.locator(".board").count() == 0, key
+        page.click(".f-all-back")
+        page.wait_for_selector(".board .c-queued .f-card")
+    assert not page.errors
+    page.close()
