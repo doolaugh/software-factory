@@ -923,3 +923,43 @@ def test_releasing_a_plan_reports_what_was_really_queued(api, tracker, monkeypat
     assert store.get_item("demo", "10")["status"] == store.READY
     with pytest.raises(RuntimeError, match="Nothing was released: #11"):            # no confetti for a release that didn't happen
         api.factory_approve("demo", "1", ["11"])
+
+
+def test_an_issue_is_read_from_the_tracker_as_it_is_now(api, tracker):
+    tracker.add(10, "Add the endpoint", "Serve **/things**.\n\n### Acceptance criteria\n- [ ] It answers", labels=("factory:proposed",))
+    assert store.get_item("demo", "10") is None                                     # proposed: an issue, not yet an item here
+    assert api.factory_issue("demo", "10") == {
+        "title": "Add the endpoint", "body": "Serve **/things**.\n\n### Acceptance criteria\n- [ ] It answers",
+        "url": "https://t/10", "labels": ["factory:proposed"], "open": True}
+
+    tracker.issues["10"].body = "Edited in the tracker."                             # what the released agent would be given
+    tracker.issues["10"].open = False
+    assert api.factory_issue("demo", 10) == {"title": "Add the endpoint", "body": "Edited in the tracker.", "url": "https://t/10",
+                                             "labels": ["factory:proposed"], "open": False}
+    assert store.list_items("demo") == [] and tracker.comments == [] and tracker.closed == []   # reading changes nothing
+
+
+def test_reading_an_issue_the_tracker_does_not_have_or_cannot_give_says_so(api, tracker, monkeypatch):
+    with pytest.raises(KeyError, match="no issue '404'"):
+        api.factory_issue("demo", "404")
+    with pytest.raises(KeyError, match="no project named 'nope'"):
+        api.factory_issue("nope", "10")
+
+    def down(issue_id):
+        raise RuntimeError("GitHub answered 502")
+    monkeypatch.setattr(tracker, "get_issue", down)
+    with pytest.raises(RuntimeError, match="502"):                                  # the panel shows it, with a way to try again
+        api.factory_issue("demo", "10")
+
+
+def test_an_items_plan_carries_what_the_planner_wrote_for_each_task(api, tracker):
+    tracker.add(1, "PRD", labels=("factory", "prd"))
+    sync.sync_project(store.get_project("demo"))
+    plan = [{"key": "a", "title": "Schema", "description": "Add the table.", "acceptance_criteria": ["It migrates"], "files": ["db/schema.sql"], "size": "S"},
+            {"key": "b", "title": "API", "description": "Serve it.", "acceptance_criteria": ["It answers", "It is tested"], "depends_on": ["a"]}]
+    store.update_unlocked("demo", "1", (store.READY,), status=store.PLANNED, plan=plan, plan_issues={"a": "10"})
+
+    first, second = api.factory_item("demo", "1")["plan"]
+    assert (first["issue_id"], first["description"], first["acceptance_criteria"], first["files"]) == ("10", "Add the table.", ["It migrates"], ["db/schema.sql"])
+    assert (second["issue_id"], second["description"], second["acceptance_criteria"], second["files"]) == (None, "Serve it.", ["It answers", "It is tested"], [])
+    assert second["depends_on"] == ["a"] and (first["size"], second["size"]) == ("S", "")

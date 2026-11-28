@@ -317,13 +317,29 @@ class FactoryApi:
                                for d in view["plan_issues"]]
         # The plan as the planner wrote it, each task with the issue it became, in an order that respects dependencies.
         issues = item.get("plan_issues") or {}
+        # The planner's own text goes along for a task that has no issue to read it from yet.
         view["plan"] = [{"key": t.get("key"), "title": t.get("title") or "", "size": t.get("size") or "",
                          "depends_on": [d for d in t.get("depends_on") or [] if d in issues or any(x.get("key") == d for x in item.get("plan") or [])],
-                         "issue_id": issues.get(t.get("key")), "status": by_id.get(str(issues.get(t.get("key"))), {}).get("status")}
+                         "issue_id": issues.get(t.get("key")), "status": by_id.get(str(issues.get(t.get("key"))), {}).get("status"),
+                         "description": t.get("description") or "", "acceptance_criteria": list(t.get("acceptance_criteria") or []),
+                         "files": list(t.get("files") or [])}
                         for t in item.get("plan") or []]
         view["events"] = [self._event_view(e) for e in store.list_events(project_id, item_id)]
         view["artifacts"] = self._artifacts(project_id, item_id)
         return view
+
+    def factory_issue(self, project_id: str, issue_id: str) -> dict:
+        """One issue as the tracker has it right now, whether or not it is an item
+        here: what a proposed sub-task says, which is what its agent will be given
+        once it is released. Reads only."""
+        with self._factory_lock:
+            self._factory()
+            project = self._factory_project(project_id)
+        issue = trackers.for_project(project).get_issue(str(issue_id))   # outside the lock: the board keeps polling while the tracker answers
+        if issue is None:
+            raise KeyError(f"The tracker has no issue '{issue_id}'.")
+        return {"title": issue.title or "", "body": issue.body or "", "url": issue.url or "",
+                "labels": list(issue.labels or []), "open": bool(issue.open)}
 
     def _artifacts(self, project_id: str, item_id: str) -> list[dict]:
         if not config.BUCKET_NAME:
