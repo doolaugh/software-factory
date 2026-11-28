@@ -684,7 +684,13 @@ Things in it that aren't obvious:
 - **The Assistant** (`assistant_api.py`) is a Bedrock model with tools that run on your Mac: read
   the board, check the repo out, read and search code, run commands (each waits for approval), load
   a local page in a headless browser (`browser.py`), read a project's stored settings with secrets
-  redacted. It can draft issues from a conversation. It never edits the factory's work.
+  redacted. It can draft issues from a conversation. It never edits the factory's work. Three of its
+  tools change what the factory does, each through the method the app's own buttons call and each
+  only after the person confirms on a card in the chat ("run everything in this chat" does not cover
+  them): `tell_agent` (`factory_tell_agent`), `create_issue` (`factory_create_issue`) and
+  `close_issue` (`factory_close_issue`: the item is taken back from the agents and its issue closed
+  as not planned; the card names the issue and lets the person choose whether its pull request is
+  closed too). `close_issue` is refused while an agent is working on the item.
 - **The Claude Code connector** (`mcp_server.py`) has its own part below.
 - **Notifications** (`notifier.py`). `osascript display notification` is attributed to Script
   Editor, so the app builds a tiny helper app of its own in `~/.cloudagent/notifier/` and posts

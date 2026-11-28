@@ -21,6 +21,7 @@
     project_settings: { label: "Read the project's settings", icon: "tool" },
     create_issue: { label: "Filed issue", icon: "pr" },
     tell_agent: { label: "Sent to the agent", icon: "pr" },
+    close_issue: { label: "Closed issue", icon: "pr" },
     request_changes: { label: "Sent back to the agent", icon: "pr" },   // older conversations
     write_file: { label: "Wrote", icon: "file" },
     edit_file: { label: "Edited", icon: "file" },

@@ -443,6 +443,159 @@ def test_an_item_chat_sends_changes_to_a_sandbox_agent_and_never_edits_locally(o
     assert api.assistant_open("demo")["events"] == [] and api.assistant_open("demo", "1")["events"]
 
 
+class Closing(Api):
+    """A project with an item in review that has a pull request (1), a failed item without one (5), an item an
+    agent is working on (6) and a backlog issue the agents never had (8). Closing is recorded, not done."""
+
+    def __init__(self, repo_url, script):
+        super().__init__(repo_url, script)
+        self.closed, self.refuse, self.pr_error = [], "", ""
+        self.items = {"1": {"item_id": "1", "title": "Tetris", "status": "IN_REVIEW", "branch": "factory/1-tetris", "pr_number": 7},
+                      "5": {"item_id": "5", "title": "Sound", "status": "FAILED"},
+                      "6": {"item_id": "6", "title": "High scores", "status": "RUNNING", "pr_number": 9}}
+
+    def factory_item(self, project_id, item_id):
+        if item_id not in self.items:
+            raise KeyError(f"There's no item '{item_id}' in '{project_id}'.")
+        return self.items[item_id]
+
+    def factory_issue(self, project_id, issue_id):
+        if issue_id != "8":
+            raise KeyError(f"The tracker has no issue '{issue_id}'.")
+        return {"title": "Write a changelog", "body": "", "url": "", "labels": [], "open": True}
+
+    def factory_close_issue(self, project_id, issue_id, close_pr=False):
+        if self.refuse:
+            raise RuntimeError(self.refuse)
+        self.closed.append((project_id, issue_id, close_pr))
+        has_pr = bool(self.items.get(issue_id, {}).get("pr_number"))
+        return {"closed": True, "pr_closed": close_pr and has_pr and not self.pr_error, "pr_error": self.pr_error if close_pr and has_pr else ""}
+
+
+def next_card(api, seen, item=""):
+    """The next confirmation card the chat shows that has not been handed out yet."""
+    deadline = time.time() + 20
+    while time.time() < deadline:
+        for e in api.assistant_poll("demo", 0, item)["events"]:
+            if e["type"] == "tool" and e["state"] == "pending" and e["id"] not in seen:
+                seen.add(e["id"])
+                return e
+        time.sleep(0.02)
+    raise AssertionError("nothing asked for confirmation")
+
+
+def said(result):
+    return result["content"][0]["text"]
+
+
+def test_an_item_chat_closes_its_issue_only_after_confirmation_and_the_person_decides_about_the_pull_request(origin):
+    api = Closing(origin, [
+        [use("close_issue")],                       # the item this chat is about
+        [use("close_issue", close_pr=True)],
+        [use("close_issue", close_pr=False)],
+        [use("close_issue")],
+        [use("close_issue", item_id="1")],
+        [{"text": "Done."}],
+    ])
+    api._assistant_chat("demo", "1").allow_all = True       # "run everything" covers commands, not closing
+    seen = set()
+    api.assistant_send("demo", "drop this one", "1")
+
+    # The card names the issue and its pull request, and nothing is closed while it waits.
+    card = next_card(api, seen, "1")
+    ask = card["ask"]
+    assert card["name"] == "close_issue" and (ask["title"], ask["heading"], ask["always"]) == ("Close issue #1?", "#1 Tetris", False)
+    assert (ask["ok"], ask["alt"], ask["no"]) == ("Close issue and pull request #7", "Close issue only", "Keep it")
+    assert "not planned" in ask["note"] and "Pull request #7" in ask["note"] and api.closed == []
+    api.assistant_approve("demo", card["id"], "once", "1")
+    # Asked to close the pull request too, the person can still keep it open...
+    card = next_card(api, seen, "1")
+    assert api.closed == [("demo", "1", True)]
+    api.assistant_approve("demo", card["id"], "alt", "1")
+    # ...and asked to leave it open, they can still close it: the button they press decides.
+    card = next_card(api, seen, "1")
+    assert api.closed[1:] == [("demo", "1", False)]
+    assert (card["ask"]["ok"], card["ask"]["alt"]) == ("Close issue only", "Close issue and pull request #7")
+    api.assistant_approve("demo", card["id"], "alt", "1")
+    # Declining closes nothing.
+    card = next_card(api, seen, "1")
+    assert api.closed[2:] == [("demo", "1", True)]
+    api.assistant_approve("demo", card["id"], "deny", "1")
+    # A pull request that would not close is reported; the issue is closed all the same.
+    card = next_card(api, seen, "1")
+    assert len(api.closed) == 3
+    api.pr_error = "GitHub answered 422"
+    api.assistant_approve("demo", card["id"], "once", "1")
+    while api.assistant_poll("demo", 0, "1")["running"]:
+        time.sleep(0.02)
+
+    assert api.closed[3:] == [("demo", "1", True)]
+    both, issue_only, chosen, declined, half = results(api)
+    assert "Closed issue #1 (Tetris)" in said(both) and "not planned" in said(both) and "status" not in both
+    assert "Pull request #7 was closed too" in said(both) and "Both can be reopened" in said(both)
+    assert "Pull request #7 was not closed, as the person chose" in said(issue_only) and "still open" in said(issue_only)
+    assert "can be reopened in the tracker" in said(issue_only)
+    assert "Pull request #7 was closed too" in said(chosen)
+    assert declined["status"] == "error" and "nothing was closed" in said(declined)
+    assert "Closed issue #1" in said(half) and "could not be closed and is still open (GitHub answered 422)" in said(half)
+    events = api.assistant_poll("demo", 0, "1")["events"]
+    assert [e["state"] for e in events if e["type"] == "tool"] == ["done", "done", "done", "declined", "done"]
+    # The model is told about the tool and when to use it.
+    assert "close_issue" in {t["toolSpec"]["name"] for t in assistant_api.TOOLS}
+    system = api.sent[0][1]
+    assert "- close_issue drops an item for good, after the person confirms" in system
+    assert "only when the person asks to drop or close an item" in system
+
+
+def test_the_chat_closes_a_named_issue_and_says_why_when_it_cannot(origin):
+    api = Closing(origin, [
+        [use("close_issue")],                       # the project's chat is about no item
+        [use("close_issue", item_id="5")],          # an item without a pull request
+        [use("close_issue", item_id="8")],          # a backlog issue: only the tracker knows it
+        [use("close_issue", item_id="6")],          # an agent is working on it
+        [use("close_issue", item_id="99")],         # no such issue
+        [use("close_issue", item_id="1")],          # the tracker refuses once the person has confirmed
+        [{"text": "Done."}],
+    ])
+    seen = set()
+    api.assistant_send("demo", "close the sound issue, the changelog one, and the rest")
+
+    card = next_card(api, seen)
+    ask = card["ask"]
+    assert (ask["title"], ask["heading"], ask["ok"], ask["always"]) == ("Close issue #5?", "#5 Sound", "Close issue", False)
+    assert "alt" not in ask and "no pull request" in ask["note"] and api.closed == []
+    api.assistant_approve("demo", card["id"], "once")
+    card = next_card(api, seen)
+    assert card["ask"]["heading"] == "#8 Write a changelog" and "alt" not in card["ask"]
+    api.assistant_approve("demo", card["id"], "once")
+    # The working item and the unknown one never get as far as a card; the next one is item 1's.
+    card = next_card(api, seen)
+    assert card["ask"]["heading"] == "#1 Tetris" and api.closed == [("demo", "5", False), ("demo", "8", False)]
+    api.refuse = "This project's tracker can't close issues from here. Close this one in the tracker."
+    api.assistant_approve("demo", card["id"], "once")
+    finish(api)
+
+    assert api.closed == [("demo", "5", False), ("demo", "8", False)]
+    which, no_pr, backlog, working, unknown, refused = results(api)
+    assert which["status"] == "error" and "Say which item to close (item_id)" in said(which)
+    assert "Closed issue #5 (Sound)" in said(no_pr) and "had no pull request" in said(no_pr) and "can be reopened in the tracker" in said(no_pr)
+    assert "Closed issue #8 (Write a changelog)" in said(backlog)
+    assert working["status"] == "error" and "An agent is working on item #6 right now, so nothing was closed" in said(working)
+    assert unknown["status"] == "error" and "There is no item or issue #99" in said(unknown)
+    assert refused["status"] == "error" and said(refused) == api.refuse
+
+
+def test_the_agents_refusal_reaches_the_chat_when_one_picks_the_item_up_after_the_card_was_shown(origin):
+    api = Closing(origin, [[use("close_issue", item_id="5")], [{"text": "It is being worked on."}]])
+    api.assistant_send("demo", "close the sound issue")
+    card = next_card(api, set())
+    api.refuse = "An agent is working on that item right now. Pause the project, then close it once it stops."
+    api.assistant_approve("demo", card["id"], "once")
+    finish(api)
+    refused, = results(api)
+    assert api.closed == [] and refused["status"] == "error" and said(refused) == api.refuse
+
+
 class SlowBedrock:
     """A model that announces a tool call and then says nothing for a long time, the way
     Bedrock does while a long tool input is being composed."""

@@ -465,6 +465,16 @@ works out what should change and hands it over, after you confirm:
   hand to agents**, which starts work on it right away, or **File to backlog
   only**, which just creates it for you to hand over later from the board.
 
+Ask it to drop an item ("close the search one, we're not doing it") and it
+does what **Close issue** in the item's panel does, after you confirm. The
+confirmation names the issue by number and title, so you can see it picked
+the right one. For an item with a pull request it offers **Close issue and
+pull request #N** or **Close issue only**; otherwise **Close issue**. **Keep
+it** closes nothing. The issue is closed in the tracker as not planned and
+leaves the board; you can reopen it there, and the pull request on GitHub.
+It is refused while an agent is working on the item: pause the project or
+stop the agent first.
+
 For looking and trying things out it has tools that run on your Mac:
 
 - it reads the project's board, so "the Tetris pull request" resolves to a branch and PR number;
@@ -489,8 +499,8 @@ Every work item also has its own chat: open the item and choose **Chat**. It
 is a separate conversation that already knows the issue, its branch and its
 pull request, so "run it", "what changed?" or "have an agent fix the failing
 test" need no further explanation. While an agent is working on the item, the
-chat shows what it is doing. Sending work to an agent and filing issues each
-ask first, every time.
+chat shows what it is doing. Sending work to an agent, filing issues and
+closing an issue each ask first, every time.
 
 Every command and every page check waits for you: **Run**, **Run everything in this chat**, or
 **Don't run**. The file tools only read, and cannot leave the checkout. "Try it locally" on an

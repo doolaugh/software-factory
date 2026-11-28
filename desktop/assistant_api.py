@@ -71,6 +71,10 @@ If an agent is working on it right now, or it is queued, the instructions reach 
 - create_issue files a new issue, after the person confirms. They choose there whether it goes straight to the \
 agents or only into the backlog, to hand over later; the result tells you which. Use it for work that is not part of \
 an existing item.
+- close_issue drops an item for good, after the person confirms: it is taken back from the agents, its issue is closed \
+in the tracker as not planned and it leaves the board. If it has a pull request, the person chooses there whether that \
+is closed too; the result tells you what was closed. It is refused while an agent is working on the item. Use it only \
+when the person asks to drop or close an item, never to tidy up on your own.
 - checkout clones the repository onto this Mac (a read-only copy for looking and running) and switches it to a branch \
 or a pull request.
 - list_files, read_file and search look at the checked-out code. Paths are relative to the checkout.
@@ -165,6 +169,12 @@ TOOLS = [
                           "handed to the agents now or only added to the backlog.",
           {"title": {"type": "string"}, "body": {"type": "string", "description": "Markdown."},
            "kind": {"type": "string", "enum": ["task", "prd"]}}, ["title", "body"]),
+    _tool("close_issue", "Close an issue in the project's tracker as not planned, after the person confirms: what the app's "
+                         "Close issue button does. The item is taken back from the agents and leaves the board. Refused while "
+                         "an agent is working on it. Only when the person asks to drop or close an item.",
+          {"item_id": {"type": "string", "description": "The issue to close. Default: the item this chat is about."},
+           "close_pr": {"type": "boolean", "description": "Also close the item's pull request when it has one. Default true. "
+                                                          "The person can choose otherwise when they confirm."}}),
 ]
 
 DRAFT_TOOL = _tool("draft_issue", "The issue to file for this request.", {
@@ -871,7 +881,7 @@ class AssistantApi:
         summary = {"factory_item": args.get("item_id"), "read_file": args.get("path"), "list_files": args.get("path") or ".",
                    "search": args.get("pattern"), "run_command": args.get("command"), "open_url": args.get("url"),
                    "check_page": args.get("url"), "process_output": args.get("process_id"), "stop_process": args.get("process_id"), "create_issue": args.get("title"),
-                   "tell_agent": args.get("item_id") or "",
+                   "tell_agent": args.get("item_id") or "", "close_issue": args.get("item_id") or "",
                    "checkout": (f"pull request #{args['pull_request']}" if args.get("pull_request") else args.get("branch") or "base branch")}.get(name, "")
         if event is None:
             event = chat.emit("tool", name=name, summary=str(summary or ""), state="running", output="")
@@ -1175,6 +1185,57 @@ class AssistantApi:
                 if how == "note" else
                 f"Item {item_id} is queued for an agent to rework. It moves to Working on the board, and the pull request "
                 "is updated when the checks pass.")
+
+    def _tool_close_issue(self, chat, project, workspace, args, event) -> str:
+        item_id = str(args.get("item_id") or chat.item_id or "").strip()
+        if not item_id:
+            raise ValueError("Say which item to close (item_id). factory_items lists the project's items.")
+        ref = f"#{item_id}" if item_id.isdigit() else item_id
+        chat.touch(event, summary=f"item {item_id}")
+        try:
+            item = self.factory_item(chat.project_id, item_id) or {}
+        except KeyError:    # never handed to the agents: a backlog issue, which only the tracker knows
+            try:
+                issue = self.factory_issue(chat.project_id, item_id)
+            except KeyError:
+                raise ValueError(f"There is no item or issue {ref} in this project. factory_items lists the project's items.") from None
+            if not issue.get("open"):
+                raise RuntimeError(f"Issue {ref} is already closed in the tracker. Nothing was closed.")
+            item = {"title": issue.get("title")}
+        if item.get("status") in store.ACTIVE:    # factory_close_issue refuses this too; no point asking the person first
+            raise RuntimeError(f"An agent is working on item {ref} right now, so nothing was closed. The person can pause the "
+                               "project or stop the agent, then close it once it stops.")
+        if item.get("status") == store.DONE:
+            raise RuntimeError(f"Item {ref} is already done and off the board. Nothing was closed.")
+        title, pr = item.get("title") or "(untitled)", item.get("pr_number")
+        want_pr = str(args.get("close_pr", True)).strip().lower() not in ("false", "0", "no")
+        # Closing is the person's call every time, so "run everything in this chat" doesn't cover it. The card
+        # names the issue and its pull request, so a misread id is caught here.
+        ask = {"title": f"Close issue {ref}?", "heading": f"{ref} {title}", "ok": "Close issue", "no": "Keep it",
+               "note": "It is closed in the tracker as not planned and leaves the board. It has no pull request. You can reopen it in the tracker."}
+        if pr:
+            both, only = f"Close issue and pull request #{pr}", "Close issue only"
+            ask.update(ok=both if want_pr else only, alt=only if want_pr else both,
+                       note=f"The issue is closed in the tracker as not planned and leaves the board. Pull request #{pr} belongs to it: "
+                            "choose whether that is closed too (its branch is kept) or stays open. Both can be reopened.")
+        try:
+            how = self._assistant_approval(chat, event, ask, always_ask=True)
+        except PermissionError:
+            raise PermissionError(f"The person declined, so nothing was closed: issue {ref}{' and its pull request are' if pr else ' is'} "
+                                  "as before.") from None
+        close_pr = bool(pr) and (how == "alt") != want_pr    # the button the person pressed decides, not the argument
+        done = self.factory_close_issue(chat.project_id, item_id, close_pr)
+        said = f"Closed issue {ref} ({title}) in the tracker as not planned. It has left the board."
+        if done.get("pr_closed"):
+            return said + (f" Pull request #{pr} was closed too; its branch is kept. Both can be reopened: the issue in the tracker, "
+                           "the pull request on GitHub.")
+        if done.get("pr_error"):
+            return said + (f" Pull request #{pr} could not be closed and is still open ({done['pr_error']}). The person can close it "
+                           "on GitHub. The issue can be reopened in the tracker.")
+        if pr:
+            return said + (f" Pull request #{pr} was not closed{'' if close_pr else ', as the person chose'}: it is still open. "
+                           "The issue can be reopened in the tracker.")
+        return said + " It had no pull request. It can be reopened in the tracker."
 
     def _tool_open_url(self, chat, project, workspace, args, event) -> str:
         url = str(args.get("url", "")).strip()
