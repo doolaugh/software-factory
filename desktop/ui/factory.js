@@ -839,7 +839,8 @@
     const i = F.backlog?.issues.find((x) => x.id === F.backlogItem);
     if (!i) return void closeDrawer();   // handed over, closed or labelled elsewhere
     const p = project();
-    const btn = (action, label, cls, title = "") => `<button class="btn ${cls} btn-sm" data-backlog="${action}" data-id="${esc(i.id)}" title="${title}">${label}</button>`;
+    const closing = F.busy.has(`close:${i.id}`);   // being closed in the tracker: nothing else can be started on it meanwhile
+    const btn = (action, label, cls, title = "") => `<button class="btn ${cls} btn-sm" data-backlog="${action}" data-id="${esc(i.id)}" title="${title}"${closing ? " disabled" : ""}>${label}</button>`;
     paint($("#f-drawer"), `
       <div class="dr-head">
         <div class="dr-top">
@@ -852,7 +853,7 @@
         <div class="dr-actions">
           ${btn("hand", i.prd ? "Plan it" : "Hand to agents", "btn-primary", i.prd ? "A planning agent breaks it into sub-tasks" : "One agent takes it from here to a pull request")}
           ${i.prd ? "" : btn("prd", "Plan as PRD", "btn-secondary", "Have a planning agent break this into sub-tasks instead")}
-          <span class="spacer"></span><button class="dr-quiet" data-backlog="close" data-id="${esc(i.id)}" title="Close the issue in the tracker as not planned">Close issue</button>
+          <span class="spacer"></span>${closing ? CLOSING_BTN : `<button class="dr-quiet" data-backlog="close" data-id="${esc(i.id)}" title="Close the issue in the tracker as not planned">Close issue</button>`}
         </div>
       </div>
       <div class="dr-main"><div class="dr-body">
@@ -871,6 +872,7 @@
     if (!issue) return;
     if (action === "open") return void api().open_url(issue.url);
     if (action === "close") return void closeIssue(F.project, id, issue.title, null);
+    if (F.busy.has(`close:${id}`)) return;   // its card's "Hand to agents" still shows while it is being closed
     const prd = action === "prd";
     await act(`hand:${id}`, async () => {
       await call("factory_hand_off", F.project, id, prd);
@@ -1514,7 +1516,8 @@
     if (!i) return;
     const pid = F.itemProject;
     const working = i.status === "CLAIMED" || i.status === "RUNNING";
-    const btn = (action, label, cls = "btn-secondary", icon = "") => `<button class="btn ${cls} btn-sm" data-item-action="${action}">${icon}${label}</button>`;
+    const closing = F.busy.has(`close:${i.item_id}`);   // being closed in the tracker: nothing else can be started on it meanwhile
+    const btn = (action, label, cls = "btn-secondary", icon = "") => `<button class="btn ${cls} btn-sm" data-item-action="${action}"${closing ? " disabled" : ""}>${icon}${label}</button>`;
     const actions = [];
     const diff = i.artifacts.filter((a) => a.name === "diff.patch").sort((x, y) => Number(y.attempt) - Number(x.attempt))[0];   // the latest run's
     // Reviewing happens in the app: the diff, comments on its lines, and the pull request's open/merge button.
@@ -1535,10 +1538,10 @@
     const github = !!project(pid)?.has_backlog;   // every tracker that lists a backlog can also close issues
     const quiet = [];   // ways to drop the item sit beside the tabs, out of the way of the main actions
     if (["FAILED", "IN_REVIEW"].includes(i.status)) {
-      quiet.push(`<button class="dr-quiet" data-item-action="cancel" title="Take it back from the agents. The issue stays open${github ? " and returns to the Backlog column" : ""}.">${github ? "Move to backlog" : "Cancel"}</button>`);
+      quiet.push(`<button class="dr-quiet" data-item-action="cancel"${closing ? " disabled" : ""} title="Take it back from the agents. The issue stays open${github ? " and returns to the Backlog column" : ""}.">${github ? "Move to backlog" : "Cancel"}</button>`);
     }
     if (github && ["READY", "FAILED", "IN_REVIEW", "CANCELLED"].includes(i.status)) {
-      quiet.push(`<button class="dr-quiet" data-item-action="close-issue" title="Close the issue in the tracker as not planned">Close issue</button>`);
+      quiet.push(closing ? CLOSING_BTN : `<button class="dr-quiet" data-item-action="close-issue" title="Close the issue in the tracker as not planned">Close issue</button>`);
     }
 
     const facts = [];
@@ -1753,8 +1756,17 @@
     refresh();
   }
 
-  /** Drop an issue for good: closed on GitHub as not planned, gone from the board. */
+  /** The "Close issue" button while the tracker is closing the issue. */
+  const CLOSING_BTN = '<button class="dr-quiet" disabled><span class="spinner"></span>Closing…</button>';
+
+  /** Drop an issue for good: closed on GitHub as not planned, gone from the board. The tracker is
+   *  written to up to three times, which takes a few seconds: the open panel's button says so meanwhile. */
   async function closeIssue(pid, id, title, prNumber) {
+    const redraw = () => {   // whichever panel shows this issue: an item's, or a backlog issue's
+      delete F.sig.drawer;
+      if (F.item === id && F.itemProject === pid) renderDrawer();
+      else if (F.backlogItem === id && F.project === pid) renderBacklogDrawer();
+    };
     const ok = await confirmDialog({
       title: `Close ${ref(id)}?`,
       body: `“${title || "(untitled)"}” is closed in ${TRACKER_LABEL[project(pid)?.tracker_type] || "the tracker"} as not planned and leaves the board. You can reopen it there.`,
@@ -1764,7 +1776,7 @@
     });
     if (!ok) return;
     const closePr = !!prNumber && $("#confirm-option").checked;
-    await act(`close:${id}`, async () => {
+    const done = act(`close:${id}`, async () => {
       const r = await call("factory_close_issue", pid, id, closePr);
       if (r.pr_error) toast(`Closed ${ref(id)}, but pull request #${prNumber} couldn't be closed: ${r.pr_error}`, "error");
       else toast(`Closed ${ref(id)}${r.pr_closed ? ` and pull request #${prNumber}` : ""}`);
@@ -1773,6 +1785,9 @@
       renderColumns();
       await Promise.all([refresh(), loadBacklog(true)]);
     });
+    redraw();                 // the key is in F.busy by now: show it
+    await done;
+    redraw();                 // it failed and the panel is still open: the button is back
   }
 
   const FILE_STATUS = { A: "new file", D: "deleted", R: "renamed", M: "" };
@@ -1963,7 +1978,7 @@
     return `
       <section class="dr-section"><h5>Plan</h5>
         <div class="plan">${i.plan.map(row).join("")}</div>
-        ${open.length ? `<div class="plan-actions"><span class="muted">Untick what shouldn’t start yet. A task brings the tasks it depends on with it.</span>${releasing ? '<button class="btn btn-primary btn-sm" disabled><span class="spinner"></span>Releasing…</button>' : `<button class="btn btn-primary btn-sm" data-item-action="approve-some" ${picks.size ? "" : "disabled"}>Release ${picks.size} of ${open.length}</button>`}</div>` : ""}
+        ${open.length ? `<div class="plan-actions"><span class="muted">Untick what shouldn’t start yet. A task brings the tasks it depends on with it.</span>${releasing ? '<button class="btn btn-primary btn-sm" disabled><span class="spinner"></span>Releasing…</button>' : `<button class="btn btn-primary btn-sm" data-item-action="approve-some" ${picks.size && !F.busy.has(`close:${i.item_id}`) ? "" : "disabled"}>Release ${picks.size} of ${open.length}</button>`}</div>` : ""}
       </section>`;
   }
 

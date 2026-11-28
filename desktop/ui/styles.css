@@ -1493,7 +1493,9 @@ body.side-collapsed .sidebar-footer .side-toggle { order: -1; }
 .dr-tabs { display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; row-gap: 4px; }   /* in a narrow drawer the quiet buttons drop to a second row */
 .dr-actions { align-items: center; }
 .dr-quiet { padding: 4px 8px; border: 0; border-radius: 8px; background: transparent; color: var(--muted); font: 600 12.5px var(--font); cursor: pointer; white-space: nowrap; }
-.dr-quiet:hover { background: var(--bg-hover); color: var(--ink); }
+.dr-quiet:not(:disabled):hover { background: var(--bg-hover); color: var(--ink); }
+.dr-quiet:disabled { cursor: default; }
+.dr-quiet .spinner { display: inline-block; width: 12px; height: 12px; margin-right: 6px; vertical-align: -2px; }   /* "Closing…": sized to the 12.5px label */
 
 /* ---- review gate and conflicts ---- */
 .f-chip.todo { background: var(--accent); color: var(--on-accent); font-weight: 700; }
