@@ -135,6 +135,37 @@ Two kinds of write exist, and the difference matters:
 
 So nothing outside a sandbox can change an item an agent holds, except by revoking the lock.
 
+### `phase`, and how an item's state is read
+
+Beside its `status` an item has a `phase`: the sandbox's own progress marker. `store.claim_item`
+sets it to `starting`; the run (`agent/factory_run.py`) writes the step it is on (section 8) and,
+as it lets go of the item, `in review`, `awaiting approval`, `planned` or `failed`.
+
+- **It is only meaningful while an agent holds the item** (`CLAIMED` / `RUNNING`). After that it is
+  what the last run happened to write, and the status moves on without it: a merged pull request
+  is `DONE`, not "in review".
+- **A status change from outside the sandbox removes it**, in the same write: `update_unlocked`
+  when it is given a `status`, `revoke_lock` and `expire_lock`. What the sandbox writes through
+  `update_locked` is left as written, and so is a `phase` a caller passes on purpose
+  (`sync.open_pending_pr` sets `in review` when a person opens the waiting pull request). Items
+  that finished before this was so keep their old `phase`; nothing migrates them.
+- **Text readers go through `store.item_state`**, never the raw field: the Assistant's
+  `factory_items` and `factory_item` tools and the item facts in its system prompt, the Claude Code
+  connector's `list_items` and `get_item`, and `cloudagent factory show`. It takes a stored item
+  or the desktop's view of one and returns:
+
+  | Status | Reads as |
+  | --- | --- |
+  | `CLAIMED`, `RUNNING` | The status with the phase: `RUNNING/coding` |
+  | `IN_REVIEW` | `IN_REVIEW/pull request open`, or `IN_REVIEW/waiting for a person to open the pull request` while `pending_pr` is set and there is no pull request yet |
+  | `DONE` | `DONE/merged` (`merged` is set when the pull request merged), `DONE/sub-tasks finished` for a PRD, otherwise `DONE/issue closed` |
+  | every other | The status alone |
+
+  The JSON those two item tools print carries it as `state`, and a raw `phase` only for an item an
+  agent is working on.
+- **The board and the item panel** (`desktop/ui/factory.js`) read `phase` themselves, and only for
+  a working item.
+
 ## 4. The lock
 
 An agent may only work an item it has claimed. Claiming is one conditional write
@@ -798,6 +829,8 @@ they run, until it is merged.
   a scripted stand-in for the model.
 - `tests/test_orchestration.py`, `test_store.py`, `test_trackers.py` cover the tick, the lock and
   the adapters.
+- `tests/test_item_state.py` covers what each text reader says about an item's state (section 3),
+  on the real desktop API over the table.
 - `tests/test_desktop_*.py` cover the desktop API. Those that drive a page need Playwright and are
   skipped without it; `tests/test_dev_server.py` drives the demo server with the app's own headless
   browser client and needs only Chrome.
@@ -862,6 +895,8 @@ before it. Clone and install weren't recorded separately then; the `setup` histo
   Code that has just labelled an issue reads that issue and queues it (`sync.queue_issue`).
 - **Sync never moves an item an agent holds.** To take work away from a running agent, revoke the
   lock (`sync.stop`); don't write the status.
+- **Don't print an item's `phase` next to its status.** It is the last thing a sandbox wrote, true
+  only while an agent holds the item. Describe an item with `store.item_state` (section 3).
 - **Never retry the call that starts a sandbox.**
 - **Class names in `styles.css` are global.** Two features have collided on short names before
   (`.f-check`, `.live`). Prefix by area: `.f-run-check`, `.dr-live`.
