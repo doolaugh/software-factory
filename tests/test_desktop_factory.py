@@ -955,12 +955,14 @@ def test_an_issue_is_read_from_the_tracker_as_it_is_now(api, tracker):
     assert store.get_item("demo", "10") is None                                     # proposed: an issue, not yet an item here
     assert api.factory_issue("demo", "10") == {
         "title": "Add the endpoint", "body": "Serve **/things**.\n\n### Acceptance criteria\n- [ ] It answers",
-        "url": "https://t/10", "labels": ["factory:proposed"], "open": True}
+        "url": "https://t/10", "labels": ["factory:proposed"], "open": True, "pull_request": False}
 
     tracker.issues["10"].body = "Edited in the tracker."                             # what the released agent would be given
     tracker.issues["10"].open = False
     assert api.factory_issue("demo", 10) == {"title": "Add the endpoint", "body": "Edited in the tracker.", "url": "https://t/10",
-                                             "labels": ["factory:proposed"], "open": False}
+                                             "labels": ["factory:proposed"], "open": False, "pull_request": False}
+    tracker.issues["10"].pull_request = True                                         # GitHub reads a pull request as an issue; it is said
+    assert api.factory_issue("demo", "10")["pull_request"] is True
     assert store.list_items("demo") == [] and tracker.comments == [] and tracker.closed == []   # reading changes nothing
 
 

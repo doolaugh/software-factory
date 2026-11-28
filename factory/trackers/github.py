@@ -106,6 +106,7 @@ class GitHubTracker(Tracker):
         return Issue(
             id=str(raw["number"]), title=raw.get("title") or "", body=raw.get("body") or "", url=raw.get("html_url") or "",
             labels=labels, open=raw.get("state") == "open", priority=priority_from_labels(labels),
+            pull_request="pull_request" in raw,
         )
 
     def list_issues(self, label: str) -> list[Issue]:

@@ -690,7 +690,9 @@ Things in it that aren't obvious:
   them): `tell_agent` (`factory_tell_agent`), `create_issue` (`factory_create_issue`) and
   `close_issue` (`factory_close_issue`: the item is taken back from the agents and its issue closed
   as not planned; the card names the issue and lets the person choose whether its pull request is
-  closed too). `close_issue` is refused while an agent is working on the item.
+  closed too). `close_issue` is refused while an agent is working on the item, and when the number
+  it was given is a pull request's: GitHub numbers those with its issues and reads one as an issue
+  (`Issue.pull_request`), and closing it would leave the real issue open and its item on the board.
 - **The Claude Code connector** (`mcp_server.py`) has its own part below.
 - **Notifications** (`notifier.py`). `osascript display notification` is attributed to Script
   Editor, so the app builds a tiny helper app of its own in `~/.cloudagent/notifier/` and posts

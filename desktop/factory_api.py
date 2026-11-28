@@ -339,7 +339,7 @@ class FactoryApi:
         if issue is None:
             raise KeyError(f"The tracker has no issue '{issue_id}'.")
         return {"title": issue.title or "", "body": issue.body or "", "url": issue.url or "",
-                "labels": list(issue.labels or []), "open": bool(issue.open)}
+                "labels": list(issue.labels or []), "open": bool(issue.open), "pull_request": bool(issue.pull_request)}
 
     def _artifacts(self, project_id: str, item_id: str) -> list[dict]:
         if not config.BUCKET_NAME:

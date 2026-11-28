@@ -450,7 +450,8 @@ class Closing(Api):
     def __init__(self, repo_url, script):
         super().__init__(repo_url, script)
         self.closed, self.refuse, self.pr_error = [], "", ""
-        self.items = {"1": {"item_id": "1", "title": "Tetris", "status": "IN_REVIEW", "branch": "factory/1-tetris", "pr_number": 7},
+        self.items = {"1": {"item_id": "1", "title": "Tetris", "status": "IN_REVIEW", "branch": "factory/1-tetris", "pr_number": 7,
+                            "pr_url": "https://github.com/acme/demo/pull/7"},
                       "5": {"item_id": "5", "title": "Sound", "status": "FAILED"},
                       "6": {"item_id": "6", "title": "High scores", "status": "RUNNING", "pr_number": 9}}
 
@@ -459,14 +460,23 @@ class Closing(Api):
             raise KeyError(f"There's no item '{item_id}' in '{project_id}'.")
         return self.items[item_id]
 
+    def factory_board(self, project_id):
+        return {"items": list(self.items.values())}
+
     def factory_issue(self, project_id, issue_id):
-        if issue_id != "8":
+        # GitHub reads a pull request as an issue: 7 is item 1's, 12 is one somebody opened by hand.
+        known = {"8": ("Write a changelog", "https://github.com/acme/demo/issues/8", False),
+                 "7": ("Add Tetris", "https://github.com/acme/demo/pull/7", True),
+                 "12": ("Bump a dependency", "https://github.com/acme/demo/pull/12", True)}
+        if issue_id not in known:
             raise KeyError(f"The tracker has no issue '{issue_id}'.")
-        return {"title": "Write a changelog", "body": "", "url": "", "labels": [], "open": True}
+        title, url, pull_request = known[issue_id]
+        return {"title": title, "body": "", "url": url, "labels": [], "open": True, "pull_request": pull_request}
 
     def factory_close_issue(self, project_id, issue_id, close_pr=False):
         if self.refuse:
             raise RuntimeError(self.refuse)
+        assert issue_id not in ("7", "12"), "a pull request was closed as if it were an issue"
         self.closed.append((project_id, issue_id, close_pr))
         has_pr = bool(self.items.get(issue_id, {}).get("pr_number"))
         return {"closed": True, "pr_closed": close_pr and has_pr and not self.pr_error, "pr_error": self.pr_error if close_pr and has_pr else ""}
@@ -594,6 +604,35 @@ def test_the_agents_refusal_reaches_the_chat_when_one_picks_the_item_up_after_th
     finish(api)
     refused, = results(api)
     assert api.closed == [] and refused["status"] == "error" and said(refused) == api.refuse
+
+
+def test_a_pull_requests_number_is_refused_instead_of_closed_as_an_issue(origin):
+    """GitHub numbers pull requests with its issues and reads one as an issue. Closing "issue 7" where 7 is
+    item 1's pull request would close the pull request, leave issue 1 open and the item in review."""
+    api = Closing(origin, [
+        [use("close_issue", item_id="7")],          # item 1's pull request: a misread id
+        [use("close_issue", item_id="12")],         # a pull request no item has
+        [use("close_issue", item_id="1")],          # what was meant
+        [{"text": "Done."}],
+    ])
+    seen = set()
+    api.assistant_send("demo", "close the Tetris one")
+
+    # Neither pull request gets a card; the first one asked about is the issue's own.
+    card = next_card(api, seen)
+    assert (card["ask"]["title"], card["ask"]["heading"]) == ("Close issue #1?", "#1 Tetris") and api.closed == []
+    api.assistant_approve("demo", card["id"], "once")
+    finish(api)
+
+    assert api.closed == [("demo", "1", True)]
+    theirs, nobodys, meant = results(api)
+    assert theirs["status"] == "error" and "#7 is a pull request, not an issue, so nothing was closed" in said(theirs)
+    assert "the pull request of item #1 (Tetris)" in said(theirs) and "close_issue with item_id 1" in said(theirs)
+    assert nobodys["status"] == "error" and "#12 is a pull request, not an issue, so nothing was closed" in said(nobodys)
+    assert "item #" not in said(nobodys) and "on GitHub" in said(nobodys)
+    assert "Closed issue #1 (Tetris)" in said(meant)
+    events = [e for e in api.assistant_poll("demo", 0)["events"] if e["type"] == "tool"]
+    assert [e["state"] for e in events] == ["failed", "failed", "done"]
 
 
 class SlowBedrock:

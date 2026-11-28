@@ -42,6 +42,14 @@ def test_github_lists_issues_across_pages_and_skips_pull_requests(monkeypatch):
     assert tracker.ref("5") == "#5" and tracker.closing_note("5", "u") == "Closes #5"
 
 
+def test_github_says_when_the_issue_it_read_is_a_pull_request(monkeypatch):
+    """Issues and pull requests share one run of numbers, and the issues API answers for both."""
+    raw = lambda n, **extra: {"number": n, "title": f"T{n}", "body": "", "html_url": f"u/{n}", "state": "open", "labels": [], **extra}  # noqa: E731
+    tracker, calls = _github(monkeypatch, [(raw(1), {}), (raw(7, pull_request={"url": "u/pulls/7"}), {})])
+    assert [tracker.get_issue(n).pull_request for n in ("1", "7")] == [False, True]
+    assert [c[1] for c in calls] == ["/repos/acme/demo/issues/1", "/repos/acme/demo/issues/7"]
+
+
 def test_github_writes_comments_labels_and_sub_issues(monkeypatch):
     tracker, calls = _github(monkeypatch, [(None, {}), (None, {}), ({"number": 8, "id": 555, "state": "open"}, {}), (None, {})])
     tracker.comment("4", "hello")

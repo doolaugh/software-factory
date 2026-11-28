@@ -1199,6 +1199,15 @@ class AssistantApi:
                 issue = self.factory_issue(chat.project_id, item_id)
             except KeyError:
                 raise ValueError(f"There is no item or issue {ref} in this project. factory_items lists the project's items.") from None
+            if issue.get("pull_request"):
+                # GitHub numbers pull requests with its issues and hands one over as an issue. Closing it here would close
+                # the pull request and leave its issue open and its item on the board: the id was misread. Say whose it
+                # is (by address: a tracker in another repository has its own numbers), so the model can ask again.
+                owner = next((i for i in self.factory_board(chat.project_id)["items"] if i.get("pr_url") and i["pr_url"] == issue.get("url")), None)
+                whose = (f"It is the pull request of item #{owner['item_id']} ({owner.get('title') or '(untitled)'}): to drop that item, "
+                         f"call close_issue with item_id {owner['item_id']}." if owner else
+                         "close_issue closes issues; the person can close a pull request on GitHub.")
+                raise ValueError(f"{ref} is a pull request, not an issue, so nothing was closed. {whose}")
             if not issue.get("open"):
                 raise RuntimeError(f"Issue {ref} is already closed in the tracker. Nothing was closed.")
             item = {"title": issue.get("title")}

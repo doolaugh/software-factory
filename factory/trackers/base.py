@@ -20,6 +20,7 @@ class Issue:
     labels: list[str] = field(default_factory=list)
     open: bool = True
     priority: int | None = None   # 0 (most urgent) .. 9, None when the tracker doesn't say
+    pull_request: bool = False    # GitHub numbers pull requests with its issues and reads one as an issue: this is one
 
 
 class Tracker:
