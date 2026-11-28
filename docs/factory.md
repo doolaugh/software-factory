@@ -74,6 +74,17 @@ sub-task that failed, or that you took back to the backlog, stays in Plans
 until that is dealt with; closing the PRD's issue yourself also moves it to
 Done.
 
+A task that is already on the board can become a PRD too. When one turns
+out to be too big for a single agent, open it and press **Plan as PRD**:
+the button is on a task that is queued (no agent has started) or failed. It
+is not offered while an agent is working on the item, while its work is in
+review (including an item sent back to change a pull request), or on a PRD.
+After you confirm, the issue gets the `prd` label and the item is queued
+for a planning agent; a failed item goes back to the queue as with Retry.
+If the failed attempt left unfinished work, the planner is given that
+agent's progress note, so the plan reflects what it learned. Its changes
+are not carried into the sub-tasks: each one starts from the base branch.
+
 ## The lock
 
 Two agents must never work the same item. The factory's lock is a lease on
@@ -191,9 +202,9 @@ Everything above is also in the desktop app (`cloudagent-desktop`, or
   for four minutes. **Send a note to the agent** reaches it between two tool calls, so
   it can change course without starting over; the note and its delivery are in
   the item's history. A note on a queued item is read when the agent starts.
-- **Request changes**, **Retry**, **Retry with instructions**, **Try it
-  locally** and **Approve plan** are buttons on the item; **Pause** and **Sync
-  now** (the circular arrow) are beside the tabs. Request changes and notes
+- **Request changes**, **Retry**, **Retry with instructions**, **Plan as
+  PRD**, **Try it locally** and **Approve plan** are buttons on the item;
+  **Pause** and **Sync now** (the circular arrow) are beside the tabs. Request changes and notes
   have a **remember this** box that adds the text to the project's
   instructions.
 - **The tab bar stays on one row.** When the main panel is too narrow for it
@@ -371,6 +382,8 @@ issue, its changes and a short progress note it keeps are saved every few
 minutes. When an attempt fails, for any reason, the next one starts from
 those changes and that note, and is told why the last attempt stopped.
 **Retry with instructions** does the same, with your instructions on top.
+**Plan as PRD** on such an item hands the planner the note and leaves the
+changes behind (see [PRDs become sub-tasks](#prds-become-sub-tasks)).
 Stopping an agent or removing an item from the queue discards the saved
 work: the next run of that issue starts clean.
 

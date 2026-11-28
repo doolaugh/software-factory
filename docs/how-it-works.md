@@ -194,8 +194,9 @@ Two details:
 
 - Every open issue carrying the trigger label (`factory` by default) is upserted. A new one becomes a
   `READY` item. An existing one only has its description refreshed: sync never touches status or lock.
-- An issue with the PRD label (`prd`) is a PRD, planned and not coded. That can only change before
-  work starts.
+- An issue with the PRD label (`prd`) is a PRD, planned and not coded. A sync can only change that
+  before work starts; Plan as PRD in the desktop app also does it for a failed task
+  ([PRDs](#13-prds)).
 - An item whose issue was closed becomes `DONE`. One whose issue lost the label becomes `CANCELLED`.
   A cancelled item whose label came back is queued again, unless the label is only still there
   because the factory's own removal hasn't gone through (`unlabelling`, section 3).
@@ -578,6 +579,23 @@ An issue with the PRD label is planned, not coded.
    taken back to the backlog keeps the PRD `PLANNED`. Closing the PRD's issue by hand also makes
    it `DONE`, whatever became of its sub-tasks.
 
+**Turning a task on the board into a PRD.** The item panel offers **Plan as PRD** on a task that
+is `READY` or `FAILED` (`sync.plannable`): not while an agent has it, not in review, not a PRD
+already. A `READY` or `FAILED` item sent back to change a pushed branch (`rework.branch`) counts
+as in review. After a confirmation, `FactoryApi.factory_plan_as_prd` calls `sync.plan_as_prd`:
+
+- The issue gets the project's `prd_label` first. Every sync derives `kind` from that label
+  (`issue_fields`), so setting `kind` alone would be undone. If the tracker refuses the label,
+  nothing changes.
+- One conditional write then sets `kind: prd`, `status: READY` and `attempts: 0`, as Retry does
+  for a failed item, and a `queued` event says it was turned into a PRD. If an agent claimed the
+  item in between, the write fails, the label is taken off again and the item stays a task.
+- `resume_attempt` and `resume_reason` are left alone, so the dispatcher still signs the links
+  to that attempt (`dispatch.resume_links`). A planning run fetches only `progress.md`
+  (`Run.fetch_earlier(work=False)`): the note goes into the planning prompt with the reason the
+  attempt stopped, and the patch is never downloaded or applied. Sub-tasks start from the base
+  branch. Once the plan is saved, the run clears `resume_attempt` and `resume_reason`.
+
 ## 14. Watching and steering a working agent
 
 **Live view.** Every 10 seconds the sandbox writes `live.json` under the attempt's S3 prefix: when
@@ -645,7 +663,8 @@ finds it.
   earlier, a check the carried-over work broke would have counted as "already failing" and been
   excused.
 - **Cleared** when the run publishes, and when a person stops or drops the item: that isn't
-  asking for the work back. Retry and Retry with instructions keep it.
+  asking for the work back. Retry and Retry with instructions keep it. Plan as PRD keeps it
+  until the plan is made, for the note alone (see [PRDs](#13-prds)).
 
 ## 16. The desktop app
 
