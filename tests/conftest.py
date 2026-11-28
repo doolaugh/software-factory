@@ -14,8 +14,8 @@ os.environ["GIT_CONFIG_GLOBAL"] = os.path.join(os.environ["WORKSPACE_ROOT"], "gi
 os.environ.pop("AWS_PROFILE", None)
 os.environ.pop("GITHUB_TOKEN", None)
 os.environ.pop("GITHUB_TOKEN_SECRET_ID", None)
-# The sandbox runtime sets it, and with it agent.baseline shares check results between runs. The tests
-# that want that (the `counted` fixture) say so themselves.
+# The sandbox runtime sets it, and with it baseline results are shared between runs (agent/baseline.py).
+# Tests that want that set it themselves.
 os.environ.pop("FACTORY_IMAGE_ID", None)
 
 import boto3  # noqa: E402
