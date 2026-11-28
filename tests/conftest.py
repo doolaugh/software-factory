@@ -14,6 +14,8 @@ os.environ["GIT_CONFIG_GLOBAL"] = os.path.join(os.environ["WORKSPACE_ROOT"], "gi
 os.environ.pop("AWS_PROFILE", None)
 os.environ.pop("GITHUB_TOKEN", None)
 os.environ.pop("GITHUB_TOKEN_SECRET_ID", None)
+# The sandbox runtime sets this, and with it a run reuses an earlier baseline (agent/baseline.py). The tests of that set their own.
+os.environ.pop("FACTORY_IMAGE_ID", None)
 
 import boto3  # noqa: E402
 import pytest  # noqa: E402
