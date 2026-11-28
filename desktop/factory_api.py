@@ -916,15 +916,7 @@ class FactoryApi:
         writes), which left new issues invisible until a later sync."""
         if issue is None:
             return
-        before = store.upsert_item(project["id"], issue.id, sync.issue_fields(project, issue))
-        if before is None:
-            store.add_event(project["id"], issue.id, "queued", f"picked up from the tracker: {issue.title}")
-        elif before.get("status") == store.CANCELLED:    # cancelled earlier, handed over again
-            sync.requeue(project, issue.id, "handed to the agents again")
-        elif before.get("status") == store.DONE:         # finished earlier, reopened for more work
-            if store.update_unlocked(project["id"], issue.id, (store.DONE,), status=store.READY, attempts=0,
-                                     removes=("merged", "issue_closed", "pr_number", "pr_url", "rework_exhausted")):
-                store.add_event(project["id"], issue.id, "queued", "reopened and handed to the agents again")
+        sync.queue_issue(project, issue)
         store.update_project(project["id"], last_synced=int(time.time()))
 
     @_locked
@@ -1110,8 +1102,10 @@ class FactoryApi:
                                "the project's limit. Raise 'rework rounds' in the project's Configuration tab to allow more.")
 
     @_locked
-    def factory_approve(self, project_id: str, item_id: str, only: list | None = None) -> int:
-        """Release a planned PRD's sub-tasks to the agents: all of them, or `only` these issue ids."""
+    def factory_approve(self, project_id: str, item_id: str, only: list | None = None) -> dict:
+        """Release a planned PRD's sub-tasks to the agents: all of them, or `only` these issue ids.
+        Returns {"released": how many are now queued, "failed": [{"id", "reason"}]}; raises when
+        none could be released."""
         self._factory()
         project = self._factory_project(project_id)
         item = store.get_item(project_id, item_id)
@@ -1119,7 +1113,11 @@ class FactoryApi:
             raise RuntimeError("That isn't a planned PRD waiting for approval.")
         if only is not None and not only:
             raise ValueError("Choose at least one sub-task to release.")
-        return sync.approve_plan(project, item, only)
+        result = sync.release_plan(project, item, only)
+        failed = [{"id": issue_id, "reason": why} for issue_id, why in result["failed"].items()]
+        if failed and not result["released"]:
+            raise RuntimeError("Nothing was released: " + "; ".join(f"#{f['id']}: {f['reason']}" for f in failed) + ". Try again in a moment.")
+        return {"released": len(result["released"]), "failed": failed}
 
     def factory_mcp_command(self) -> dict:
         """The command that connects Claude Code to this factory (desktop/mcp_server.py)."""

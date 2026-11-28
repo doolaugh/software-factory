@@ -681,3 +681,39 @@ def test_a_listing_that_lags_is_told_apart_from_a_label_someone_put_back(project
     counts = sync.sync_project(project)
     assert counts["requeued"] == 1 and store.get_item("demo", "2")["status"] == store.READY
     assert "unlabelling" not in store.get_item("demo", "2") and "unlabelling" not in store.get_item("demo", "1")
+
+
+def test_releasing_a_plan_does_not_depend_on_the_trackers_list_of_labelled_issues(project, tracker, monkeypatch):
+    """GitHub's list of labelled issues lags behind a label being added. A release that looked there
+    for what it had just labelled found nothing, queued nothing, and still said it had released it."""
+    tracker.add(1, "PRD", labels=("factory", "prd"))
+    sync.sync_project(project)
+    for n in (10, 11, 12):
+        tracker.add(n, f"Sub-task {n}", labels=("factory:proposed",))
+    store.update_unlocked("demo", "1", (store.READY,), status=store.PLANNED, plan_issues={"a": "10", "b": "11", "c": "12"})
+    prd = store.get_item("demo", "1")
+    monkeypatch.setattr(tracker, "list_issues", lambda label: [])            # the list hasn't caught up
+
+    assert sync.release_plan(project, prd, ["10"]) == {"released": ["10"], "failed": {}}
+    assert store.get_item("demo", "10")["status"] == store.READY and store.get_item("demo", "11") is None
+    assert [e["message"] for e in store.list_events("demo", "1") if e["kind"] == "approved"] == ["1 of 3 sub-tasks released to agents"]
+
+    # A label the tracker refuses is asked for once more, out loud; a sub-task is only released when it is really labelled.
+    quiet = tracker.add_label
+    refused = []
+
+    def add_label(issue_id, label):
+        if str(issue_id) == "11" and label == "factory":
+            refused.append(issue_id)
+            raise RuntimeError("502 from the tracker")
+        quiet(issue_id, label)
+
+    monkeypatch.setattr(tracker, "add_label", add_label)
+    tracker.issues["12"].open = False
+    result = sync.release_plan(project, prd, ["11", "12"])
+    assert result["released"] == [] and len(refused) == 2
+    assert "502 from the tracker" in result["failed"]["11"] and result["failed"]["12"] == "the issue is closed"
+    assert store.get_item("demo", "11") is None and store.get_item("demo", "12") is None
+    failure = [e["message"] for e in store.list_events("demo", "1") if e["kind"] == "release_failed"]
+    assert len(failure) == 1 and "#11" in failure[0] and "#12" in failure[0]
+    assert len([e for e in store.list_events("demo", "1") if e["kind"] == "approved"]) == 1     # nothing new was released

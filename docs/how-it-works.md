@@ -572,6 +572,18 @@ An issue with the PRD label is planned, not coded.
    crash reuses them and doesn't create duplicates.
 4. The PRD becomes `PLANNED`. Its sub-tasks carry a "proposed" label, not the trigger label, until
    a person approves all or some of them. With `auto_approve_plans` they start at once.
+   - **Releasing** (`sync.release_plan`; the app's Approve plan and Release buttons, `/factory
+     approve`, the CLI). For each chosen sub-task: swap the proposed label for the trigger label,
+     read the issue back, and queue it from the issue itself (`sync.queue_issue`). It never asks
+     the tracker for its list of labelled issues: that list lags behind a label being added, and a
+     release that looked there queued nothing while reporting success.
+   - A sub-task counts as released only when the issue really carries the label. `board.reflect`
+     only logs a refused label, so a missing one is asked for once more directly. What couldn't be
+     released (label refused, issue closed or gone) is returned with its reason and recorded as one
+     `release_failed` event; the `approved` event counts what was actually queued.
+   - In the app the buttons read "Releasing…" and the checkboxes are disabled while this runs
+     (`releasePlan` in `desktop/ui/factory.js`), and the confetti is for sub-tasks that were
+     released, not for the click.
 5. The PRD becomes `DONE` when its plan is finished (`sync.finish_plans`): every sub-task is a
    `DONE` item, or was never released and its issue has been closed. The factory then closes the
    PRD's issue with a comment naming the sub-tasks. This is checked when a sub-task's pull request
@@ -855,6 +867,8 @@ before it. Clone and install weren't recorded separately then; the `setup` histo
 - **A "passed" baseline is not the same as "nothing excused".** Checks already failing are excused
   but reported as already failing, everywhere: history, the checks view, the pull request body.
 - **The tracker is not the source of truth.** Labels are written best effort. Read the item.
+- **Don't list right after you label.** A tracker's list of labelled issues lags behind the write.
+  Code that has just labelled an issue reads that issue and queues it (`sync.queue_issue`).
 - **Sync never moves an item an agent holds.** To take work away from a running agent, revoke the
   lock (`sync.stop`); don't write the status.
 - **Never retry the call that starts a sandbox.**

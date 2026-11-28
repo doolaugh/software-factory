@@ -552,21 +552,67 @@ def _command(project: dict, event: dict) -> None:
         approve_plan(project, item)
 
 
-def approve_plan(project: dict, prd_item: dict, only: list | None = None) -> int:
-    """Release a PRD's proposed sub-tasks to the agents by giving each the
-    trigger label. `only` (issue ids) releases part of the plan; the rest stay
-    proposed and can be released later."""
+def queue_issue(project: dict, issue: trackers.Issue) -> None:
+    """Put an issue that was just given the trigger label straight on the board, from the
+    issue itself. Asking the tracker to list labelled issues right after labelling one often
+    misses it (GitHub's lists lag behind writes), which leaves it invisible until a later sync."""
+    pid = project["id"]
+    before = store.upsert_item(pid, issue.id, issue_fields(project, issue))
+    if before is None:
+        store.add_event(pid, issue.id, "queued", f"picked up from the tracker: {issue.title}")
+        metrics.emit("ItemsQueued", project=pid)
+    elif before.get("status") == store.CANCELLED:    # cancelled earlier, handed over again
+        requeue(project, issue.id, "handed to the agents again")
+    elif before.get("status") == store.DONE:         # finished earlier, reopened for more work
+        if store.update_unlocked(pid, issue.id, (store.DONE,), status=store.READY, attempts=0,
+                                 removes=("merged", "issue_closed", "pr_number", "pr_url", "rework_exhausted")):
+            store.add_event(pid, issue.id, "queued", "reopened and handed to the agents again")
+
+
+def release_plan(project: dict, prd_item: dict, only: list | None = None) -> dict:
+    """Release a PRD's proposed sub-tasks to the agents: give each the trigger label and queue
+    it. `only` (issue ids) releases part of the plan; the rest stay proposed and can be released
+    later. Returns {"released": [issue ids], "failed": {issue id: why}}.
+
+    A sub-task counts as released only once the tracker shows the label on the issue itself and
+    the item is on the board. Nothing here depends on the tracker's list of labelled issues."""
     tracker = trackers.for_project(project)
     label = project_setting(project, "trigger_label")
     created = prd_item.get("plan_issues") or {}
-    chosen = [i for i in created.values() if only is None or str(i) in {str(x) for x in only}]
-    for issue_id in chosen:
+    wanted = None if only is None else {str(x) for x in only}
+    released, failed = [], {}
+    for issue_id in (str(i) for i in created.values() if wanted is None or str(i) in wanted):
         board.reflect(project, issue_id, label, previous=(board.PROPOSED,), tracker=tracker)
-    store.add_event(project["id"], prd_item["item_id"], "approved",
-                    f"{len(chosen)} of {len(created)} sub-tasks released to agents" if only is not None
-                    else f"{len(created)} sub-tasks released to agents")
-    sync_project(project, tracker)
-    return len(chosen)
+        try:
+            issue = tracker.get_issue(issue_id)
+            if issue is not None and issue.open and label not in issue.labels:
+                tracker.add_label(issue_id, label)       # `reflect` only logs a refusal: ask again, and hear the answer
+                issue = tracker.get_issue(issue_id)
+            if issue is None:
+                failed[issue_id] = "the tracker has no such issue"
+            elif not issue.open:
+                failed[issue_id] = "the issue is closed"
+            elif label not in issue.labels:
+                failed[issue_id] = f"the tracker didn't keep the '{label}' label"
+            else:
+                queue_issue(project, issue)
+                released.append(issue_id)
+        except Exception as exc:  # noqa: BLE001 - one sub-task's trouble doesn't hold back the others
+            failed[issue_id] = f"{type(exc).__name__}: {exc}"
+    if released:
+        store.add_event(project["id"], prd_item["item_id"], "approved",
+                        f"{len(released)} of {len(created)} sub-tasks released to agents" if len(released) < len(created)
+                        else f"{len(created)} sub-tasks released to agents")
+    if failed:
+        store.add_event(project["id"], prd_item["item_id"], "release_failed",
+                        f"{len(failed)} sub-task{'s' if len(failed) > 1 else ''} not released: "
+                        + "; ".join(f"{tracker.ref(i)} ({why})" for i, why in failed.items()))
+    return {"released": released, "failed": failed}
+
+
+def approve_plan(project: dict, prd_item: dict, only: list | None = None) -> int:
+    """`release_plan`, for callers that only want to know how many sub-tasks were released."""
+    return len(release_plan(project, prd_item, only)["released"])
 
 
 def finish_plans(project: dict, tracker=None) -> int:

@@ -979,3 +979,19 @@ def test_a_conflict_an_agent_already_resolved_is_not_still_shown(api, tracker, m
     calls = state["calls"]
     api.factory_board("demo")
     assert state["calls"] == calls                              # nothing is flagged any more, so GitHub isn't asked
+
+
+def test_releasing_a_plan_reports_what_was_really_queued(api, tracker, monkeypatch):
+    tracker.add(1, "PRD", labels=("factory", "prd"))
+    sync.sync_project(store.get_project("demo"))
+    for n in (10, 11):
+        tracker.add(n, f"Sub-task {n}", labels=("factory:proposed",))
+    store.update_unlocked("demo", "1", (store.READY,), status=store.PLANNED, plan_issues={"a": "10", "b": "11"})
+    quiet = tracker.add_label
+    monkeypatch.setattr(tracker, "add_label", lambda issue_id, label: None if str(issue_id) == "11" else quiet(issue_id, label))
+
+    result = api.factory_approve("demo", "1")
+    assert result["released"] == 1 and [f["id"] for f in result["failed"]] == ["11"] and "label" in result["failed"][0]["reason"]
+    assert store.get_item("demo", "10")["status"] == store.READY
+    with pytest.raises(RuntimeError, match="Nothing was released: #11"):            # no confetti for a release that didn't happen
+        api.factory_approve("demo", "1", ["11"])

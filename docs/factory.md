@@ -215,7 +215,10 @@ Everything above is also in the desktop app (`cloudagent-desktop`, or
 - **A PRD's plan** is listed on the item in dependency order, with each
   sub-task's size and what it waits for. Untick sub-tasks to release only
   part of the plan; a task brings the tasks it depends on with it, and the
-  rest stay proposed until you release them.
+  rest stay proposed until you release them. The button reads "Releasing…"
+  while the tracker is updated, and the message afterwards says how many
+  sub-tasks were actually queued; one the tracker refused is named, with
+  the reason, and stays proposed.
 - **Stop agent**, on an item an agent is working on, takes the item away from
   the agent and shuts its sandbox down. Nothing it hadn't already published is
   pushed, and an open pull request is left as it is. **Remove from queue**

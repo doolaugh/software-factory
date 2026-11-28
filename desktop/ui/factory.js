@@ -918,7 +918,7 @@
       review: [/^request_changes/.test(e.message) ? "bad" : "ok", IC.eye], published: ["ok", ICONS.pr], planned: ["ok", ICONS.check],
       related: ["", ICONS.folder], ready: ["ok", IC.eye], steer: ["", ICONS.pencil], steered: ["live", ICONS.pencil], merged: ["ok", ICONS.pr], automerge: ["", ICONS.pr],
       conflict: ["bad", ICONS.alert], approved: ["ok", ICONS.check], done: ["ok", ICONS.check], failed: ["bad", ICONS.alert], reaped: ["bad", ICONS.alert],
-      start_failed: ["bad", ICONS.alert], unlabel_failed: ["bad", ICONS.alert], wind_down: ["", IC.clock], follow_up: ["ok", ICONS.file],
+      start_failed: ["bad", ICONS.alert], unlabel_failed: ["bad", ICONS.alert], release_failed: ["bad", ICONS.alert], wind_down: ["", IC.clock], follow_up: ["ok", ICONS.file],
       follow_up_failed: ["bad", ICONS.alert], resumed: ["", IC.play], cancelled: ["", ICONS.x], rework: ["", ICONS.pencil], artifacts: ["", ICONS.folder],
     }[e.kind] || ["", IC.dot];
   }
@@ -1530,7 +1530,9 @@
     if (working) actions.push(btn("stop", "Stop agent", "btn-secondary", IC.close));
     if (i.status === "READY") actions.push(btn("stop", "Remove from queue", "btn-secondary", IC.close));
     const unreleased = i.plan_detail.filter((s) => !s.status).length;
-    if (i.status === "PLANNED" && unreleased) actions.push(btn("approve", `Approve plan (${unreleased})`, "btn-primary", ICONS.check));
+    if (i.status === "PLANNED" && unreleased) actions.push(F.busy.has(`approve:${i.item_id}`)
+      ? '<button class="btn btn-primary btn-sm" disabled><span class="spinner"></span>Releasing…</button>'
+      : btn("approve", `Approve plan (${unreleased})`, "btn-primary", ICONS.check));
     if (i.pr_number || i.awaiting_approval) actions.push(btn("ask", "Try it locally", "btn-secondary", ICONS.terminal));
     const github = !!project(pid)?.has_backlog;   // every tracker that lists a backlog can also close issues
     const quiet = [];   // ways to drop the item sit beside the tabs, out of the way of the main actions
@@ -1691,6 +1693,23 @@
     renderDrawer();
   }
 
+  /** Release a plan's sub-tasks (all, or `only` these). The tracker is written to and read back for
+   *  each one, which takes a few seconds: the buttons say so meanwhile, and the result is what
+   *  was really queued, not what was asked for. */
+  async function releasePlan(pid, id, only) {
+    const redraw = () => { delete F.sig.drawer; if (F.item === id && F.itemProject === pid) renderDrawer(); };
+    const done = act(`approve:${id}`, async () => {
+      const r = await (only ? call("factory_approve", pid, id, only) : call("factory_approve", pid, id));
+      if (r.failed.length) toast(`Released ${plural(r.released, "sub-task")}; ${r.failed.map((f) => `${ref(f.id)} wasn't (${f.reason})`).join(", ")}`, "error");
+      else toast(`Released ${plural(r.released, "sub-task")} to the agents`, "success");
+      if (r.released) world?.celebrate();
+    });
+    redraw();                 // the key is in F.busy by now: show it
+    await done;
+    await refresh();
+    redraw();
+  }
+
   async function itemAction(action) {
     const i = F.detail;
     const [pid, id] = [F.itemProject, F.item];
@@ -1704,11 +1723,8 @@
     if (action === "open-issue") return void api().open_url(i.url);
     if (action === "fix") return void openTell();
     if (action === "review") return void openReview();
-    if (action === "approve-some") {
-      const only = [...planPicks(i)];
-      await act(`approve:${id}`, async () => { const n = await call("factory_approve", pid, id, only); toast(`Released ${plural(n, "sub-task")} to the agents`, "success"); world?.celebrate(); });
-      return void refresh();
-    }
+    if (action === "approve-some") return void releasePlan(pid, id, [...planPicks(i)]);
+    if (action === "approve") return void releasePlan(pid, id);
     if (action === "approve-pr") {
       await act(`pr:${id}`, async () => {
         const r = await call("factory_open_pr", pid, id);
@@ -1727,8 +1743,6 @@
       });
       if (!ok) return;
       await act(`plan:${id}`, async () => { await call("factory_plan_as_prd", pid, id); toast(`${ref(id)} is queued for planning`, "success"); });
-    } else if (action === "approve") {
-      await act(`approve:${id}`, async () => { const n = await call("factory_approve", pid, id); toast(`Released ${plural(n, "sub-task")} to the agents`, "success"); world?.celebrate(); });
     } else if (action === "close-issue") {
       return void closeIssue(pid, id, i.title, i.status === "IN_REVIEW" ? i.pr_number : null);
     } else if (action === "stop") {
@@ -1941,6 +1955,7 @@
   /** A PRD's plan in dependency order. Proposed tasks can be released a few at a time. */
   function planHtml(i) {
     const picks = planPicks(i);
+    const releasing = F.busy.has(`approve:${i.item_id}`);
     const byKey = Object.fromEntries(i.plan.map((t) => [t.key, t]));
     const open = i.plan.filter((t) => t.issue_id && !t.status);
     const row = (t) => {
@@ -1948,7 +1963,7 @@
       const after = t.depends_on.map((k) => byKey[k]).filter(Boolean).map((d) => (d.issue_id ? ref(d.issue_id) : d.title));
       return `
         <div class="plan-row${proposed ? "" : " released"}">
-          ${proposed ? `<input type="checkbox" data-plan-pick="${esc(t.issue_id)}" ${picks.has(String(t.issue_id)) ? "checked" : ""} aria-label="Release ${esc(t.title)}">` : `<span class="plan-dot">${t.status === "DONE" ? ICONS.check : ""}</span>`}
+          ${proposed ? `<input type="checkbox" data-plan-pick="${esc(t.issue_id)}" ${picks.has(String(t.issue_id)) ? "checked" : ""} ${releasing ? "disabled" : ""} aria-label="Release ${esc(t.title)}">` : `<span class="plan-dot">${t.status === "DONE" ? ICONS.check : ""}</span>`}
           <button class="plan-main" ${t.status ? `data-goto="${esc(t.issue_id)}"` : "disabled"}>
             <span class="t">${t.issue_id ? `<span class="f-id">${esc(ref(t.issue_id))}</span>` : ""}${esc(t.title)}</span>
             ${after.length ? `<small>after ${after.map(esc).join(", ")}</small>` : ""}
@@ -1960,7 +1975,7 @@
     return `
       <section class="dr-section"><h5>Plan</h5>
         <div class="plan">${i.plan.map(row).join("")}</div>
-        ${open.length ? `<div class="plan-actions"><span class="muted">Untick what shouldn’t start yet. A task brings the tasks it depends on with it.</span><button class="btn btn-primary btn-sm" data-item-action="approve-some" ${picks.size ? "" : "disabled"}>Release ${picks.size} of ${open.length}</button></div>` : ""}
+        ${open.length ? `<div class="plan-actions"><span class="muted">Untick what shouldn’t start yet. A task brings the tasks it depends on with it.</span>${releasing ? '<button class="btn btn-primary btn-sm" disabled><span class="spinner"></span>Releasing…</button>' : `<button class="btn btn-primary btn-sm" data-item-action="approve-some" ${picks.size ? "" : "disabled"}>Release ${picks.size} of ${open.length}</button>`}</div>` : ""}
       </section>`;
   }
 
