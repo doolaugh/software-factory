@@ -1381,8 +1381,16 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 .as-draft textarea { width: 100%; font-size: 12.5px; line-height: 1.5; resize: vertical; }
 .as-draft:has(.as-draft-head input[type=checkbox]:not(:checked)) > textarea,
 .as-draft:has(.as-draft-head input[type=checkbox]:not(:checked)) .as-draft-title { opacity: 0.45; }
-.set-copy { display: flex; align-items: center; gap: 8px; }
-.set-copy code { flex: 1; min-width: 0; padding: 7px 10px; border-radius: var(--radius); background: var(--bg-subtle); font: 12px var(--mono); overflow-x: auto; white-space: nowrap; user-select: text; -webkit-user-select: text; }
+/* The Settings dialog's command to copy: one block as wide as its field. The command scrolls sideways in the room
+   left of the icon, which stays at the right end; the button is drawn over the block's padding and adds no height. */
+.set-copy { display: flex; align-items: center; gap: 8px; padding: 7px 10px; border-radius: var(--radius); background: var(--bg-subtle); }
+.set-copy code { flex: 1; min-width: 0; font: 12px var(--mono); overflow-x: auto; white-space: nowrap; user-select: text; -webkit-user-select: text; }
+.set-copy button {
+  flex: none; display: grid; place-items: center; width: 24px; height: 24px; margin: -5px -5px -5px 0; padding: 0;
+  border: 0; border-radius: 6px; background: none; box-shadow: none; color: var(--text-muted); transition: color 0.12s;
+}
+.set-copy button:hover { color: var(--text); }
+.set-copy button:focus-visible { outline: 2.5px solid var(--accent); outline-offset: -1px; }
 .as-declined { font-size: 11px; font-weight: 650; color: var(--text-faint); }
 .as .md, .as .msg-user, .as .tool-body pre { user-select: text; -webkit-user-select: text; }
 /* Screenshots: waiting in the composer, and on the message they were sent with. */

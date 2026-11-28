@@ -35,6 +35,7 @@
     camera: '<svg viewBox="0 0 16 16"><path d="M2 5.5A1.5 1.5 0 0 1 3.5 4h1.6l1-1.5h3.8l1 1.5h1.6A1.5 1.5 0 0 1 14 5.5v6A1.5 1.5 0 0 1 12.5 13h-9A1.5 1.5 0 0 1 2 11.5z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><circle cx="8" cy="8.5" r="2.3" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>',
     globe: '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.25" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M1.75 8h12.5M8 1.75c-2.2 2.4-2.2 10.1 0 12.5M8 1.75c2.2 2.4 2.2 10.1 0 12.5" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>',
     moon: '<svg viewBox="0 0 16 16"><path d="M13 9.5A5.5 5.5 0 0 1 6.5 3 5.5 5.5 0 1 0 13 9.5z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>',
+    copy: '<svg viewBox="0 0 16 16"><rect x="5.75" y="5.75" width="8.5" height="8.5" rx="1.75" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M3.5 10.25h-.25a1.5 1.5 0 0 1-1.5-1.5v-5.5a1.5 1.5 0 0 1 1.5-1.5h5.5a1.5 1.5 0 0 1 1.5 1.5v.25" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
   };
 
   const TOOLS = {
@@ -1205,6 +1206,7 @@
     window.Factory?.accounts($("#set-accounts"));
     renderModelSetting();
     api().factory_mcp_command().then((r) => { $("#set-mcp").textContent = r.command; }).catch(() => { $("#set-mcp").textContent = "Unavailable"; });
+    $("#set-mcp-copy").innerHTML = ICONS.copy;
     $("#set-mcp-copy").onclick = async () => { await copyText($("#set-mcp").textContent); toast("Copied. Paste it into Terminal.", "success"); };
   }
 

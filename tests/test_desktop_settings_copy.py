@@ -1,0 +1,138 @@
+"""The Settings dialog's Claude Code command: one code block as wide as its field, with a copy icon
+inside it at the right end. The real index.html, styles.css and app.js in a headless Chromium with
+the Python side stubbed. Skipped where Playwright has no browser to run."""
+
+import json
+from pathlib import Path
+
+import pytest
+
+pytest.importorskip("playwright.sync_api")
+
+UI = Path(__file__).parent.parent / "desktop" / "ui"
+# Longer than the dialog is wide, as the real one is.
+COMMAND = ("claude mcp add --scope user software-factory -- /Applications/Software\\ Factory.app/Contents/MacOS/python "
+           "-m desktop.mcp_server --region us-west-2 --table factory-prod")
+TOAST = "Copied. Paste it into Terminal."
+
+# What app.js asks the Python side for (window.pywebview.api); anything else answers {}. What is copied is kept in window.copied.
+BRIDGE = """
+const backend = {
+  get_settings: async () => ({ arn: "arn:aws:bedrock-agentcore:us-west-2:1:runtime/demo", region: "us-west-2", ui: {} }),
+  list_sessions: async () => [], recent_repos: async () => [],
+  factory_overview: async () => ({ connected: true, paused: false, projects: [], working: [], needs: [] }),
+  factory_mcp_command: async () => ({ command: COMMAND }),
+  factory_github_accounts: async () => ({ default: "acme", accounts: [{ login: "acme", default: true }] }),
+  factory_default_model: async () => ({ model_id: "a-model" }), setup_models: async () => ({ models: [{ id: "a-model", name: "A model" }] }),
+};
+window.pywebview = { api: new Proxy(backend, { get: (target, name) => target[name] || (async () => ({})) }) };
+window.copied = [];
+Object.defineProperty(navigator, "clipboard", { value: { writeText: async (text) => { window.copied.push(text); } } });
+"""
+
+# The field's parts, the command's scrolling, and how the icon button is drawn.
+MEASURE = """() => {
+  const box = (el) => { const b = el.getBoundingClientRect(); return { left: b.left, right: b.right, top: b.top, bottom: b.bottom, width: b.width, height: b.height }; };
+  const block = document.querySelector(".set-copy"), field = block.closest(".field"), code = block.querySelector("#set-mcp");
+  const button = block.querySelector("#set-mcp-copy"), icon = button.querySelector("svg");
+  const range = document.createRange();
+  range.selectNodeContents(code);
+  const look = (el) => { const c = getComputedStyle(el); return { background: c.backgroundColor, border: c.borderTopWidth, shadow: c.boxShadow, color: c.color, outline: c.outlineStyle, radius: c.borderTopLeftRadius }; };
+  return {
+    field: box(field), help: box(field.querySelector("small")), other: box(document.querySelector("#set-arn")),
+    block: box(block), holds: [...block.children].map((el) => el.id), buttons: field.querySelectorAll("button").length,
+    code: box(code), text: box(range), across: code.clientWidth, whole: code.scrollWidth, scrolled: code.scrollLeft,
+    selectable: getComputedStyle(code).userSelect,
+    button: box(button), icon: box(icon), label: button.textContent.trim(),
+    looks: { block: look(block), code: look(code), button: look(button) }, focused: document.activeElement === button,
+  };
+}"""
+CLEAR = "rgba(0, 0, 0, 0)"
+
+
+def open_settings(browser, scheme="light"):
+    page = browser.new_page(viewport={"width": 1100, "height": 900}, color_scheme=scheme)
+    page.errors = []
+    page.on("pageerror", lambda e: page.errors.append(str(e)))
+    page.add_init_script(f"const COMMAND = {json.dumps(COMMAND)};{BRIDGE}")
+    page.goto((UI / "index.html").as_uri())
+    page.click("#settings-btn")
+    page.wait_for_function("document.querySelector('#set-mcp').textContent")
+    return page
+
+
+def middle(box):
+    return (box["top"] + box["bottom"]) / 2
+
+
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+def test_the_command_is_one_block_as_wide_as_the_field_with_the_copy_icon_inside_it(browser, scheme):
+    page = open_settings(browser, scheme)
+    at = page.evaluate(MEASURE)
+    block, button, icon, code = at["block"], at["button"], at["icon"], at["code"]
+
+    # One block with the edges of the field, of the help text under it and of the other fields; no button beside it.
+    for edges in (at["field"], at["help"], at["other"]):
+        assert block["left"] == pytest.approx(edges["left"], abs=0.1) and block["right"] == pytest.approx(edges["right"], abs=0.1), at
+    assert at["holds"] == ["set-mcp", "set-mcp-copy"] and at["buttons"] == 1
+    # The block is the shape that is filled in; the command and the icon button are drawn on it with nothing of their own.
+    looks = at["looks"]
+    assert looks["block"]["background"] != CLEAR and looks["block"]["radius"] != "0px"
+    assert looks["code"]["background"] == CLEAR
+    assert looks["button"]["background"] == CLEAR and looks["button"]["border"] == "0px" and looks["button"]["shadow"] == "none"
+
+    # The icon: no words, about 16px in a hit area of 24px or more, inside the block at its right end and in its middle.
+    assert at["label"] == "" and icon["width"] == pytest.approx(16, abs=0.1) and icon["height"] == pytest.approx(16, abs=0.1)
+    assert button["width"] >= 24 and button["height"] >= 24
+    assert block["left"] < button["left"] and button["right"] < block["right"] and block["right"] - button["right"] < 12, at
+    assert block["top"] <= button["top"] and button["bottom"] <= block["bottom"], at
+    assert middle(button) == pytest.approx(middle(block), abs=0.6) and middle(icon) == pytest.approx(middle(button), abs=0.6), at
+
+    # The command is one line, too long for the block; it scrolls in the room left of the icon and can be selected.
+    assert at["whole"] > at["across"] and at["scrolled"] == 0 and at["selectable"] == "text"
+    assert block["left"] < code["left"] and code["right"] <= button["left"], at
+    page.evaluate("document.querySelector('#set-mcp').scrollLeft = 1e6")
+    end = page.evaluate(MEASURE)
+    assert end["scrolled"] > 0 and end["button"] == button and end["block"] == block   # the icon has not moved
+    assert end["text"]["right"] <= end["code"]["right"] + 0.5 <= button["left"] + 0.5, end   # the command's end shows, clear of the icon
+    assert page.errors == []
+    page.close()
+
+
+def test_clicking_the_icon_copies_the_whole_command_and_says_so(browser):
+    page = open_settings(browser)
+    page.click("#set-mcp-copy")
+    page.wait_for_selector(".toast.success")
+    assert page.evaluate("window.copied") == [COMMAND]   # all of it, not only what shows
+    assert page.inner_text(".toast.success").strip() == TOAST
+    assert page.errors == []
+    page.close()
+
+
+def test_the_icon_is_a_named_button_the_keyboard_reaches_with_a_focus_ring(browser):
+    page = open_settings(browser)
+    named = page.get_by_role("button", name="Copy command")
+    assert named.count() == 1 and named.get_attribute("id") == "set-mcp-copy" and named.get_attribute("title") == "Copy"
+    rest = page.evaluate(MEASURE)["looks"]["button"]
+    assert rest["outline"] == "none"
+
+    page.focus("#set-model")   # a field above it; Tab from there, past whatever the account rows hold
+    for _ in range(6):
+        page.keyboard.press("Tab")
+        if page.evaluate(MEASURE)["focused"]:
+            break
+    at = page.evaluate(MEASURE)
+    assert at["focused"] and at["looks"]["button"]["outline"] == "solid", at
+
+    for presses, key in enumerate(["Enter", "Space"], start=1):
+        page.keyboard.press(key)
+        page.wait_for_function("(n) => window.copied.length === n", arg=presses)
+    assert page.evaluate("window.copied") == [COMMAND, COMMAND]
+    assert page.locator(".toast.success").count() == 2
+
+    # Muted at rest, darker under the pointer.
+    page.hover("#set-arn")
+    page.hover("#set-mcp-copy")
+    page.wait_for_function("(rest) => getComputedStyle(document.querySelector('#set-mcp-copy')).color !== rest", arg=rest["color"])
+    assert page.errors == []
+    page.close()
