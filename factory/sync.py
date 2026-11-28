@@ -98,6 +98,43 @@ def requeue(project: dict, item_id: str, message: str) -> bool:
     return True
 
 
+def plannable(item: dict) -> bool:
+    """Whether an item on the board can be turned into a PRD: a task that is queued or failed,
+    so no agent has it and nothing of it is in review. One sent back to change work that is
+    already pushed (a pull request, or a branch waiting for approval) is still in review."""
+    return (item.get("kind") or "task") != "prd" and item.get("status") in (store.READY, store.FAILED) \
+        and not (item.get("rework") or {}).get("branch")
+
+
+def plan_as_prd(project: dict, item_id: str, message: str, tracker=None) -> bool:
+    """Turn a queued or failed task into a PRD, so the next run plans it into sub-tasks instead
+    of attempting it. The issue gets the PRD label first: every sync derives `kind` from it
+    (issue_fields), so without it the item would be a task again. A failed item goes back to the
+    queue as a retry does. What an earlier attempt saved (`resume_attempt`) is left pointed to:
+    the planning run reads its progress note, never its patch, and clears it once the plan is
+    made. Raises when the tracker refuses the label; False when the item can't be planned, or
+    an agent took it in the meantime (nothing is changed then)."""
+    pid, label = project["id"], project_setting(project, "prd_label")
+    item = store.get_item(pid, item_id)
+    if not item or not plannable(item):
+        return False
+    tracker = tracker or trackers.for_project(project)
+    issue = tracker.get_issue(item_id)
+    labelled = issue is not None and label in issue.labels
+    if not labelled:
+        tracker.add_label(item_id, label)
+    if not store.update_unlocked(pid, item_id, (store.READY, store.FAILED), status=store.READY, attempts=0, kind="prd"):
+        # Ours to take back, unless a sync saw the label and made the item a PRD before the agent took it.
+        if not labelled and ((store.get_item(pid, item_id) or {}).get("kind") or "task") != "prd":
+            try:
+                tracker.remove_label(item_id, label)
+            except Exception as exc:  # noqa: BLE001 - whoever has the item now works it as the task it is
+                print(f"couldn't take the '{label}' label back off {pid}/{item_id}: {exc}")
+        return False
+    store.add_event(pid, item_id, "queued", message)
+    return True
+
+
 def sync_project(project: dict, tracker=None) -> dict:
     """Reconcile one project with its tracker. Returns counts for logging."""
     tracker = tracker or trackers.for_project(project)

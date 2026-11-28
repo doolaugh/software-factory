@@ -213,8 +213,11 @@ class FactoryApi:
     def _item_view(item: dict, by_id: dict | None = None, full: bool = False) -> dict:
         view = {key: item.get(key) for key in (
             "item_id", "title", "kind", "status", "phase", "attempts", "url", "pr_url", "pr_number", "branch", "deps",
-            "priority", "labels", "rework_count", "rework_exhausted", "tokens", "fence", "lock_owner", "lock_expires")}
+            "priority", "labels", "rework_count", "rework_exhausted", "tokens", "fence", "lock_owner", "lock_expires",
+            "resume_attempt")}      # set while an unfinished attempt's work is saved for whoever continues it
         view["kind"] = view["kind"] or "task"
+        # Sent back to change work that is already pushed: its next run continues that branch.
+        view["pushed_rework"] = bool((item.get("rework") or {}).get("branch"))
         # Finished by an agent, branch pushed, waiting for a person to open the pull request.
         view["awaiting_approval"] = bool(item.get("pending_pr")) and item["status"] == store.IN_REVIEW and not item.get("pr_number")
         view["conflicted"] = bool(item.get("conflicted")) and item["status"] not in (store.DONE, store.CANCELLED)
@@ -1004,6 +1007,27 @@ class FactoryApi:
         self._factory()
         if not sync.requeue(self._factory_project(project_id), item_id, "retry requested from the desktop app"):
             raise RuntimeError("Only failed or cancelled items can be retried.")
+
+    @_locked
+    def factory_plan_as_prd(self, project_id: str, item_id: str) -> None:
+        """Turn a queued or failed task on the board into a PRD: label its issue as one and
+        queue it, so a planning agent breaks it into sub-tasks instead of one agent attempting
+        it. The planner reads the progress note an earlier attempt saved; that attempt's
+        changes are not carried into the sub-tasks."""
+        self._factory()
+        project = self._factory_project(project_id)
+        item = store.get_item(project_id, item_id)
+        if not item:
+            raise KeyError(f"There's no item '{item_id}' in '{project_id}'.")
+        if (item.get("kind") or "task") == "prd":
+            raise RuntimeError("That item is already a PRD.")
+        if item["status"] not in (store.READY, store.FAILED):
+            raise RuntimeError("Only a queued or failed task can be planned as a PRD.")
+        if not sync.plannable(item):
+            raise RuntimeError("That item was sent back to change work that is already pushed (a pull request, or a "
+                               "branch waiting for approval), so it can't be planned as a PRD.")
+        if not sync.plan_as_prd(project, item_id, "turned into a PRD from the desktop app; a planning agent will break it into sub-tasks"):
+            raise RuntimeError("An agent has just started on that item, so it stays a task.")
 
     @_locked
     def factory_cancel(self, project_id: str, item_id: str) -> dict:

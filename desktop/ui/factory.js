@@ -1524,6 +1524,8 @@
     if ((working || i.status === "READY") && i.kind !== "prd") actions.push(btn("fix", "Send a note to the agent", "btn-secondary", ICONS.pencil));
     if (i.status === "FAILED" || i.status === "CANCELLED") actions.push(btn("retry", "Retry", "btn-primary", IC.sync));
     if (i.status === "FAILED" && i.kind !== "prd") actions.push(btn("fix", "Retry with instructions", "btn-secondary", ICONS.pencil));
+    // A task nobody has can still become a PRD. One sent back to change work that is already pushed is still in review.
+    if ((i.status === "FAILED" || i.status === "READY") && i.kind !== "prd" && !i.pushed_rework) actions.push(btn("plan-prd", "Plan as PRD"));
     if (i.pr_url) actions.push(btn("open-pr", `PR #${i.pr_number} on GitHub`, "btn-ghost", IC.link));
     if (working) actions.push(btn("stop", "Stop agent", "btn-secondary", IC.close));
     if (i.status === "READY") actions.push(btn("stop", "Remove from queue", "btn-secondary", IC.close));
@@ -1715,6 +1717,16 @@
       });
     } else if (action === "retry") {
       await act(`retry:${id}`, async () => { await call("factory_retry", pid, id); toast(`${ref(id)} is queued again`, "success"); });
+    } else if (action === "plan-prd") {
+      const failed = i.status === "FAILED";
+      const ok = await confirmDialog({
+        title: `Plan ${ref(id)} as a PRD?`,
+        body: `A planning agent breaks it into sub-tasks instead of one agent working it as a single task. The issue gets the “${project(pid)?.prd_label || "prd"}” label${failed ? " and is queued again" : ""}.`
+          + (i.resume_attempt ? " The earlier agent’s unfinished changes will not be carried into the sub-tasks: each one starts from the base branch. The planner does read that agent’s progress note." : ""),
+        ok: "Plan as PRD", no: "Keep it a task",
+      });
+      if (!ok) return;
+      await act(`plan:${id}`, async () => { await call("factory_plan_as_prd", pid, id); toast(`${ref(id)} is queued for planning`, "success"); });
     } else if (action === "approve") {
       await act(`approve:${id}`, async () => { const n = await call("factory_approve", pid, id); toast(`Released ${plural(n, "sub-task")} to the agents`, "success"); world?.celebrate(); });
     } else if (action === "close-issue") {

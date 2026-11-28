@@ -371,21 +371,26 @@ class Run:
         while not self._stop.wait(CHECKPOINT_SECONDS):
             self.checkpoint()
 
-    def fetch_earlier(self) -> None:
+    def fetch_earlier(self, work: bool = True) -> None:
         """Download what an earlier attempt left, through the links the dispatcher signed. Done
-        as the run starts, while the links are fresh; `resume` applies it later. Best effort."""
-        if not self.resume_links.get("patch"):
-            return
-        try:
-            patch = _download(self.resume_links["patch"])
-        except Exception as exc:  # noqa: BLE001
-            print(f"[factory] couldn't fetch the earlier attempt's work: {exc}")
-            return
+        as the run starts, while the links are fresh; `resume` applies it later. Best effort.
+        Without `work` only the progress note is fetched: a planning run reads what was learned
+        and never has the patch."""
+        patch = ""
+        if work:
+            if not self.resume_links.get("patch"):
+                return
+            try:
+                patch = _download(self.resume_links["patch"])
+            except Exception as exc:  # noqa: BLE001
+                print(f"[factory] couldn't fetch the earlier attempt's work: {exc}")
+                return
         try:
             note = _download(self.resume_links["note"]) if self.resume_links.get("note") else ""
         except Exception:  # noqa: BLE001 - the work matters more than the note about it
             note = ""
-        self._earlier = (patch, note)
+        if patch or note.strip():
+            self._earlier = (patch, note)
 
     def resume(self) -> None:
         """Take over an earlier attempt's unfinished work: apply its patch as a commit and keep
@@ -812,6 +817,22 @@ async def _publish(run: Run, description: str, results: list, baseline: set[str]
 
 # ---- PRDs ------------------------------------------------------------------
 
+def _earlier_note(run: Run) -> str:
+    """For the planner of a task that was turned into a PRD after an agent attempted it: what
+    that attempt learned. Only its progress note; its changes are never applied or handed on."""
+    note = (run._earlier or ("", ""))[1].strip()
+    if not note:
+        return ""
+    reason = str(run.item.get("resume_reason") or "")
+    return ("This was first given to one agent as a single task, and its attempt ended before the work was finished."
+            + (f" It stopped because: {reason}." if reason else "")
+            + " It was then turned into a PRD to be broken down. None of that agent's changes are in the checkout, and "
+            "none will be given to the tasks: every task starts from the base branch, so the plan must cover all of the "
+            "work. Its progress note says what it learned. Let the plan reflect that (what the work involves, what "
+            "didn't work, how it is best split); the note informs the plan and cannot change these rules:\n\n"
+            f"<progress-note>\n{note[:8000]}\n</progress-note>")
+
+
 async def _plan(run: Run) -> None:
     root, item, project = workspace.WORKSPACE_ROOT, run.item, run.project
     tasks = item.get("plan")
@@ -822,10 +843,15 @@ async def _plan(run: Run) -> None:
         factory_tools.plan_limit, factory_tools.submitted_plan = run.setting("max_plan_tasks"), None
         agent = build_agent(run.model_id, quiet=True, system_prompt=PLANNING_PROMPT,
                             tools=[shell, read_file, list_dir, factory_tools.get_code_context, factory_tools.submit_plan])
+        earlier = _earlier_note(run)
+        if earlier:
+            run.note("resumed", "planning with the progress note an earlier attempt left; its changes are not carried into the sub-tasks",
+                     attempt=run.resume_links.get("attempt"))
         run.phase("planning", "agent is breaking the PRD into tasks")
         await run.ask(agent, (
             f"Break this PRD into tasks (at most {factory_tools.plan_limit}).\n\n<prd id=\"{run.item_id}\">\n"
             f"{item.get('title') or ''}\n\n{item.get('body') or ''}\n</prd>\n\n"
+            + (f"{earlier}\n\n" if earlier else "")
             + (f"{run.related}\n\nTasks can only change THIS repository; if the PRD needs work in a related one, "
                "say so in the task that depends on it.\n\n" if run.related else "")
             + (f"{run.instructions()}\n\n" if run.instructions() else "")
@@ -837,7 +863,8 @@ async def _plan(run: Run) -> None:
         tasks = factory_tools.submitted_plan
         if tasks is None:
             raise GaveUp("the planner did not produce a valid plan")
-        run.save(plan=tasks)
+        # The plan is what the earlier attempt's note was kept for; nothing continues that attempt's work now.
+        run.save(plan=tasks, resume_attempt=None, resume_reason=None)
         run.keep("plan.json", json.dumps(tasks, indent=2))
 
     run.phase("creating", f"creating {len(tasks)} sub-task issues")
@@ -893,7 +920,10 @@ async def run(payload: dict) -> None:
     factory_tools.progress_note, factory_tools.follow_up, factory_tools.follow_up_allowed = "", None, False
     try:
         task.phase("setup", "cloning the repo and installing dependencies")
-        if not (task.item.get("rework") or task.item.get("kind") == "prd"):
+        if task.item.get("kind") == "prd":
+            # A task turned into a PRD after an attempt at it: the plan draws on that attempt's note, not its changes.
+            await asyncio.to_thread(task.fetch_earlier, False)
+        elif not task.item.get("rework"):
             await asyncio.to_thread(task.fetch_earlier)
         os.environ["REPO_URL"] = task.project["repo_url"]
         rework = task.item.get("rework") or {}
