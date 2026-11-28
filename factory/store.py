@@ -51,6 +51,30 @@ CANCELLED = "CANCELLED"    # trigger label removed or PR closed unmerged
 ACTIVE = (CLAIMED, RUNNING)
 ALL_STATUSES = (READY, CLAIMED, RUNNING, IN_REVIEW, PLANNED, DONE, FAILED, CANCELLED)
 
+
+def item_state(item: dict) -> str:
+    """An item's state in a few words, for everything that prints it as text (the chat's tools
+    and item facts, the MCP server, the CLI). `phase` is the sandbox's own progress marker: only
+    the agent holding the item writes it, so it is read here for a working item and nowhere else.
+    Takes a stored item or the desktop's view of one (`awaiting_approval` instead of `pending_pr`).
+
+        RUNNING/coding        IN_REVIEW/pull request open        DONE/merged        READY
+    """
+    status = item.get("status") or ""
+    if status in ACTIVE:
+        detail = item.get("phase")
+    elif status == IN_REVIEW:
+        # A pull request number wins: `pending_pr` is removed when the pull request is opened.
+        detail = ("pull request open" if item.get("pr_number")
+                  else "waiting for a person to open the pull request"
+                  if item.get("pending_pr") or item.get("awaiting_approval") else "")
+    elif status == DONE:
+        detail = ("merged" if item.get("merged") else "sub-tasks finished" if item.get("kind") == "prd"
+                  else "issue closed")
+    else:
+        detail = ""
+    return f"{status}/{detail}" if detail else status
+
 _table = None
 
 
@@ -316,10 +340,20 @@ def update_locked(project_id: str, item_id: str, owner: str, fence: int, status:
     ) is not None
 
 
+def _without_phase(removes: tuple, attrs: dict) -> tuple:
+    """`removes` plus `phase`, for a status change made by something other than the sandbox
+    holding the item: the phase that sandbox left behind says nothing about the new status.
+    A caller that sets `phase` in the same write keeps it."""
+    if "phase" in attrs or "phase" in removes:
+        return tuple(removes)
+    return (*removes, "phase")
+
+
 def update_unlocked(project_id: str, item_id: str, expect: tuple, status: str | None = None,
                     removes: tuple = (), **attrs) -> bool:
     """Move an item nobody is working on (e.g. IN_REVIEW -> DONE on merge).
-    Only applies when the item is in one of `expect` and holds no live lock."""
+    Only applies when the item is in one of `expect` and holds no live lock.
+    A write that sets `status` also removes `phase`, which described the agent's last run."""
     now = int(time.time())
     names = {"#st": "status"}
     values = {f":e{i}": s for i, s in enumerate(expect)}
@@ -327,6 +361,7 @@ def update_unlocked(project_id: str, item_id: str, expect: tuple, status: str | 
     sets = {**attrs, "updated_at": _iso(now)}
     if status:
         sets.update({"status": status, "gsi1pk": f"STATUS#{status}"})
+        removes = _without_phase(removes, attrs)
     return _update(
         _item_key(project_id, item_id), sets, removes=removes,
         condition=f"#st IN ({', '.join(f':e{i}' for i in range(len(expect)))}) "
@@ -343,7 +378,7 @@ def expire_lock(item: dict, status: str, error: str) -> bool:
     return _update(
         _item_key(item["project_id"], item["item_id"]),
         {"status": status, "gsi1pk": f"STATUS#{status}", "error": error, "updated_at": _iso(now)},
-        removes=("lock_owner", "lock_expires"),
+        removes=("lock_owner", "lock_expires", "phase"),
         condition="lock_owner = :owner AND fence = :fence AND lock_expires < :now",
         values={":owner": item.get("lock_owner", ""), ":fence": item.get("fence", 0), ":now": now},
     ) is not None
@@ -356,7 +391,7 @@ def revoke_lock(item: dict, status: str, **attrs) -> bool:
     return _update(
         _item_key(item["project_id"], item["item_id"]),
         {**attrs, "status": status, "gsi1pk": f"STATUS#{status}", "updated_at": _iso()},
-        removes=("lock_owner", "lock_expires"),
+        removes=_without_phase(("lock_owner", "lock_expires"), attrs),
         condition=_OWNED, values={":owner": item.get("lock_owner", ""), ":fence": item.get("fence", 0)},
     ) is not None
 

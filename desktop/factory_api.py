@@ -215,6 +215,7 @@ class FactoryApi:
             "item_id", "title", "kind", "status", "phase", "attempts", "url", "pr_url", "pr_number", "branch", "deps",
             "priority", "labels", "rework_count", "rework_exhausted", "tokens", "fence", "lock_owner", "lock_expires")}
         view["kind"] = view["kind"] or "task"
+        view["merged"] = bool(item.get("merged"))    # how a DONE item finished, for store.item_state
         # Finished by an agent, branch pushed, waiting for a person to open the pull request.
         view["awaiting_approval"] = bool(item.get("pending_pr")) and item["status"] == store.IN_REVIEW and not item.get("pr_number")
         view["conflicted"] = bool(item.get("conflicted")) and item["status"] not in (store.DONE, store.CANCELLED)

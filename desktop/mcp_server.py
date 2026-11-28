@@ -17,6 +17,7 @@ import sys
 
 from desktop import setup_api
 from desktop.factory_api import FactoryApi
+from factory import store
 
 PROTOCOL_VERSION = "2025-06-18"
 INSTRUCTIONS = (
@@ -96,14 +97,17 @@ def call_tool(api, name: str, args: dict) -> str:
         items = api.factory_board(project)["items"]
         if not items:
             return f"{project} has no work items yet."
-        rows = [f"{i['item_id']} | {i['status']}{'/' + i['phase'] if i.get('phase') else ''} | {i.get('kind')} | {i.get('title')}"
+        rows = [f"{i['item_id']} | {store.item_state(i)} | {i.get('kind')} | {i.get('title')}"
                 f"{' | branch ' + i['branch'] if i.get('branch') else ''}{' | PR #' + str(i['pr_number']) if i.get('pr_number') else ''}"
                 for i in items]
         return f"Project {project}\nid | status | kind | title | branch | pull request\n" + "\n".join(rows)
     if name == "get_item":
         item = api.factory_item(project, str(args.get("item_id", "")))
         history = [f"- {e.get('kind')}: {e.get('message')}" for e in item.get("events", [])[-15:]]
-        fields = {k: item.get(k) for k in ("item_id", "title", "kind", "status", "phase", "attempts", "branch", "pr_number", "pr_url", "url", "error")}
+        # `state` says where it stands in words; the raw phase is only true while an agent holds the item.
+        fields = {k: store.item_state(item) if k == "state" else item.get(k)
+                  for k in ("item_id", "title", "kind", "status", "state", "phase", "attempts", "branch", "pr_number", "pr_url", "url", "error")
+                  if k != "phase" or item.get("status") in store.ACTIVE}
         return json.dumps({k: v for k, v in fields.items() if v}, indent=1) + "\n\nDescription:\n" + (item.get("body") or "(none)") \
             + "\n\nRecent history:\n" + ("\n".join(history) or "(none)")
     if name == "create_issue":

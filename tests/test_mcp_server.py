@@ -59,7 +59,7 @@ def test_claude_code_can_read_the_board_and_hand_work_to_the_agents():
     text, failed = call(api, "list_projects")
     assert not failed and json.loads(text)["projects"][0] == {"project": "demo", "repository": "https://github.com/acme/demo", "paused": False, "items": {"READY": 1}}
     text, failed = call(api, "list_items")                           # one project: no need to name it
-    assert not failed and "7 | IN_REVIEW | task | Add a health check | branch factory/7-health | PR #9" in text
+    assert not failed and "7 | IN_REVIEW/pull request open | task | Add a health check | branch factory/7-health | PR #9" in text
     assert "GET /health" in call(api, "get_item", item_id="7")[0]
 
     text, failed = call(api, "create_issue", title="Add rate limiting", body="Per IP.", kind="prd")

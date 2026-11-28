@@ -215,11 +215,13 @@ def cmd_show(args) -> None:
     if not item:
         _fail(f"no item '{args.item}' in project '{args.project}'")
     print(f"{item.get('kind', 'task')} {item['item_id']}: {item.get('title')}\n  {item.get('url', '')}")
-    for label, key in (("status", "status"), ("phase", "phase"), ("attempts", "attempts"), ("depends on", "deps"),
+    # The status line carries the phase for a working item and how the item stands otherwise (store.item_state).
+    shown = {**item, "status": store.item_state(item)}
+    for label, key in (("status", "status"), ("attempts", "attempts"), ("depends on", "deps"),
                        ("branch", "branch"), ("pull request", "pr_url"), ("error", "error"), ("tokens", "tokens"),
                        ("locked by", "lock_owner"), ("sub-tasks", "plan_issues")):
-        if item.get(key) not in (None, "", [], {}):
-            value = item[key]
+        if shown.get(key) not in (None, "", [], {}):
+            value = shown[key]
             print(f"  {label + ':':14}{json.dumps(value) if isinstance(value, (dict, list)) else value}")
     if item.get("lock_expires"):
         print(f"  {'lock expires:':14}in {int(item['lock_expires'] - time.time())}s (fence {item.get('fence')})")
