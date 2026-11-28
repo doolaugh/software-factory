@@ -630,7 +630,7 @@
       const total = items.length + (c.key === "done" ? b.hidden_done || 0 : 0);
       return `
         <section class="col c-${c.key}">
-          <div class="col-head"><span class="mark"></span>${c.title}<span class="n">${total}</span>${c.key === "review" ? mergeAllHtml(b.items) : ""}</div>
+          <div class="col-head"><span class="mark"></span>${c.title}<span class="n">${total}</span></div>${c.key === "review" ? mergeAllHtml(b.items) : ""}
           <div class="col-body">${items.map((i) => cardHtml(i, !first && !known.has(`${i.item_id}:${c.key}`))).join("") || `<div class="col-empty">${c.empty}</div>`}</div>${seeAllHtml(c.key, c.title, total)}
         </section>`;
     }).join("");

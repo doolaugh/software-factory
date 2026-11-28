@@ -969,8 +969,6 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 .su-accounts .set-account { padding: 6px 8px 6px 12px; min-height: 40px; }
 .su-accounts .set-account + .set-account { border-top: 1px solid var(--line); }
 .su-note { margin: -4px 0 0; font-size: 12.5px; color: var(--text-muted); line-height: 1.5; }
-.col-head .col-act { margin-left: auto; height: 24px; padding: 0 9px; font: 600 12px var(--font); }
-.col-head:has(.col-act) { flex-wrap: wrap; }   /* a column no longer grows to fit its head: in one too narrow for both, the action goes on a row of its own under the title */
 .col-head .mark { width: 9px; height: 9px; border-radius: 3px; background: var(--text-faint); }
 .col.c-working .mark, .col-toggles .t-working .mark { background: var(--accent); }
 .col.c-review .mark, .col-toggles .t-review .mark { background: #3563d9; }
@@ -1051,6 +1049,9 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 @keyframes glowbar { 50% { opacity: 0.35; } }
 /* "See all" sits under a column's cards and opens every item of the column as a list. */
 .col-more { flex: none; margin: 6px 8px 10px; justify-content: center; }
+/* A column's action ("Merge all") is a row of its own between the title and the cards: as wide as the cards and as tall as "See all",
+   and it stays put while the cards scroll. Its 6px and the 2px above the first card (.col-body) leave the 8px there is between cards. */
+.col-act { flex: none; margin: 0 8px 6px; justify-content: center; }
 
 /* See all: every item of one column as a list, in place of the board */
 .f-all { flex: 1; min-height: 0; display: flex; flex-direction: column; }

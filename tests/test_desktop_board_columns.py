@@ -53,6 +53,7 @@ const issues = [{ id: "7", title: "For later" }];
 if (TEXT) issues.push({ id: "8", title: TEXT.backlog }, { id: "PLATFORM-10511", title: TEXT.plan, prd: true });
 const project = { id: "demo", repo_url: "https://github.com/acme/demo", tracker_type: "github", trigger_label: "agent", max_agents: 2,
                   busy: 1, paused: false, has_backlog: true, counts: { READY: 1, IN_REVIEW: 1, FAILED: 0 } };
+window.asked = [];   // what the In review column's button asked the Python side for, in order
 const backend = {
   get_settings: async () => ({ arn: "arn:aws:bedrock-agentcore:us-east-1:1:runtime/demo", region: "us-east-1", ui: {} }),
   list_sessions: async () => [], recent_repos: async () => [],
@@ -60,6 +61,17 @@ const backend = {
   factory_overview: async () => ({ connected: true, paused: false, projects: [project], working: [], needs: [] }),
   factory_board: async () => ({ items, hidden_done: 0 }),
   factory_backlog: async () => (BACKLOG_ERROR ? { supported: true, issues: [], error: BACKLOG_ERROR } : { supported: true, issues }),
+  factory_merge_queue: async () => ({ merged: [], stopped: [] }),
+  // "Stop merging" takes every pull request out of the queue. "Merge all" answers when the test says so (window.merged):
+  // it merges the two oldest and leaves item 14 in review.
+  factory_stop_merge_all: async (pid) => { asked.push(["stop", pid]); for (const i of items) i.automerge = false; return {}; },
+  factory_merge_all: (pid, method) => new Promise((done) => {
+    asked.push(["merge", pid, method]);
+    window.merged = () => {
+      for (const id of ["3", "13"]) items.find((i) => i.item_id === id).status = "DONE";
+      done({ merged: ["3", "13"], fixing: [], waiting: [], stopped: [] });
+    };
+  }),
   factory_item: async (pid, id) => ({ ...items.find((i) => i.item_id === id), deps: [], deps_detail: [], plan_detail: [], plan: [], artifacts: [] }),
 };
 window.pywebview = { api: new Proxy(backend, { get: (target, name) => target[name] || (async () => ({})) }) };
@@ -100,6 +112,14 @@ MEASURE = """async (width) => {
     return { ...box(el), text: el.textContent, cut: !!cut, how: cut ? getComputedStyle(cut).textOverflow : "",
              holds: [...el.children].filter((part) => !part.matches(".f-chip-text")).map(box) };
   };
+  // A column's action, if it has one: the button, what it is a child of, and the label (with its spinner) inside it.
+  const action = (el) => {
+    if (!el) return null;
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    return { ...box(el), text: el.textContent, parent: el.parentElement.className, size: getComputedStyle(el).fontSize,
+             label: box(range), holds: [...el.children].map(box) };
+  };
   const board = document.querySelector(".board"), style = getComputedStyle(board), column = getComputedStyle(board.querySelector(".col"));
   return {
     // The board, the gap between its columns, and the narrowest and widest a column gets (.col's flex-basis and max-width).
@@ -109,9 +129,12 @@ MEASURE = """async (width) => {
       ...box(col), key: [...col.classList].find((name) => name.startsWith("c-")).slice(2),
       head: { ...box(col.querySelector(".col-head")), inner: inner(col.querySelector(".col-head")), holds: [...col.querySelectorAll(".col-head > *")].map(box) },
       body: { ...box(col.querySelector(".col-body")), across: [col.querySelector(".col-body").clientWidth, col.querySelector(".col-body").scrollWidth] },
-      more: box(col.querySelector(".col-more")), empty: col.querySelector(".col-empty") && words(col.querySelector(".col-empty")),
+      act: action(col.querySelector(".col-act")),
+      more: { ...box(col.querySelector(".col-more")), size: getComputedStyle(col.querySelector(".col-more")).fontSize },
+      empty: col.querySelector(".col-empty") && words(col.querySelector(".col-empty")),
       cards: [...col.querySelectorAll(".f-card")].map((card) => ({
-        ...box(card), id: card.dataset.item || card.dataset.backlogCard, inner: inner(card), across: [card.clientWidth, card.scrollWidth],
+        ...box(card), starts: box(card).top,   // `top` is the card's top row, so `starts` is its top edge
+        id: card.dataset.item || card.dataset.backlogCard, inner: inner(card), across: [card.clientWidth, card.scrollWidth],
         rows: [...card.children].map((row) => ({ ...box(row), name: row.className })),
         top: [...card.querySelectorAll(".f-card-top > :not(.spacer)")].map(label),
         title: words(card.querySelector(".f-card-title")),
@@ -172,7 +195,7 @@ def assert_cards_hold_their_parts(board, width):
     for col in board["columns"]:
         where = (width, col["key"])
         assert col["body"]["across"][1] == col["body"]["across"][0], where       # nothing to scroll sideways to
-        for part in [col["head"], col["body"], col["more"]]:
+        for part in [col["head"], col["body"], col["more"], *([col["act"]] if col["act"] else [])]:
             assert col["left"] - 0.5 <= part["left"] and part["right"] <= col["right"] + 0.5, (where, part)
         for part in col["head"]["holds"]:
             assert col["head"]["inner"]["left"] - 0.5 <= part["left"] and part["right"] <= col["head"]["inner"]["right"] + 0.5, (where, part)
@@ -361,27 +384,102 @@ def test_a_long_id_takes_a_line_of_its_own_and_one_wider_than_the_card_ends_in_a
     page.close()
 
 
-def test_a_columns_action_goes_under_its_title_in_a_column_too_narrow_for_both(browser):
+def assert_the_action_is_a_row_under_the_title(board, width, text):
+    """The In review column's button is a row of its own between the title row and the cards: as wide as the cards
+    and "See all", the size of "See all", with its label in the middle. The title row is what it is in any column."""
+    cols = {col["key"]: col for col in board["columns"]}
+    col, plain = cols["review"], cols["queued"]
+    head, act, cards, more = col["head"], col["act"], col["cards"], col["more"]
+    where = (width, text, act)
+    assert act and act["text"] == text, where
+    assert act["parent"].split()[0] == "col", where     # the column's own: not in the title row, and not in what scrolls
+    # The title row is the mark and the count on one row, as tall as in a column with no action and laid out the same.
+    assert len(head["holds"]) == len(plain["head"]["holds"]) == 2 and head["height"] == plain["head"]["height"], (width, head)
+    assert [part["top"] - head["top"] for part in head["holds"]] == [part["top"] - plain["head"]["top"] for part in plain["head"]["holds"]], (width, head)
+    # Under the title row and never beside it; as far above the first card as one card is above the next.
+    assert head["bottom"] <= act["top"] and act["bottom"] <= col["body"]["top"], where
+    assert len(cards) >= 2, where
+    assert cards[0]["starts"] - act["bottom"] == pytest.approx(cards[1]["starts"] - cards[0]["bottom"], abs=0.5) == pytest.approx(8, abs=0.5), where
+    for part in (cards[0], more):
+        assert act["left"] == pytest.approx(part["left"], abs=0.5) and act["right"] == pytest.approx(part["right"], abs=0.5), (where, part)
+    assert act["height"] == more["height"] and act["size"] == more["size"], (where, more)
+    # The label, with the spinner before it if there is one, is on one line in the middle of the button.
+    label = act["label"]
+    assert act["left"] < label["left"] and label["right"] < act["right"] and label["height"] < act["height"], where
+    assert label["left"] - act["left"] == pytest.approx(act["right"] - label["right"], abs=0.5), where
+    for held in act["holds"]:
+        assert label["left"] == pytest.approx(held["left"], abs=0.5) and held["width"] == held["height"] > 0, where   # the spinner starts the label
+
+
+def assert_no_column_has_an_action(board, width):
+    """With no action a column has no row for one: its cards start right under its title row, level with the next column's."""
+    cols = {col["key"]: col for col in board["columns"]}
+    for col in board["columns"]:
+        assert not col["act"] and col["body"]["top"] == pytest.approx(col["head"]["bottom"], abs=0.5), (width, col["key"])
+    assert cols["review"]["head"]["height"] == cols["queued"]["head"]["height"], width
+    assert cols["review"]["cards"][0]["starts"] == cols["queued"]["cards"][0]["starts"], width
+
+
+def test_a_columns_action_is_a_row_of_its_own_under_its_title_as_wide_as_the_cards(browser):
     page = open_board(browser, "short")
-    assert page.locator(".c-review .col-head .col-act").inner_text() == "Stop merging"   # item 13 merges on its own
-    heads = {}
+    page.add_style_tag(content="* { animation: none !important; transition: none !important; }")   # a spinner that turns has no one width
+    review = page.locator(".c-review")
+    act = review.locator("> .col-act")                  # between .col-head and .col-body, a child of neither
+    assert review.locator(".col-head .col-act, .col-body .col-act").count() == 0
+
+    def assert_laid_out(text):
+        page.mouse.move(2, 2)                           # a button under the pointer lifts by a pixel
+        for width in [1700, *WIDTHS]:
+            board = measure(page, width)
+            assert_columns_are_equal(board, width, SIX)
+            assert_cards_hold_their_parts(board, width)     # the button is inside its column, too
+            if text:
+                assert_the_action_is_a_row_under_the_title(board, width, text)
+            else:
+                assert_no_column_has_an_action(board, width)
+
+    assert act.inner_text() == "Stop merging"           # item 13 merges on its own
+    assert_laid_out("Stop merging")
+
+    # "Stop merging" still stops: nothing is left queued, and with three pull requests to merge the button offers them all.
+    act.click()
+    page.wait_for_selector(".c-review > .col-act[data-merge-all]")
+    assert page.evaluate("asked") == [["stop", "demo"]]
+    assert_laid_out("Merge all")
+
+    # "Merge all" still asks first and then merges; while it does, the button says so beside a spinner and can't be pressed.
+    act.click()
+    page.wait_for_selector("#confirm-modal:not([hidden])")
+    assert page.evaluate("asked") == [["stop", "demo"]]
+    page.click("#confirm-ok")
+    page.wait_for_selector(".c-review > .col-act:disabled")
+    assert page.evaluate("asked") == [["stop", "demo"], ["merge", "demo", "squash"]]
+    assert act.locator(".spinner").count() == 1
+    assert_laid_out("Merging…")
+
+    # Two of the three merged, so one pull request is left: no button, and no gap where it was.
+    page.evaluate("merged()")
+    page.wait_for_selector(".c-review:not(:has(.col-act))", state="attached")
+    assert [c["id"] for c in next(col for col in measure(page, 1300)["columns"] if col["key"] == "review")["cards"]] == ["14"]
+    assert_laid_out(None)
+    assert not page.errors
+    page.close()
+
+
+def test_a_columns_action_stays_put_while_its_cards_scroll(browser):
+    page = open_board(browser, "short")
+    page.set_viewport_size({"width": 1500, "height": 620})   # too short for the column's three cards
+    scroll = """(by) => { const body = document.querySelector(".c-review .col-body"); body.scrollTop = by; return body.scrollTop; }"""
     for width in [1700, *WIDTHS]:
-        board = measure(page, width)
-        assert_columns_are_equal(board, width, SIX)
-        assert_cards_hold_their_parts(board, width)     # the head's parts are inside it, and it is inside its column
-        heads[width] = {col["key"]: col["head"] for col in board["columns"]}
-    for width, head in heads.items():
-        mark, count, action = head["review"]["holds"]
-        assert mark["width"] == mark["height"] > 0 and count["left"] >= mark["right"], (width, head["review"])
-        assert action["right"] == pytest.approx(head["review"]["inner"]["right"], abs=0.5), (width, action)
-        assert action["width"] == heads[1700]["review"]["holds"][2]["width"], (width, action)   # never squeezed
-        if width == 1700:
-            assert action["top"] < count["bottom"] and action["left"] >= count["right"], (width, head["review"])   # beside the title
-        else:
-            assert action["top"] >= count["bottom"], (width, head["review"])                     # on a row of its own under it
-            assert count["height"] == heads[1700]["review"]["holds"][1]["height"], width
-        # A head with no action is as it was: one row, however narrow.
-        assert len(head["queued"]["holds"]) == 2 and head["queued"]["height"] == heads[1700]["queued"]["height"], width
+        assert page.evaluate(scroll, 0) == 0
+        before = next(col for col in measure(page, width)["columns"] if col["key"] == "review")
+        by = page.evaluate(scroll, 60)
+        after = next(col for col in measure(page, width)["columns"] if col["key"] == "review")
+        assert by > 0 and after["cards"][0]["starts"] == pytest.approx(before["cards"][0]["starts"] - by, abs=0.5), (width, by)
+        # The cards went up behind the button, which is where it was, like the title row above it and "See all" below.
+        for part in ("act", "head", "more"):
+            assert {side: after[part][side] for side in ("left", "right", "top", "bottom")} == {side: before[part][side] for side in ("left", "right", "top", "bottom")}, (width, part)
+        assert after["cards"][0]["starts"] < after["body"]["top"] and after["act"]["bottom"] <= after["body"]["top"], width
     assert not page.errors
     page.close()
 
@@ -424,6 +522,7 @@ def test_a_board_of_plain_cards_is_laid_out_as_it_was(browser):
         board = measure(page, width)
         assert_columns_are_equal(board, width, [key for key in SIX if key != "attention"])
         assert_cards_hold_their_parts(board, width)
+        assert_no_column_has_an_action(board, width)   # one pull request is in review: there is nothing to merge "all" of
         for col in board["columns"]:
             assert col["head"]["height"] == board["columns"][0]["head"]["height"], (width, col["key"])
             for c in col["cards"]:
