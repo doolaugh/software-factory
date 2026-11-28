@@ -188,7 +188,7 @@ Everything above is also in the desktop app (`cloudagent-desktop`, or
   the agent is working, writing its next step, or has gone quiet, with the
   number of steps and the tokens used against the budget, and warns when the
   sandbox has stopped reporting (90 seconds) or the agent has produced nothing
-  for four minutes. **Send a note to the agent** reaches it between two tool calls, so
+  for four minutes. **Send note to agent** reaches it between two tool calls, so
   it can change course without starting over; the note and its delivery are in
   the item's history. A note on a queued item is read when the agent starts.
 - **Request changes**, **Retry**, **Retry with instructions**, **Try it

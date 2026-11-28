@@ -1528,7 +1528,7 @@
     if (i.status === "IN_REVIEW" && (i.pr_number || i.awaiting_approval)) actions.push(btn("review", i.awaiting_approval ? "Review changes" : "Review and merge", "btn-primary", IC.eye));
     else if (diff || i.pr_number) actions.push(btn("review", "View changes", "btn-ghost", ICONS.file));
     if (i.status === "IN_REVIEW" && !i.rework_exhausted) actions.push(btn("fix", "Request changes", "btn-secondary", ICONS.pencil));
-    if ((working || i.status === "READY") && i.kind !== "prd") actions.push(btn("fix", "Send a note to the agent", "btn-secondary", ICONS.pencil));
+    if ((working || i.status === "READY") && i.kind !== "prd") actions.push(btn("fix", "Send note to agent", "btn-secondary", ICONS.pencil));
     if (i.status === "FAILED" || i.status === "CANCELLED") actions.push(btn("retry", "Retry", "btn-primary", IC.sync));
     if (i.status === "FAILED" && i.kind !== "prd") actions.push(btn("fix", "Retry with instructions", "btn-secondary", ICONS.pencil));
     if (i.pr_url) actions.push(btn("open-pr", `PR #${i.pr_number} on GitHub`, "btn-ghost", IC.link));
@@ -2098,9 +2098,9 @@
     if (!i) return;
     const working = ["CLAIMED", "RUNNING"].includes(i.status);
     const [title, lede, label, ok] = working
-      ? ["Send a note to the agent", "The agent working on this reads your note within a step or two and carries on with it in mind.", "What should it know?", "Send note"]
+      ? ["Send note to agent", "The agent working on this reads your note within a step or two and carries on with it in mind.", "What should it know?", "Send note"]
       : i.status === "READY"
-        ? ["Send a note to the agent", "The agent that picks this up reads your note before it starts.", "What should it know?", "Send note"]
+        ? ["Send note to agent", "The agent that picks this up reads your note before it starts.", "What should it know?", "Send note"]
         : i.status === "FAILED"
           ? ["Retry with instructions", "The item is queued again, and the agent gets these instructions on top of the issue.", "What should it do differently?", "Send to an agent"]
           : ["Request changes", i.pr_number
