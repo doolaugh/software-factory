@@ -728,6 +728,8 @@ def test_an_items_live_view_carries_step_times_and_spend(api, monkeypatch):
 def test_a_queued_item_and_a_working_one_can_both_be_stopped(api, tracker, monkeypatch):
     import boto3
 
+    from factory import dispatch
+
     stopped_sessions = []
 
     class Runtime:
@@ -736,35 +738,58 @@ def test_a_queued_item_and_a_working_one_can_both_be_stopped(api, tracker, monke
 
     real = boto3.client
     monkeypatch.setattr(boto3, "client", lambda name, **kw: Runtime() if name == "bedrock-agentcore" else real(name, **kw))
-    monkeypatch.setenv("AGENT_RUNTIME_ARN", "arn:aws:bedrock-agentcore:us-west-2:1:runtime/cloudagent-x")
+    arn = "arn:aws:bedrock-agentcore:us-west-2:1:runtime/cloudagent-x"
+    monkeypatch.setenv("AGENT_RUNTIME_ARN", arn)
+
+    started = []                                                                   # stands in for AgentCore, as dispatch calls it
+
+    def start(session_id, payload):
+        started.append(payload)
+
+    def hand_to_an_agent():
+        return dispatch.dispatch({p["id"]: p for p in store.list_projects()}, start=start)
+
+    def busy():                                                                    # what the header's "Working" and "N/M agents" read
+        return next(p for p in api.factory_overview()["projects"] if p["id"] == "demo")["busy"]
 
     queued = api.factory_create_issue("demo", "Queued work")["item_id"]
     assert api.factory_cancel("demo", queued) == {"was": "waiting", "sandbox_stopped": False}
     assert store.get_item("demo", queued)["status"] == store.CANCELLED and stopped_sessions == []
 
-    # An agent has the item: it holds the lock and one of the project's agent slots.
+    # An agent is started on the item the way the factory starts one: it holds the lock and one of the project's agent slots.
     working = api.factory_create_issue("demo", "Work in progress")["item_id"]
-    slot = store.acquire_slot("demo", 2, "session-1")
-    claimed = store.claim_item("demo", working, "session-1")
-    store.update_locked("demo", working, "session-1", claimed["fence"], status=store.RUNNING, session_id="session-1", slot=slot)
-    assert store.busy_slots("demo") == 1
+    assert [i["item_id"] for i in store.query_status(store.READY)] == [working]    # the stopped one is not queued
+    assert hand_to_an_agent() == 1 and [p["item"]["item_id"] for p in started] == [working]
+    claimed = store.get_item("demo", working)
+    session, owner, fence = claimed["session_id"], claimed["lock_owner"], claimed["fence"]
+    assert claimed["status"] in store.ACTIVE and session and owner == started[0]["lock"]["owner"]
+    assert store.busy_slots("demo") == 1 and busy() == 1
 
     assert api.factory_cancel("demo", working) == {"was": "working", "sandbox_stopped": True}
+    assert store.busy_slots("demo") == 0                                           # the next queued item can start
+    assert busy() == 0                                                             # and the header reads Idle, 0 agents
     item = store.get_item("demo", working)
     assert item["status"] == store.CANCELLED and "lock_owner" not in item
-    assert stopped_sessions == [{"agentRuntimeArn": "arn:aws:bedrock-agentcore:us-west-2:1:runtime/cloudagent-x",
-                                 "runtimeSessionId": "session-1", "qualifier": "DEFAULT"}]
-    assert store.busy_slots("demo") == 0                                           # the next queued item can start
+    assert stopped_sessions == [{"agentRuntimeArn": arn, "runtimeSessionId": session, "qualifier": "DEFAULT"}]
     assert "factory" not in tracker.issues[working].labels and tracker.issues[working].open   # back in the backlog
     # The agent can no longer write to the item, which is how it learns to stop without publishing.
-    assert not store.renew_lock("demo", working, "session-1", claimed["fence"])
-    assert not store.update_locked("demo", working, "session-1", claimed["fence"], status=store.IN_REVIEW)
+    assert not store.renew_lock("demo", working, owner, fence)
+    assert not store.update_locked("demo", working, owner, fence, status=store.IN_REVIEW)
     assert store.get_item("demo", working)["status"] == store.CANCELLED
     assert any(e["kind"] == "cancelled" for e in store.list_events("demo", working))
 
     api.factory_retry("demo", working)                                             # and it can be started again
     assert store.get_item("demo", working)["status"] == store.READY
-    api.factory_cancel("demo", working)
+    # Handed over again, another agent takes it; stopping that one leaves no slot behind either.
+    assert hand_to_an_agent() == 1 and [p["item"]["item_id"] for p in started] == [working, working]
+    again = store.get_item("demo", working)
+    assert again["session_id"] != session and again["fence"] > fence
+    assert store.busy_slots("demo") == 1 and busy() == 1
+    assert api.factory_cancel("demo", working) == {"was": "working", "sandbox_stopped": True}
+    assert stopped_sessions[1:] == [{"agentRuntimeArn": arn, "runtimeSessionId": again["session_id"], "qualifier": "DEFAULT"}]
+    assert store.busy_slots("demo") == 0 and busy() == 0
+    assert store.get_item("demo", working)["status"] == store.CANCELLED
+
     store.update_unlocked("demo", working, (store.CANCELLED,), status=store.DONE)
     with pytest.raises(RuntimeError, match="already finished"):
         api.factory_cancel("demo", working)
