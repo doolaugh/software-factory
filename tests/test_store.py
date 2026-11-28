@@ -117,3 +117,89 @@ def test_slots_cap_concurrency_and_free_themselves(table):
     store.release_slot("demo", 0, "c")
     assert store.acquire_slot("demo", 1, "d", ttl=-5) == 0        # expired lease...
     assert store.acquire_slot("demo", 1, "e") == 0                # ...is taken over
+
+
+def test_an_items_state_reads_the_phase_only_while_an_agent_holds_it():
+    state = store.item_state
+    assert state({"status": store.CLAIMED, "phase": "starting"}) == "CLAIMED/starting"
+    assert state({"status": store.RUNNING, "phase": "coding"}) == "RUNNING/coding"
+    assert state({"status": store.RUNNING}) == "RUNNING"                        # nothing to add
+    # In review: is there a pull request, or is a person still to open it?
+    assert state({"status": store.IN_REVIEW, "phase": "in review", "pr_number": 7}) == "IN_REVIEW/pull request open"
+    waiting = "IN_REVIEW/waiting for a person to open the pull request"
+    assert state({"status": store.IN_REVIEW, "phase": "awaiting approval", "pending_pr": {"title": "t"}}) == waiting
+    assert state({"status": store.IN_REVIEW, "awaiting_approval": True, "pr_number": None}) == waiting    # the desktop's view
+    assert state({"status": store.IN_REVIEW, "pr_number": 7, "awaiting_approval": False, "phase": "awaiting approval"}) \
+        == "IN_REVIEW/pull request open"
+    assert state({"status": store.IN_REVIEW}) == "IN_REVIEW"                    # neither is known: claim neither
+    # Done: how it finished. The phase the last agent left ("in review", "planned") is never repeated.
+    assert state({"status": store.DONE, "phase": "in review", "merged": True, "pr_number": 7}) == "DONE/merged"
+    assert state({"status": store.DONE, "phase": "planned", "kind": "prd"}) == "DONE/sub-tasks finished"
+    assert state({"status": store.DONE, "phase": "in review", "kind": "task", "merged": False}) == "DONE/issue closed"
+    assert state({"status": store.DONE}) == "DONE/issue closed"
+    # Every other status stands alone, whatever phase is still stored.
+    assert state({"status": store.READY, "phase": "failed"}) == "READY"
+    assert state({"status": store.PLANNED, "phase": "planned", "kind": "prd"}) == "PLANNED"
+    assert state({"status": store.FAILED, "phase": "failed", "error": "x"}) == "FAILED"
+    assert state({"status": store.CANCELLED, "phase": "coding"}) == "CANCELLED"
+    assert {state({"status": s, "phase": "in review"}).partition("/")[0] for s in store.ALL_STATUSES} == set(store.ALL_STATUSES)
+
+
+def test_a_status_change_from_outside_the_sandbox_removes_the_phase(table):
+    def in_review(item_id):
+        _item(item_id)
+        claimed = store.claim_item("demo", item_id, "a")
+        assert claimed["phase"] == "starting"                                   # claiming still sets it
+        assert store.update_locked("demo", item_id, "a", claimed["fence"], status=store.RUNNING, phase="coding")
+        assert store.get_item("demo", item_id)["phase"] == "coding"             # the sandbox's own writes are untouched
+        assert store.update_locked("demo", item_id, "a", claimed["fence"], status=store.IN_REVIEW, release=True, phase="in review")
+        assert store.get_item("demo", item_id)["phase"] == "in review"
+
+    in_review("1")
+    assert store.update_unlocked("demo", "1", (store.IN_REVIEW,), status=store.DONE, merged=True, removes=("rework",))
+    done = store.get_item("demo", "1")
+    assert done["status"] == store.DONE and done["merged"] is True and "phase" not in done
+
+    # A write that leaves the status alone leaves the phase alone too.
+    in_review("2")
+    assert store.update_unlocked("demo", "2", (store.IN_REVIEW,), conflicted=True)
+    assert store.update_unlocked("demo", "2", (store.IN_REVIEW,), removes=("conflicted",))
+    assert store.get_item("demo", "2")["phase"] == "in review"
+    # A caller that names the phase gets what it asked for, with or without a status.
+    assert store.update_unlocked("demo", "2", (store.IN_REVIEW,), phase="awaiting approval")
+    assert store.get_item("demo", "2")["phase"] == "awaiting approval"
+    assert store.update_unlocked("demo", "2", (store.IN_REVIEW,), status=store.IN_REVIEW, phase="in review", pr_number=9)
+    assert store.get_item("demo", "2")["phase"] == "in review"
+    assert store.update_unlocked("demo", "2", (store.IN_REVIEW,), status=store.CANCELLED, removes=("phase", "pr_number"))
+    assert "phase" not in store.get_item("demo", "2") and "pr_number" not in store.get_item("demo", "2")
+
+    # A write that doesn't apply changes nothing.
+    in_review("3")
+    assert not store.update_unlocked("demo", "3", (store.READY,), status=store.DONE)
+    assert store.get_item("demo", "3")["phase"] == "in review"
+
+
+def test_taking_an_item_from_its_agent_removes_the_phase(table):
+    _item()
+    claimed = store.claim_item("demo", "1", "a")
+    store.update_locked("demo", "1", "a", claimed["fence"], status=store.RUNNING, phase="coding")
+    assert store.revoke_lock(store.get_item("demo", "1"), store.CANCELLED, unlabelling="pending")
+    stopped = store.get_item("demo", "1")
+    assert stopped["status"] == store.CANCELLED and stopped["unlabelling"] == "pending"
+    assert "phase" not in stopped and "lock_owner" not in stopped
+
+    _item("2")
+    claimed = store.claim_item("demo", "2", "b", ttl=-5)                        # a lease that has already run out
+    assert store.get_item("demo", "2")["phase"] == "starting"
+    assert store.expire_lock(store.get_item("demo", "2"), store.READY, "sandbox died")
+    reaped = store.get_item("demo", "2")
+    assert reaped["status"] == store.READY and reaped["error"] == "sandbox died"
+    assert "phase" not in reaped and "lock_owner" not in reaped
+    assert store.claim_item("demo", "2", "c")["phase"] == "starting"            # and the next agent starts it afresh
+
+    # A revoke or an expiry that loses its race leaves the item, phase included, as it is.
+    _item("3")
+    claimed = store.claim_item("demo", "3", "d")
+    stale = {**store.get_item("demo", "3"), "fence": 99}
+    assert not store.revoke_lock(stale, store.CANCELLED) and not store.expire_lock(store.get_item("demo", "3"), store.READY, "x")
+    assert store.get_item("demo", "3")["phase"] == "starting"
