@@ -5,7 +5,7 @@ import json
 import pytest
 
 from desktop.factory_api import FactoryApi
-from factory import store, sync
+from factory import dispatch, store, sync
 
 OUTPUTS = {"WebhookUrl": "https://hooks.example/webhook/", "WebhookSecretId": "cloudagent/factory/webhook-secret",
            "TableName": "factory-test", "DashboardUrl": "https://console.example/dash"}
@@ -165,6 +165,78 @@ def test_filing_and_steering_items(api, tracker):
 
     with pytest.raises(RuntimeError, match="planned PRD"):
         api.factory_approve("demo", task)
+
+
+def test_a_queued_or_failed_task_can_be_turned_into_a_prd(api, tracker):
+    for issue in ("1", "2", "3", "4", "5"):
+        tracker.add(issue, f"Task {issue}")
+    tracker.add("6", "Already a PRD", labels=["factory", "prd"])
+    sync.sync_project(store.get_project("demo"), tracker)
+
+    # Queued: it stays in the queue, now as a PRD, and the label that makes every sync read it as one is on the issue.
+    assert api.factory_item("demo", "1")["resume_attempt"] is None
+    api.factory_plan_as_prd("demo", "1")
+    queued = store.get_item("demo", "1")
+    assert (queued["status"], queued["kind"], queued["attempts"]) == (store.READY, "prd", 0)
+    assert tracker.issues["1"].labels == ["factory", "prd"]
+    assert any(e["kind"] == "queued" and e["message"].startswith("turned into a PRD") for e in store.list_events("demo", "1"))
+
+    # Failed, with unfinished work saved: queued again as a retry is, and the pointer to that work stays for the planner.
+    store.update_unlocked("demo", "2", (store.READY,), status=store.FAILED, attempts=2, error="ran out of budget",
+                          resume_attempt=2, resume_reason="ran out of budget")
+    assert api.factory_item("demo", "2")["resume_attempt"] == 2          # what the panel's confirmation goes by
+    api.factory_plan_as_prd("demo", "2")
+    failed = store.get_item("demo", "2")
+    assert (failed["status"], failed["kind"], failed["attempts"]) == (store.READY, "prd", 0)
+    assert failed["resume_attempt"] == 2 and failed["resume_reason"] == "ran out of budget"
+    assert "prd" in tracker.issues["2"].labels
+    assert any(e["message"].startswith("turned into a PRD") for e in store.list_events("demo", "2"))
+    # The next run is a planning run, and a sync leaves both as PRDs.
+    assert dispatch.agent_payload(store.get_project("demo"), failed | {"lock_owner": "x"}, 0)["item"]["kind"] == "prd"
+    sync.sync_project(store.get_project("demo"), tracker)
+    assert [store.get_item("demo", i)["kind"] for i in ("1", "2")] == ["prd", "prd"]
+
+    # Not for an item an agent has, one in review (or sent back to change pushed work), or one that is a PRD already.
+    store.claim_item("demo", "3", "session-1")
+    store.update_unlocked("demo", "4", (store.READY,), status=store.IN_REVIEW, branch="factory/x", pr_number=7)
+    store.update_unlocked("demo", "5", (store.READY,), status=store.IN_REVIEW, branch="factory/y", pr_number=8)
+    assert sync.rework(store.get_project("demo"), store.get_item("demo", "5"), "review", "use tabs")       # queued, to change its pull request
+    assert not api.factory_item("demo", "1")["pushed_rework"] and api.factory_item("demo", "5")["pushed_rework"]
+    for refused, why in (("3", "queued or failed"), ("4", "queued or failed"), ("5", "already pushed"), ("6", "already a PRD"),
+                         ("1", "already a PRD")):
+        before = store.get_item("demo", refused)
+        with pytest.raises(RuntimeError, match=why):
+            api.factory_plan_as_prd("demo", refused)
+        assert store.get_item("demo", refused) == before
+    assert all("prd" not in tracker.issues[i].labels for i in ("3", "4", "5"))
+    with pytest.raises(KeyError):
+        api.factory_plan_as_prd("demo", "99")
+
+    # An agent that takes the item between the check and the write keeps it as a task, label and all.
+    tracker.add("7", "Taken")
+    sync.sync_project(store.get_project("demo"), tracker)
+    add_label = tracker.add_label
+
+    def taken(issue_id, label):
+        add_label(issue_id, label)
+        store.claim_item("demo", "7", "session-2")
+
+    tracker.add_label = taken
+    with pytest.raises(RuntimeError, match="just started"):
+        api.factory_plan_as_prd("demo", "7")
+    assert store.get_item("demo", "7")["kind"] == "task" and tracker.issues["7"].labels == ["factory"]
+
+    # A tracker that refuses the label leaves the item as it was.
+    def refuse(issue_id, label):
+        raise RuntimeError("403 Forbidden")
+
+    tracker.add("8", "Locked")
+    sync.sync_project(store.get_project("demo"), tracker)
+    tracker.add_label = refuse
+    with pytest.raises(RuntimeError, match="403"):
+        api.factory_plan_as_prd("demo", "8")
+    assert store.get_item("demo", "8")["kind"] == "task"
+    assert not any(e["message"].startswith("turned into a PRD") for e in store.list_events("demo", "8"))
 
 
 def test_pausing_and_removing(api, tracker):

@@ -204,6 +204,7 @@ def test_a_prd_is_planned_into_dependent_sub_issues(sandbox):
     assert docs.title == "Document subtract()" and f"Depends on #{created['impl']}" in docs.body and "Part of #9" in docs.body
     assert docs.labels == [board.PROPOSED]
     assert "calc.py" in sandbox.agent.prompts[0]                    # the planner saw the repo's code context
+    assert "progress-note" not in sandbox.agent.prompts[0]          # nobody attempted it before
     assert "/factory approve" in sandbox.tracker.comments[-1][1] and sandbox.branches() == ["main"]
 
 
@@ -816,3 +817,62 @@ def test_a_retry_continues_from_the_work_a_failed_attempt_left(sandbox, monkeypa
     store.claim_item("demo", "9", "session-9")
     sync.stop(store.get_project("demo"), "9", "stopped")
     assert not store.get_item("demo", "9").get("resume_attempt")
+
+
+def test_a_task_turned_into_a_prd_is_planned_with_the_earlier_attempts_note_and_none_of_its_work(sandbox, monkeypatch):
+    import shutil
+
+    import boto3
+
+    from urllib.parse import unquote, urlparse
+
+    from factory import config
+    s3 = boto3.client("s3", region_name=config.REGION)
+    s3.create_bucket(Bucket="artifacts", CreateBucketConfiguration={"LocationConstraint": config.REGION})
+    monkeypatch.setattr(config, "BUCKET_NAME", "artifacts")
+    fetched = []
+
+    def download(url):
+        path = unquote(urlparse(url).path)
+        fetched.append(path[path.index("runs/"):])
+        return s3.get_object(Bucket="artifacts", Key=fetched[-1])["Body"].read().decode()
+
+    monkeypatch.setattr(factory_run, "_download", download)
+    store.update_project("demo", max_fix_iterations=1)
+
+    def half_done():
+        sandbox.write(WRONG, "start on add")
+        (sandbox.work / "helpers.py").write_text("def double(n):\n    return n * 2\n")
+        factory_tools.save_progress("This is three changes, not one: add(), a helpers module, and the docs. The operator in calc.py is wrong.")
+
+    failed = sandbox.start([half_done, lambda: "can't see it"])
+    assert failed["status"] == store.FAILED and failed["kind"] == "task" and failed["resume_attempt"] == 1
+
+    # A person decides it is too big for one agent. A fresh sandbox then plans it.
+    assert sync.plan_as_prd(store.get_project("demo"), "1", "turned into a PRD")
+    assert "prd" in sandbox.tracker.issues["1"].labels
+    shutil.rmtree(sandbox.work)
+    monkeypatch.setattr(factory_run, "repo_ready", False)
+    plan = [{"key": "add", "title": "Fix add()", "description": "In calc.py.", "acceptance_criteria": ["add(2, 3) == 5"]},
+            {"key": "helpers", "title": "Add helpers", "description": "helpers.py.", "acceptance_criteria": ["double(2) == 4"]}]
+    seen = {}
+
+    def submit():
+        seen["log"] = _git(sandbox.work, "log", "--format=%s", "origin/main..HEAD")
+        seen["status"] = _git(sandbox.work, "status", "--porcelain")
+        seen["helpers"] = (sandbox.work / "helpers.py").exists()
+        factory_tools.submitted_plan = plan
+        return "Two tasks."
+
+    item = sandbox.start([submit])
+    prompt = sandbox.agent.prompts[0]
+    assert prompt.startswith("Break this PRD into tasks")
+    assert "<progress-note>\nThis is three changes, not one: add(), a helpers module, and the docs." in prompt
+    assert "It stopped because: checks were still failing" in prompt and "every task starts from the base branch" in prompt
+    # Only the note was fetched; the earlier attempt's patch never reached the sandbox, let alone the checkout.
+    assert fetched == ["runs/demo/1/attempt-1/progress.md"]
+    assert seen == {"log": "", "status": "", "helpers": False} and sandbox.branches() == ["main"]
+    assert item["status"] == store.PLANNED and item["plan"] == plan and len(item["plan_issues"]) == 2
+    assert not item.get("resume_attempt") and not item.get("resume_reason")        # cleared once the plan is made
+    assert dispatch.resume_links(store.get_project("demo"), item) is None
+    assert "resumed" in [e["kind"] for e in store.list_events("demo", "1")]
