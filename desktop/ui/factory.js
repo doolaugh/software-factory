@@ -34,6 +34,8 @@
     itemProject: null,
     detail: null,          // factory_item(...)
     openEvents: new Set(), // expanded timeline rows, survives re-renders
+    openPlan: new Set(),   // expanded sub-tasks in the open item's plan (see planRowKey), survives re-renders
+    planIssues: {},        // issue id -> { loading } | { issue } | { error }: factory_issue() for each sub-task expanded since the item was opened
     seen: {},              // project -> { item id -> status }, to notice transitions
     busy: new Set(),       // buttons mid-request
     describe: {},          // project -> text in the board's "describe a task" box
@@ -1385,6 +1387,8 @@
     F.itemProject = pid;
     F.detail = null;
     F.openEvents = new Set();
+    F.openPlan = new Set();
+    F.planIssues = {};     // a reopened panel reads the tracker again: the issues may have been edited there
     F.drawerTab = "details";
     window.Assistant?.hide();
     delete F.sig.drawerHead;
@@ -1555,11 +1559,16 @@
     }
     if (i.labels?.length) facts.push(["Labels", i.labels.map((l) => `<span class="tag-chip">${esc(l)}</span>`).join(" ")]);
 
-    const linkRow = (s) => `
-      <button class="dr-link" data-goto="${esc(s.item_id)}" ${s.status ? "" : "disabled"}>
-        <span class="f-id">${esc(ref(s.item_id))}</span><span class="t">${esc(s.title || (s.status ? "" : "waiting for approval"))}</span>
+    // A sub-task that isn't an item yet has no panel to open: `expands` lets it show its issue under its row instead.
+    const linkRow = (s, expands = false) => {
+      const task = { issue_id: s.item_id, title: s.title || "" };
+      const open = expands && !s.status && F.openPlan.has(planRowKey(task));
+      return `
+      <button class="dr-link" ${expands && !s.status ? planToggleAttrs(task, open) : `data-goto="${esc(s.item_id)}" ${s.status ? "" : "disabled"}`}>
+        ${expands && !s.status ? ICONS.chev : ""}<span class="f-id">${esc(ref(s.item_id))}</span><span class="t">${esc(s.title || (s.status ? "" : "waiting for approval"))}</span>
         ${s.status ? `<span class="status-pill s-${s.status}">${STATUS_LABEL[s.status]}</span>` : '<span class="tag-chip">proposed</span>'}
-      </button>`;
+      </button>${open ? planMoreHtml(task) : ""}`;
+    };
 
     const events = i.events.filter((e) => e.kind !== "artifacts").reverse();   // newest first, like the Live steps above it
     const timeline = events.map((e) => {
@@ -1609,7 +1618,7 @@
         ${facts.length ? `<dl class="dr-facts">${facts.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl>` : ""}
         ${i.body ? `<section class="dr-section"><h5>Description</h5><div class="dr-desc md">${window.renderMarkdown(i.body)}</div></section>` : ""}
         ${liveHtml(i)}
-        ${i.plan?.length ? planHtml(i) : i.plan_detail.length ? `<section class="dr-section"><h5>Sub-tasks</h5><div class="dr-links">${i.plan_detail.map(linkRow).join("")}</div></section>` : ""}
+        ${i.plan?.length ? planHtml(i) : i.plan_detail.length ? `<section class="dr-section"><h5>Sub-tasks</h5><div class="dr-links">${i.plan_detail.map((s) => linkRow(s, true)).join("")}</div></section>` : ""}
         ${i.deps_detail.length ? `<section class="dr-section"><h5>Depends on</h5><div class="dr-links">${i.deps_detail.map((s) => linkRow({ ...s, status: s.status || "" })).join("")}</div></section>` : ""}
         ${shotCount ? `<section class="dr-section"><h5>Screenshots</h5><button class="chip" data-item-action="review">${ICONS.file}${plural(shotCount, "screenshot")} from the agent’s last run</button></section>` : ""}
         <section class="dr-section"><h5>History</h5><div class="timeline">${timeline || '<div class="muted">Nothing yet.</div>'}</div></section>
@@ -1633,7 +1642,12 @@
     }
     delete main.dataset.chat;
     const scrolled = scrollPositions(main);
-    if (paint(main, html, "drawer")) restoreScroll(main, scrolled);
+    // A repaint replaces the button the keyboard is on. For a sub-task's row (or the "Try again" under it) put it back on that row.
+    const held = main.contains(document.activeElement) ? document.activeElement.closest("[data-plan-toggle], [data-plan-retry]") : null;
+    const heldKey = held && (held.dataset.planToggle || planRowKey({ issue_id: held.dataset.planRetry }));
+    if (!paint(main, html, "drawer")) return;
+    restoreScroll(main, scrolled);
+    if (heldKey) $$("[data-plan-toggle]", main).find((b) => b.dataset.planToggle === heldKey)?.focus({ preventScroll: true });
   }
 
   /** The drawer is repainted whole whenever anything in it changes (a new history entry, a time label ticking over),
@@ -1949,15 +1963,17 @@
     const row = (t) => {
       const proposed = t.issue_id && !t.status;
       const after = t.depends_on.map((k) => byKey[k]).filter(Boolean).map((d) => (d.issue_id ? ref(d.issue_id) : d.title));
+      const expanded = !t.status && F.openPlan.has(planRowKey(t));   // a released task opens its own panel instead
       return `
         <div class="plan-row${proposed ? "" : " released"}">
           ${proposed ? `<input type="checkbox" data-plan-pick="${esc(t.issue_id)}" ${picks.has(String(t.issue_id)) ? "checked" : ""} ${releasing ? "disabled" : ""} aria-label="Release ${esc(t.title)}">` : `<span class="plan-dot">${t.status === "DONE" ? ICONS.check : ""}</span>`}
-          <button class="plan-main" ${t.status ? `data-goto="${esc(t.issue_id)}"` : "disabled"}>
-            <span class="t">${t.issue_id ? `<span class="f-id">${esc(ref(t.issue_id))}</span>` : ""}${esc(t.title)}</span>
+          <button class="plan-main" ${t.status ? `data-goto="${esc(t.issue_id)}"` : planToggleAttrs(t, expanded)}>
+            ${t.status ? "" : ICONS.chev}<span class="t">${t.issue_id ? `<span class="f-id">${esc(ref(t.issue_id))}</span>` : ""}${esc(t.title)}</span>
             ${after.length ? `<small>after ${after.map(esc).join(", ")}</small>` : ""}
           </button>
           ${t.size ? `<span class="tag-chip">${esc(t.size)}</span>` : ""}
           ${t.status ? `<span class="status-pill s-${t.status}">${STATUS_LABEL[t.status]}</span>` : `<span class="tag-chip">${t.issue_id ? "proposed" : "not created"}</span>`}
+          ${expanded ? planMoreHtml(t) : ""}
         </div>`;
     };
     return `
@@ -1965,6 +1981,69 @@
         <div class="plan">${i.plan.map(row).join("")}</div>
         ${open.length ? `<div class="plan-actions"><span class="muted">Untick what shouldn’t start yet. A task brings the tasks it depends on with it.</span>${releasing ? '<button class="btn btn-primary btn-sm" disabled><span class="spinner"></span>Releasing…</button>' : `<button class="btn btn-primary btn-sm" data-item-action="approve-some" ${picks.size ? "" : "disabled"}>Release ${picks.size} of ${open.length}</button>`}</div>` : ""}
       </section>`;
+  }
+
+  // ---- a sub-task that hasn't been released: its row expands to show what its issue says
+  /** What F.openPlan calls a plan row: by its issue, or by the planner's key while no issue has been created for it. */
+  const planRowKey = (t) => (t.issue_id ? `i:${t.issue_id}` : `k:${t.key}`);
+  const planMoreId = (t) => `plan-more-${planRowKey(t).replace(/[^\w-]/g, "_")}`;
+
+  /** The attributes that make a row's button expand it. */
+  function planToggleAttrs(t, open) {
+    return `data-plan-toggle="${esc(planRowKey(t))}" ${t.issue_id ? `data-plan-issue="${esc(t.issue_id)}"` : ""} aria-expanded="${open}" ${open ? `aria-controls="${esc(planMoreId(t))}"` : ""}`;
+  }
+
+  /** The planner's text for a task, laid out the way the issue made from it would be (factory/planner.py task_body). */
+  function planTaskText(t) {
+    const list = (title, lines) => (lines.length ? `### ${title}\n${lines.join("\n")}` : "");
+    return [
+      (t.description || "").trim(),
+      list("Acceptance criteria", (t.acceptance_criteria || []).map((c) => `- [ ] ${String(c).trim()}`)),
+      list("Likely files", (t.files || []).map((f) => `- \`${f}\``)),
+    ].filter(Boolean).join("\n\n");
+  }
+
+  /** Under an expanded row: the issue as the tracker has it now, or the planner's text while there is no issue. */
+  function planMoreHtml(t) {
+    const where = TRACKER_LABEL[project(F.itemProject)?.tracker_type] || "the tracker";
+    const md = (text) => (text.trim() ? `<div class="plan-body md">${window.renderMarkdown(text)}</div>` : '<div class="muted">No description.</div>');
+    const got = t.issue_id ? F.planIssues[t.issue_id] : null;
+    let inner;
+    if (!t.issue_id) {
+      inner = `<div class="plan-state">No issue has been created for this task yet. This is what the planner wrote.</div>${md(planTaskText(t))}`;
+    } else if (got?.error) {
+      inner = `<div class="plan-fail" role="alert"><span>Couldn’t read ${esc(ref(t.issue_id))} from ${esc(where)}: ${esc(got.error)}</span><button class="btn btn-secondary btn-sm" data-plan-retry="${esc(t.issue_id)}">Try again</button></div>`;
+    } else if (!got?.issue) {
+      inner = `<div class="plan-wait"><span class="spinner"></span>Reading ${esc(ref(t.issue_id))} from ${esc(where)}…</div>`;
+    } else {
+      const issue = got.issue;
+      inner = `
+        ${issue.open === false ? `<div class="plan-state warn">This issue has been closed in ${esc(where)}.</div>` : ""}
+        ${issue.title && issue.title !== t.title ? `<div class="plan-title">${esc(issue.title)}</div>` : ""}
+        ${md(issue.body || "")}
+        ${issue.url ? `<button class="meta-link plan-open" data-href="${esc(issue.url)}">Open in ${esc(where)}${IC.link}</button>` : ""}`;
+    }
+    return `<div class="plan-more" id="${esc(planMoreId(t))}" role="region" aria-label="${esc(t.title || ref(t.issue_id))}" ${got?.issue || got?.error || !t.issue_id ? "" : 'aria-busy="true"'}>${inner}</div>`;
+  }
+
+  /** Read a sub-task's issue for the open panel. Once: what came back is kept until another item is opened
+   *  (or this one again), so the panel's refreshes don't ask the tracker again. `again` asks anew after a failure. */
+  function loadPlanIssue(id, again = false) {
+    const kept = F.planIssues;
+    if (kept[id] && !(again && kept[id].error)) return;
+    kept[id] = { loading: true };
+    api().factory_issue(F.itemProject, id)
+      .then((issue) => { kept[id] = { issue }; }, (e) => { kept[id] = { error: errMsg(e).replace(/^"(.*)"$/, "$1") }; })   // Python quotes a KeyError's text
+      .then(() => { if (F.planIssues === kept) renderDrawer(); });   // a panel opened since has its own
+  }
+
+  /** Expand or collapse a row. The checkbox beside it is left alone: reading a task doesn't pick it. */
+  function togglePlanRow(key, issueId) {
+    if (!F.openPlan.delete(key)) {
+      F.openPlan.add(key);
+      if (issueId) loadPlanIssue(issueId, true);
+    }
+    renderDrawer();
   }
 
   function togglePlanPick(id, on) {
@@ -2394,6 +2473,10 @@
       if (drawerTab) return void setDrawerTab(drawerTab.dataset.drawerTab);
       const toggle = e.target.closest("[data-event]");
       if (toggle) { const k = toggle.dataset.event; F.openEvents.has(k) ? F.openEvents.delete(k) : F.openEvents.add(k); return void renderDrawer(); }
+      const planRow = e.target.closest("[data-plan-toggle]");
+      if (planRow) return void togglePlanRow(planRow.dataset.planToggle, planRow.dataset.planIssue);
+      const planRetry = e.target.closest("[data-plan-retry]");
+      if (planRetry) { loadPlanIssue(planRetry.dataset.planRetry, true); return void renderDrawer(); }
       const art = e.target.closest("[data-artifact]");
       if (art) return void openArtifact(art.dataset.artifact);
       if (e.target.closest("[data-checks]")) return void openChecks(F.itemProject, F.item);
@@ -2401,7 +2484,7 @@
       if (go) return void openItem(F.itemProject, go.dataset.goto);
       const href = e.target.closest("[data-href]");
       if (href) return void api().open_url(href.dataset.href);
-      const link = e.target.closest(".dr-desc a[href]");
+      const link = e.target.closest(".dr-desc a[href], .plan-body a[href]");
       if (link) { e.preventDefault(); return void api().open_url(link.href); }
       if (e.target.closest("[data-tab-menu]")) return void toggleTabMenu();
       const tab = e.target.closest("[data-ftab]");

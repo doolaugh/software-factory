@@ -207,7 +207,10 @@ Everything above is also in the desktop app (`cloudagent-desktop`, or
   rest stay proposed until you release them. The button reads "Releasing…"
   while the tracker is updated, and the message afterwards says how many
   sub-tasks were actually queued; one the tracker refused is named, with
-  the reason, and stays proposed.
+  the reason, and stays proposed. Click a proposed sub-task's title to read
+  it before you release it: the row opens to show the issue as it is in the
+  tracker now (edits made there included), with a link to it. Opening a row
+  doesn't change what is ticked. A released sub-task opens its own panel.
 - **Stop agent**, on an item an agent is working on, takes the item away from
   the agent and shuts its sandbox down. Nothing it hadn't already published is
   pushed, and an open pull request is left as it is. **Remove from queue**
