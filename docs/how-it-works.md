@@ -426,10 +426,18 @@ is told before the budget is gone, while there is still enough left to land some
   the change is partial on purpose (`_partial_note`), so it judges what is there and doesn't ask
   for the missing part. The pull request says it covers part of the issue and what is left.
 - **Filing it** (`_file_follow_up`, once the pull request is open or the branch is waiting at the
-  review gate). The new issue ends with `Depends on #<this issue>`, so it starts only after this
-  pull request merges and its agent sees the landed work. With `auto_approve_plans` it gets the
-  trigger label and starts by itself; otherwise `factory:proposed`, and it waits in the backlog.
-  A PRD follow-up also gets the `prd` label. If the tracker refuses, the run still publishes:
+  review gate). The new issue is linked to this issue in the tracker as waiting for it, so it
+  starts only after this pull request merges and its agent sees the landed work. Its description
+  still ends with `Depends on #<this issue>` for now, because the sync reads that line until it
+  is switched to read the links. It is filed through `filing.file_issue`, in an order that
+  cannot start it early: created without the label that hands it to the agents (a PRD follow-up
+  with the `prd` label), then linked, then labelled. That label is the trigger label with
+  `auto_approve_plans`, and it starts by itself; otherwise `factory:proposed`, and it waits in
+  the backlog. If the link cannot be set (the tracker has no dependency links, or the
+  credentials may not set them), the issue stays filed without that label and no agent picks it
+  up: the item's history names the issue it should wait for and the reason
+  (`follow_up_unlinked`), and a person links and labels it. The pull request names the
+  follow-up either way. If the tracker refuses to create the issue, the run still publishes:
   the text is in the pull request and in the `follow-up.md` artifact.
 - **If nothing can be landed**, the run fails at the budget as before, files nothing, and its
   work is kept for a retry (section 15).

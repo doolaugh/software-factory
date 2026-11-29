@@ -365,10 +365,13 @@ that doesn't have to end as a failure:
   the issue.
 - **The rest becomes a follow-up issue**, written by the agent: a task if
   what remains is modest, a PRD if it is more, which a planning agent then
-  breaks into sub-tasks. The follow-up depends on the original issue, so it
-  starts only after that pull request is merged. Whether it starts by itself
-  follows **Start planned sub-tasks automatically** in the project's
-  configuration; otherwise it waits in the backlog for you.
+  breaks into sub-tasks. The follow-up is linked to the original issue in
+  your tracker as waiting for it, so it starts only after that pull request
+  is merged. Whether it starts by itself follows **Start planned sub-tasks
+  automatically** in the project's configuration; otherwise it waits in the
+  backlog for you. If the link can't be set, the follow-up is still filed
+  but is not handed to the agents: the item's history says why, and it
+  waits until you link it to the original issue and add the label.
 - **If nothing could be landed**, the item fails as before, and its
   unfinished work is kept.
 
