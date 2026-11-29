@@ -22,9 +22,10 @@ def _projects():
 
 
 def test_sync_queues_labelled_issues_and_tracks_closure(project, tracker):
-    tracker.add(1, "Add login", "Depends on #2", priority=2)
+    tracker.add(1, "Add login", priority=2)
     tracker.add(2, "Add users table", labels=["factory", "prd"])
     tracker.add(3, "Unrelated", labels=["bug"])
+    tracker.block(1, by=2)
     assert sync.sync_project(project)["new"] == 2
     one, two = store.get_item("demo", "1"), store.get_item("demo", "2")
     assert (one["status"], one["deps"], one["priority"], one["kind"]) == (store.READY, ["2"], 2, "task")
@@ -42,9 +43,10 @@ def test_sync_queues_labelled_issues_and_tracks_closure(project, tracker):
 
 def test_dispatch_honours_dependencies_and_the_agent_limit(project, tracker):
     tracker.add(1, "first")
-    tracker.add(2, "needs first", "Blocked by #1")
+    tracker.add(2, "needs first")
     tracker.add(3, "third")
     tracker.add(4, "fourth")
+    tracker.block(2, by=1)
     sync.sync_project(project)
     sandboxes = Sandboxes()
 
@@ -71,6 +73,104 @@ def test_dispatch_honours_dependencies_and_the_agent_limit(project, tracker):
     store.release_slot("demo", 0, four["lock_owner"])
     assert dispatch.dispatch(_projects(), start=sandboxes) == 1
     assert sandboxes.started[-1]["item"]["item_id"] == "2"
+
+
+def _started(sandboxes=None):
+    """Run the dispatcher once; the ids of the items it started an agent for."""
+    sandboxes = sandboxes or Sandboxes()
+    dispatch.dispatch(_projects(), start=sandboxes)
+    return [p["item"]["item_id"] for p in sandboxes.started]
+
+
+def test_a_link_set_in_the_tracker_holds_a_queued_issue_from_the_next_sync_and_removing_it_releases_it(project, tracker):
+    store.update_project("demo", max_agents=5)
+    tracker.add(1, "first")
+    tracker.add(2, "second")
+    tracker.add(3, "third")
+    sync.sync_project(project)
+    assert store.get_item("demo", "2")["deps"] == []
+
+    tracker.block(2, by=1)                                        # someone links them in the tracker
+    tracker.block(3, by=2)
+    assert store.get_item("demo", "2")["deps"] == []              # nothing changes before a sync
+    sync.sync_project(project)
+    assert store.get_item("demo", "2")["deps"] == ["1"] and store.get_item("demo", "3")["deps"] == ["2"]
+    assert all(store.get_item("demo", i)["status"] == store.READY for i in "123")
+    assert _started() == ["1"]
+
+    # A sync refreshes what an item waits for without touching one an agent holds.
+    held = store.get_item("demo", "1")
+    tracker.block(1, by=3)
+    tracker.unblock(2, by=1)
+    sync.sync_project(project)
+    after = store.get_item("demo", "1")
+    assert (after["status"], after["lock_owner"], after["fence"]) == (store.CLAIMED, held["lock_owner"], held["fence"])
+    assert store.get_item("demo", "2")["deps"] == []
+    assert _started() == ["2"]                                    # released; 3 still waits for it
+
+
+def test_a_linked_issue_waits_for_one_that_is_not_an_item_until_that_is_closed(project, tracker):
+    tracker.add(1, "needs the other team")
+    tracker.add(2, "needs something nobody handed over")
+    tracker.add(3, "in the backlog", labels=[])
+    tracker.add_outside("acme/other#9")                           # outside what this tracker lists: another repository
+    tracker.block(1, by="acme/other#9")
+    tracker.block(2, by=3)
+    sync.sync_project(project)
+    assert store.get_item("demo", "1")["deps"] == ["acme/other#9"] and store.get_item("demo", "2")["deps"] == ["3"]
+    assert store.get_item("demo", "3") is None and store.get_item("demo", "acme/other#9") is None
+    assert _started() == []
+
+    tracker.outside["acme/other#9"].open = False
+    assert _started() == ["1"]
+    tracker.issues["3"].open = False
+    assert _started() == ["2"]
+    sync.sync_project(project)                                    # a closed blocking issue is still linked, and still finished
+    assert store.get_item("demo", "2")["deps"] == ["3"]
+
+
+def test_links_that_cannot_be_read_keep_what_is_stored_and_queue_nothing_new(project, tracker, monkeypatch):
+    tracker.add(1, "first")
+    tracker.add(2, "second")
+    tracker.block(2, by=1)
+    sync.sync_project(project)
+    assert store.get_item("demo", "2")["deps"] == ["1"]
+
+    read, down = tracker.blocked_by, [True]
+
+    def blocked_by(issue):
+        if down[0]:
+            raise TimeoutError("the tracker timed out")
+        return read(issue)
+
+    monkeypatch.setattr(tracker, "blocked_by", blocked_by)
+    tracker.unblock(2, by=1)                                      # not that anyone can tell
+    tracker.issues["2"].title = "second, renamed"
+    tracker.add(3, "new")
+    assert sync.sync_project(project) == {"new": 0, "done": 0, "cancelled": 0, "requeued": 0}
+    two = store.get_item("demo", "2")
+    assert two["deps"] == ["1"] and two["title"] == "second, renamed" and two["status"] == store.READY
+    assert store.get_item("demo", "1")["deps"] == []
+    assert store.get_item("demo", "3") is None and store.list_events("demo", "3") == []
+    assert _started() == ["1"]                                    # 2 goes on waiting
+
+    # The same when an issue is put on the board the moment it is labelled.
+    with pytest.raises(sync.LinksUnread, match="the tracker timed out"):
+        sync.queue_issue(project, tracker.issues["3"], tracker)
+    sync.queue_issue(project, tracker.issues["2"], tracker)
+    assert store.get_item("demo", "3") is None and store.get_item("demo", "2")["deps"] == ["1"]
+
+    down[0] = False
+    assert sync.sync_project(project)["new"] == 1
+    assert store.get_item("demo", "2")["deps"] == [] and store.get_item("demo", "3")["status"] == store.READY
+
+
+def test_a_tracker_without_dependency_links_gives_an_item_nothing_to_wait_for(project, tracker):
+    tracker.can_depend = False
+    first = tracker.add(1, "first")
+    tracker.add(2, "second").blockers = [first]                   # whatever a read carried
+    sync.sync_project(project)
+    assert store.get_item("demo", "2")["deps"] == [] and _started() == ["1", "2"]
 
 
 def test_a_sandbox_that_fails_to_start_puts_the_item_back(project, tracker):
@@ -395,6 +495,26 @@ def test_a_linked_sub_task_whose_label_is_refused_is_reported_and_can_still_be_r
     assert tracker.issues["102"].labels == ["factory"]
 
 
+def test_a_released_sub_task_whose_links_cannot_be_read_is_not_queued_and_is_reported(project, tracker, monkeypatch):
+    tracker.add(50, "PRD", labels=["factory", "prd"])
+    created = {}
+    assert planner.create_issues(project, "50", PLAN[:2], tracker, created, lambda done: None) == []
+    sync.sync_project(project)
+    store.update_unlocked("demo", "50", (store.READY,), status=store.PLANNED, plan_issues=created)
+    read = tracker.blocked_by
+    monkeypatch.setattr(tracker, "blocked_by", lambda issue: read(issue) if issue.id == "101" else (_ for _ in ()).throw(TimeoutError("timed out")))
+
+    result = sync.release_plan(project, store.get_item("demo", "50"))
+    assert result["released"] == ["101"] and list(result["failed"]) == ["102"]
+    assert result["failed"]["102"] == ("its dependency links couldn't be read (timed out); it has the 'factory' label, "
+                                       "and the next sync queues it once they can be read")
+    assert store.get_item("demo", "102") is None and tracker.issues["102"].labels == ["factory"]
+
+    monkeypatch.setattr(tracker, "blocked_by", read)
+    assert sync.sync_project(project)["new"] == 1
+    assert store.get_item("demo", "102")["deps"] == ["101"]       # queued knowing what it waits for
+
+
 def test_conflicts_are_noticed_once_and_cleared_when_the_pull_request_merges_cleanly(project, tracker, monkeypatch):
     state = {"mergeable": None, "head": "h1", "base": "b1", "calls": 0}
 
@@ -582,7 +702,8 @@ def test_auto_merge_merges_a_finished_pull_request_so_the_work_that_depends_on_i
         store.link_pr("demo", number, item_id)
 
     tracker.add(1, "first")
-    tracker.add(2, "second", "Depends on #1")
+    tracker.add(2, "second")
+    tracker.block(2, by=1)
     sync.sync_project(project)
     in_review("1", 5)
     prs[5]["mergeable"] = True

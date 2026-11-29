@@ -23,8 +23,9 @@ def cli(project, tracker, monkeypatch, capsys):
 
 
 def test_connecting_a_project_and_watching_it(cli, tracker):
-    tracker.add(1, "Add login", "Depends on #2")
+    tracker.add(1, "Add login")
     tracker.add(2, "Add users table")
+    tracker.block(1, by=2)
     out = cli("project", "add", "web", "--repo", "https://github.com/acme/web", "--max-agents", "4",
               "--check", "test=make test", "--setup", "make deps")
     assert "added project 'web'" in out and "2 open issue(s) labelled 'factory'" in out

@@ -5,7 +5,7 @@ the stored dependencies came from, and the conversion must leave them where they
 
 import pytest
 
-from factory import convert, http, store
+from factory import convert, dispatch, http, store, sync
 
 
 def _seed(tracker, item_id, deps=(), status=store.READY, **issue):
@@ -24,6 +24,13 @@ def _writes(tracker):
 
 def _events(item_id, kind):
     return [e for e in store.list_events("demo", str(item_id)) if e["kind"] == kind]
+
+
+def _started():
+    """Run the dispatcher once; the ids of the items it started an agent for."""
+    started = []
+    dispatch.dispatch({"demo": store.get_project("demo")}, start=lambda session_id, payload: started.append(payload["item"]["item_id"]))
+    return sorted(started)
 
 
 def test_a_stored_dependency_becomes_a_link_once_and_the_description_is_left_alone(project, tracker):
@@ -135,3 +142,68 @@ def test_any_other_error_leaves_the_project_unconverted_and_the_next_run_finishe
     with pytest.raises(TimeoutError):
         convert.link_stored_deps(project, tracker)
     assert not store.get_project("demo")["deps_linked_at"]
+
+
+# ---- the sync, which runs the conversion before it reads any link (factory/sync.py) ----
+
+def test_a_line_in_the_description_without_a_link_holds_nothing(project, tracker):
+    tracker.add(1, "First")
+    tracker.add(2, "Second", "Depends on #1\n")          # the old way, and nobody linked the two in the tracker
+    assert sync.sync_project(project, tracker)["new"] == 2
+    assert store.get_item("demo", "2")["deps"] == [] and store.get_item("demo", "2")["body"] == "Depends on #1\n"
+    assert tracker.links == {} and _writes(tracker) == []
+    assert _started() == ["1", "2"]                      # it doesn't wait for the first one
+
+    # The same for an issue put on the board the moment it is labelled.
+    sync.queue_issue(store.get_project("demo"), tracker.add(3, "Third", "Blocked by: #1, #2"), tracker)
+    assert store.get_item("demo", "3")["deps"] == [] and tracker.links == {}
+
+
+def test_an_issue_that_waited_because_of_its_description_still_waits_after_the_first_sync_through_its_link(project, tracker):
+    _seed(tracker, 1)
+    _seed(tracker, 2, deps=[1])
+    assert "deps_linked_at" not in project
+
+    sync.sync_project(project, tracker)
+    assert tracker.links == {"2": ["1"]} and _writes(tracker) == [("link", "2", "1")]
+    assert store.get_item("demo", "2")["deps"] == ["1"] and store.get_item("demo", "2")["status"] == store.READY
+    assert _started() == ["1"]                           # 2 waits, now because of the link
+
+    # A second sync writes nothing to the tracker, also for a caller still holding the project as it was.
+    add = tracker.add_dependency
+    tracker.add_dependency = lambda *a: pytest.fail("the conversion ran twice")
+    for stale_or_not in (project, store.get_project("demo")):
+        sync.sync_project(stale_or_not, tracker)
+    assert _writes(tracker) == [("link", "2", "1")] and store.get_item("demo", "2")["deps"] == ["1"] and _started() == []
+    tracker.add_dependency = add
+
+    # From here the link is all there is: a person removes it, and the line still in the description holds nothing.
+    tracker.unblock(2, by=1)
+    sync.sync_project(store.get_project("demo"), tracker)
+    assert tracker.issues["2"].body == "Depends on #1\n" and store.get_item("demo", "2")["deps"] == [] and _started() == ["2"]
+
+
+def test_a_sync_whose_conversion_is_cut_short_fails_and_leaves_the_stored_dependencies_as_they_are(project, tracker, monkeypatch):
+    _seed(tracker, 1)
+    _seed(tracker, 2, deps=[1])
+    tracker.add(3, "Labelled since")
+    add, down = tracker.add_dependency, [True]
+
+    def add_dependency(issue_id, blocking_id):
+        if down[0]:
+            raise http.HttpError(503, "unavailable", "https://t/2")
+        add(issue_id, blocking_id)
+
+    monkeypatch.setattr(tracker, "add_dependency", add_dependency)
+    with pytest.raises(http.HttpError, match="503"):
+        sync.sync_project(project, tracker)
+    with pytest.raises(http.HttpError, match="503"):
+        sync.queue_issue(project, tracker.issues["3"], tracker)
+    # Nothing was read from the tracker, where 2 has no link yet: it still waits, and nothing new was queued.
+    assert store.get_item("demo", "2")["deps"] == ["1"] and store.get_item("demo", "3") is None
+    assert tracker.links == {} and "deps_linked_at" not in store.get_project("demo") and "last_synced" not in store.get_project("demo")
+    assert _started() == ["1"]
+
+    down[0] = False
+    assert sync.sync_project(project, tracker)["new"] == 1
+    assert tracker.links == {"2": ["1"]} and store.get_item("demo", "2")["deps"] == ["1"] and store.get_project("demo")["deps_linked_at"]

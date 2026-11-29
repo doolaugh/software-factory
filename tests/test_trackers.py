@@ -14,9 +14,7 @@ from factory import handlers, http, secrets, store
 from factory.trackers import DependencyError, base, for_project, github, jira, linear
 
 
-def test_dependencies_and_priority_are_read_from_issue_text():
-    assert base.parse_deps("Intro\nDepends on #12, #14 and ENG-7.\nblocked by: #12\nSee #99") == ["12", "14", "ENG-7"]
-    assert base.parse_deps("no deps here") == []
+def test_priority_is_read_from_labels():
     assert base.priority_from_labels(["bug", "priority:high"]) == 2 and base.priority_from_labels(["P0"]) == 0
     assert base.priority_from_labels(["bug"]) is None
 

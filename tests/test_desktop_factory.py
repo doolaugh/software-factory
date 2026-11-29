@@ -61,8 +61,9 @@ def test_connecting_a_project_validates_and_reports_the_tracker(api, tracker):
 
 
 def test_board_shows_queue_state_and_what_blocks_it(api, tracker):
-    tracker.add(1, "Add login", "Depends on #2")
+    tracker.add(1, "Add login", "Sign people in.")
     tracker.add(2, "Add users table")
+    tracker.block(1, by=2)
     sync.sync_project(store.get_project("demo"))
     store.claim_item("demo", "2", "session-1")
     store.acquire_slot("demo", 2, "session-1")
@@ -79,11 +80,32 @@ def test_board_shows_queue_state_and_what_blocks_it(api, tracker):
     assert isinstance(by_id["1"]["created_at"], (int, float)) and "body" not in by_id["1"]
 
     item = api.factory_item("demo", "1")
-    assert item["body"] == "Depends on #2" and item["deps_detail"][0]["title"] == "Add users table"
+    assert item["body"] == "Sign people in." and item["deps_detail"][0]["title"] == "Add users table"
     assert item["events"][0]["kind"] == "queued" and item["artifacts"] == []
     assert api.factory_activity("demo")[0]["title"] in ("Add login", "Add users table")
     with pytest.raises(KeyError):
         api.factory_item("demo", "404")
+
+
+def test_an_issue_handed_over_waits_for_what_the_tracker_links_it_to_from_the_start(api, tracker, monkeypatch):
+    tracker.add(1, "Add users table")
+    tracker.add(2, "Add login", labels=[])
+    tracker.add(3, "Add logout", labels=[])
+    tracker.block(2, by=1)
+    api.factory_hand_off("demo", "2")
+    assert store.get_item("demo", "2")["deps"] == ["1"]           # read from the tracker's link, before any sync
+    assert store.get_project("demo")["deps_linked_at"]
+
+    # Links that can't be read just now: the issue has its label, and waits for a sync to put it on the board.
+    read = tracker.blocked_by
+    monkeypatch.setattr(tracker, "blocked_by", lambda issue: (_ for _ in ()).throw(TimeoutError("timed out")))
+    api.factory_hand_off("demo", "3")
+    made = api.factory_create_issue("demo", "Add a profile page")
+    assert "factory" in tracker.issues["3"].labels and store.get_item("demo", "3") is None
+    assert made["item_id"] in tracker.issues and store.get_item("demo", made["item_id"]) is None
+    monkeypatch.setattr(tracker, "blocked_by", read)
+    assert sync.sync_project(store.get_project("demo"), tracker)["new"] == 3
+    assert store.get_item("demo", "3")["status"] == store.READY
 
 
 def test_the_board_keeps_the_five_newest_finished_items_and_the_rest_are_listed_in_full(api, tracker, monkeypatch):
