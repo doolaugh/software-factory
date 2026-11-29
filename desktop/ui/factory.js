@@ -1580,7 +1580,7 @@
     // A dependency the factory has no item for (an issue nobody handed over, or one in another repository): what the
     // tracker said about it at the last sync, and a link to it there. `open` is null until a sync has read it.
     const depRow = (s) => `
-      <button class="dr-link" ${s.url ? `data-href="${esc(s.url)}" title="Open the issue in the tracker"` : "disabled"}>
+      <button class="dr-link out" ${s.url ? `data-href="${esc(s.url)}" title="Open the issue in the tracker"` : "disabled"}>
         <span class="f-id">${esc(ref(s.item_id))}</span><span class="t">${esc(s.title || "")}</span>
         ${s.open === false ? '<span class="status-pill s-DONE">closed</span>' : `<span class="tag-chip">${s.open ? "open" : "state unknown"}</span>`}${s.url ? IC.link : ""}
       </button>`;

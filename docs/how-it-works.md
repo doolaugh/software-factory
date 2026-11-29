@@ -241,9 +241,14 @@ Two details:
   no agent has started from the next sync. The dispatcher holds the item until each is done
   (section 5). The blocking issue doesn't have to be an item, or even be among the issues this
   tracker lists (another repository, another team): the item then waits until it is closed.
+- With `deps` the sync stores `deps_info`: the title, address and open or closed state the
+  tracker gave for each of those issues. The board, the item panel and `cloudagent factory items`
+  list every dependency that isn't finished (`store.unfinished_deps`): one that is an item until
+  the item is done, one that isn't until `deps_info` says its issue is closed. They show what the
+  last sync read; the dispatcher asks the tracker itself.
 - If an issue's links can't be read, nothing is known about what it waits for, and an empty list
-  is never stored in place of an answer. An item that exists keeps the `deps` it has; an issue
-  that isn't an item yet is not queued until a sync can read them.
+  is never stored in place of an answer. An item that exists keeps the `deps` and `deps_info` it
+  has; an issue that isn't an item yet is not queued until a sync can read them.
 
 **The one-time conversion** (`factory/convert.py`). `deps` used to come from the description.
 Before the first read of a project's links (its first sync, or the first issue queued for it),

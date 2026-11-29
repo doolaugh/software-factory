@@ -1213,6 +1213,8 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 .dr-link { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border: 0; border-radius: 8px; background: none; text-align: left; font-size: 12.5px; }
 .dr-link:hover { background: var(--bg-hover); }
 .dr-link .t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dr-link.out svg { width: 12px; height: 12px; opacity: .6; flex: none; }   /* a dependency that opens in the tracker: the link mark of .dr-ref */
+.dr-link.out:hover svg { opacity: 1; }
 .dr-desc { max-height: 220px; overflow-y: auto; padding: 10px 12px; border: 1.5px solid var(--line); border-radius: 12px; }
 .timeline { display: flex; flex-direction: column; }
 .tl { display: grid; grid-template-columns: 22px minmax(0, 1fr) auto; gap: 4px 10px; align-items: start; padding: 6px 0; font-size: 12.5px; }

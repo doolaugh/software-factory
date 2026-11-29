@@ -1,6 +1,8 @@
 """The desktop app's factory API, against the mocked table."""
 
 import json
+import time
+from pathlib import Path
 
 import pytest
 
@@ -1055,3 +1057,65 @@ def test_an_items_plan_carries_what_the_planner_wrote_for_each_task(api, tracker
     assert (first["issue_id"], first["description"], first["acceptance_criteria"], first["files"]) == ("10", "Add the table.", ["It migrates"], ["db/schema.sql"])
     assert (second["issue_id"], second["description"], second["acceptance_criteria"], second["files"]) == (None, "Serve it.", ["It answers", "It is tested"], [])
     assert second["depends_on"] == ["a"] and (first["size"], second["size"]) == ("S", "")
+
+
+# The app's real page with the Python side stubbed: item 1 waits for an item of the factory's, an issue nobody handed
+# over, one in another repository, and one whose state no sync has read yet. A fifth, closed, no longer holds it.
+WAITING_BRIDGE = """
+const dep = (id, title, status, url, open) => ({ item_id: id, title, status, url, open });
+const deps = [dep("2", "Add users table", "IN_REVIEW", "https://t/2", null), dep("3", "Pick a session store", null, "https://t/3", true),
+              dep("acme/other#12", "Ship the auth service", null, "https://elsewhere/12", true), dep("8", "", null, "", null),
+              dep("acme/other#3", "Agree on the token format", null, "https://elsewhere/3", false)];
+const item = (id, status, more = {}) => ({ item_id: id, title: `Item ${id}`, status, kind: "task", blocked_by: [], plan_issues: [], priority: 3,
+                                           attempts: 0, created_at: NOW - 900, updated_at: NOW - 300, events: [], ...more });
+const items = [item("1", "READY", { blocked_by: ["2", "3", "acme/other#12", "8"] }), item("2", "IN_REVIEW", { pr_number: 9 })];
+const project = { id: "demo", repo_url: "https://github.com/acme/demo", tracker_type: "github", trigger_label: "agent", max_agents: 2,
+                  busy: 0, paused: false, has_backlog: false, counts: { READY: 1, IN_REVIEW: 1, FAILED: 0 } };
+window.opened = [];
+const backend = {
+  get_settings: async () => ({ arn: "arn:aws:bedrock-agentcore:us-east-1:1:runtime/demo", region: "us-east-1", ui: {} }),
+  list_sessions: async () => [], recent_repos: async () => [],
+  check_connection: async () => ({ account: "1", runtime: { status: "READY" } }),
+  factory_overview: async () => ({ connected: true, paused: false, projects: [project], working: [], needs: [] }),
+  factory_board: async () => ({ items, hidden_done: 0 }),
+  factory_item: async (pid, id) => ({ ...items.find((i) => i.item_id === id), deps: deps.map((d) => d.item_id), deps_detail: id === "1" ? deps : [],
+                                      plan_detail: [], plan: [], artifacts: [] }),
+  factory_activity: async () => [],
+  open_url: async (url) => { window.opened.push(url); },
+};
+window.pywebview = { api: new Proxy(backend, { get: (target, name) => target[name] || (async () => ({})) }) };
+"""
+
+
+def test_the_chip_and_the_panel_say_what_an_item_waits_for_in_words_true_of_an_issue_that_is_not_an_item(browser):
+    ui = Path(__file__).parent.parent / "desktop" / "ui"
+    source = (ui / "factory.js").read_text()
+    assert "Starts when these merge" not in source and "to merge before an agent starts" not in source
+
+    page = browser.new_page(viewport={"width": 1500, "height": 800})
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.add_init_script(f"const NOW = {time.time()};{WAITING_BRIDGE}")
+    page.goto((ui / "index.html").as_uri())
+    chip = page.locator('.f-card[data-item="1"] .f-chip.warn')
+    chip.wait_for()
+    finished = "merged if the factory is working on them, closed otherwise"
+    assert chip.inner_text() == "waiting on #2, #3, acme/other#12, #8"
+    assert chip.get_attribute("title") == f"Starts when these are finished: {finished}"
+
+    page.click('.f-card[data-item="1"]')
+    note = page.locator("#f-drawer .dr-note.warn")
+    note.wait_for()
+    assert note.inner_text() == f"Waiting on #2, #3, acme/other#12, #8 to be finished before an agent starts: {finished}."
+
+    rows = page.locator("#f-drawer .dr-links .dr-link")
+    assert [" ".join(text.split()) for text in rows.all_inner_texts()] == [
+        "#2 Add users table In review", "#3 Pick a session store open", "acme/other#12 Ship the auth service open",
+        "#8 state unknown", "acme/other#3 Agree on the token format closed"]
+    # An item of the factory's opens its own panel; an issue that isn't one opens in the tracker, when its address is known.
+    assert rows.nth(0).get_attribute("data-goto") == "2" and rows.nth(0).get_attribute("data-href") is None
+    assert [rows.nth(n).get_attribute("data-href") for n in (1, 2, 3, 4)] == ["https://t/3", "https://elsewhere/12", None, "https://elsewhere/3"]
+    assert rows.nth(3).is_disabled() and not rows.nth(1).is_disabled()
+    rows.nth(2).click()
+    assert page.evaluate("window.opened") == ["https://elsewhere/12"] and errors == []
+    page.close()
