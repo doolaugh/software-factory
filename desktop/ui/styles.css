@@ -1112,6 +1112,30 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 .field input:disabled { opacity: 0.6; }
 .f-check { display: flex; align-items: center; gap: 6px; font-size: 12.5px; cursor: pointer; }
 .field .f-check input { height: auto; padding: 0; accent-color: var(--accent); }
+/* The issue form's dependency field: the chosen issues as chips, an input, and the matches in a list over what is below it. */
+#f-issue-modal .modal-card { overflow-y: auto; }   /* with the field, the form is taller than the smallest window */
+.f-deps-chosen { display: flex; flex-wrap: wrap; gap: 6px; }
+.f-deps-chosen:empty { display: none; }
+.f-dep {
+  display: inline-flex; align-items: center; gap: 6px; max-width: 100%; padding: 3px 4px 3px 9px;
+  border: 1.5px solid var(--line); border-radius: 999px; background: var(--paper); font-size: 12.5px;
+}
+.f-dep .f-id, .f-dep-opt .f-id { flex: none; }
+.f-dep .t, .f-dep-opt .t { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.f-dep button { flex: none; display: grid; place-items: center; width: 18px; height: 18px; padding: 0; border: 0; border-radius: 50%; background: none; color: var(--muted); }
+.f-dep button:hover { background: var(--bg-active); color: var(--ink); }
+.f-dep button:focus-visible { outline: 2.5px solid var(--accent); outline-offset: 1px; }
+.f-dep button svg { width: 11px; height: 11px; }
+.f-deps-pick { position: relative; display: flex; flex-direction: column; }
+.f-deps-list {
+  position: absolute; left: 0; right: 0; top: calc(100% + 5px); z-index: 5; max-height: 196px; overflow-y: auto; padding: 5px;
+  border: 1.5px solid var(--line); border-radius: 12px; background: var(--panel); box-shadow: var(--shadow-lg);
+}
+.f-deps-list.up { top: auto; bottom: calc(100% + 5px); }
+.f-dep-opt { display: flex; align-items: baseline; gap: 8px; padding: 7px 10px; border-radius: 8px; font-size: 13px; cursor: pointer; }
+.f-dep-opt:hover { background: var(--bg-hover); }
+.f-dep-opt.active { background: var(--bg-active); }
+.f-deps-none { padding: 7px 10px; color: var(--muted); font-size: 12.5px; }
 .f-toggle { display: flex; align-items: flex-start; gap: 10px; cursor: pointer; font-size: 13px; }
 .f-toggle input { margin-top: 3px; accent-color: var(--accent); }
 .f-toggle b { display: block; font-weight: 650; }

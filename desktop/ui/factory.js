@@ -43,6 +43,8 @@
     sig: {},               // region -> last rendered JSON, to skip identical re-renders
     related: { for: null, list: [], candidates: null, suggested: [], error: "" },   // Configuration tab: the project's related repos
     issueKind: "task",
+    issueDeps: [],         // the issue form's dependency field: the open issues chosen, as { id, title }
+    depActive: 0,          // which row of that field's list of matches is highlighted
     trackerType: "github",
     live: null,            // { key, steps, at }: what the agent on the open item is doing right now
     planPick: null,        // { key, ids:Set }: proposed sub-tasks ticked for release
@@ -2342,6 +2344,12 @@
     $("#f-issue-name").value = draft?.title || "";
     $("#f-issue-body").value = draft?.body || typed;
     F.issueFromDescribe = !!draft || !!typed;
+    // The dependency field starts empty, or with what the draft names among the issues it offers.
+    const wanted = new Set(p.can_depend && Array.isArray(draft?.depends_on) ? draft.depends_on.map(String) : []);
+    F.issueDeps = depChoices().filter((c) => wanted.has(c.id));
+    $("#f-issue-deps").hidden = !p.can_depend;
+    $("#f-issue-deps-input").value = "";
+    renderDeps();
     const where = `${TRACKER_LABEL[p.tracker_type] || p.tracker_type} for ${p.id} (${repoShort(p.repo_url)})`;
     $("#f-issue-title").textContent = draft?.model_id ? "Check the draft" : "New issue";
     setTimeout(() => $("#f-issue-name").focus(), 0);
@@ -2349,6 +2357,90 @@
       ? `Drafted from your description by ${draft.model_id}. Edit anything, then file it to ${where}.`
       : `Written to ${where}. The factory reads it from there, so it's the same issue everywhere.`;
     openModal("#f-issue-modal");
+  }
+
+  // ---- The issue form's dependency field: the open issues the new one waits for.
+  /** The issues the field offers: what is on the board and neither finished nor cancelled, then the
+   *  backlog the board lists (none when the tracker lists no backlog). */
+  function depChoices() {
+    const seen = new Set();
+    const onBoard = (F.board?.items || []).filter((i) => !["DONE", "CANCELLED"].includes(i.status)).map((i) => ({ id: String(i.item_id), title: i.title || "" }));
+    const waiting = (F.backlog?.supported ? F.backlog.issues : []).map((i) => ({ id: String(i.id), title: i.title || "" }));
+    return [...onBoard, ...waiting].filter((c) => !seen.has(c.id) && seen.add(c.id));
+  }
+
+  /** The choices that match what is typed, a number or part of a title, without the ones already chosen.
+   *  An issue whose number is the one typed comes first, then numbers that start with it. */
+  function depMatches() {
+    const typed = $("#f-issue-deps-input").value.trim().toLowerCase();
+    const number = typed.replace(/^#/, "");
+    const chosen = new Set(F.issueDeps.map((d) => d.id));
+    const rank = (c) => {
+      const id = c.id.toLowerCase();
+      return id === number ? 0 : id.startsWith(number) ? 1 : id.includes(number) ? 2 : c.title.toLowerCase().includes(typed) ? 3 : -1;
+    };
+    return depChoices().filter((c) => !chosen.has(c.id)).map((c) => [rank(c), c]).filter(([r]) => r >= 0)
+      .sort((x, y) => x[0] - y[0]).map(([, c]) => c);
+  }
+
+  /** Draw the chosen issues as chips and, with `open`, the list of matches under the input. */
+  function renderDeps(open = false) {
+    $("#f-issue-deps-chosen").innerHTML = F.issueDeps.map((d) =>
+      `<span class="f-dep" role="listitem" data-dep="${esc(d.id)}"><span class="f-id">${esc(ref(d.id))}</span><span class="t">${esc(d.title || "(untitled)")}</span>`
+      + `<button type="button" data-dep-remove="${esc(d.id)}" aria-label="Remove ${esc(ref(d.id))}" title="Remove">${IC.close}</button></span>`).join("");
+    renderDepList(open);
+  }
+
+  /** The list of matches alone: the chips are left as they are, so that one being clicked is still there for the click. */
+  function renderDepList(open) {
+    const input = $("#f-issue-deps-input"), list = $("#f-issue-deps-list");
+    const matches = open ? depMatches() : [];
+    F.depActive = Math.max(0, Math.min(F.depActive, matches.length - 1));
+    list.innerHTML = matches.map((c, n) =>
+      `<div class="f-dep-opt${n === F.depActive ? " active" : ""}" role="option" id="f-dep-opt-${n}" aria-selected="${n === F.depActive}" data-dep-pick="${esc(c.id)}">`
+      + `<span class="f-id">${esc(ref(c.id))}</span><span class="t">${esc(c.title || "(untitled)")}</span></div>`).join("")
+      || `<div class="f-deps-none">${input.value.trim() ? "No open issue matches." : "No other open issues."}</div>`;
+    list.hidden = !open;
+    // Upward when the form has no room for it under the input and has room above.
+    const card = input.closest(".modal-card").getBoundingClientRect(), at = input.getBoundingClientRect(), need = list.offsetHeight + 12;
+    list.classList.toggle("up", open && card.bottom - at.bottom < need && at.top - card.top >= need);
+    input.setAttribute("aria-expanded", String(open));
+    if (matches.length) input.setAttribute("aria-activedescendant", `f-dep-opt-${F.depActive}`);
+    else input.removeAttribute("aria-activedescendant");
+    $(".f-dep-opt.active", list)?.scrollIntoView({ block: "nearest" });
+  }
+
+  function pickDep(id) {
+    const choice = depChoices().find((c) => c.id === id);
+    if (choice && !F.issueDeps.some((d) => d.id === id)) F.issueDeps.push(choice);
+    $("#f-issue-deps-input").value = "";
+    F.depActive = 0;
+    renderDeps();
+  }
+
+  function removeDep(id) {
+    F.issueDeps = F.issueDeps.filter((d) => d.id !== id);
+    renderDeps();
+  }
+
+  /** Keys in the field's input: the arrows move through the matches, Enter chooses one (and never files
+   *  the issue), Escape closes the list rather than the form, Backspace in an empty input takes the last chip off. */
+  function depKey(e) {
+    const input = e.target, list = $("#f-issue-deps-list");
+    const rows = list.hidden ? [] : $$("[data-dep-pick]", list);
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      if (rows.length) F.depActive = (F.depActive + (e.key === "ArrowDown" ? 1 : rows.length - 1)) % rows.length;
+      renderDepList(true);
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      if (rows[F.depActive]) pickDep(rows[F.depActive].dataset.depPick);
+    } else if (e.key === "Escape" && !list.hidden) {
+      e.stopPropagation();
+      renderDepList(false);
+    } else if (e.key === "Backspace" && !input.value && F.issueDeps.length) {
+      removeDep(F.issueDeps[F.issueDeps.length - 1].id);
+    }
   }
 
   /** The board's box: plain words in, an issue draft out, for the person to check and file. */
@@ -2398,13 +2490,23 @@
     button.disabled = true;
     try {
       const queue = $("#f-issue-queue").checked;
-      const made = await call("factory_create_issue", F.project, $("#f-issue-name").value, $("#f-issue-body").value, F.issueKind === "prd", queue);
+      const p = project();
+      const deps = p?.can_depend ? F.issueDeps.map((d) => d.id) : [];
+      const made = await call("factory_create_issue", F.project, $("#f-issue-name").value, $("#f-issue-body").value, F.issueKind === "prd", queue, deps);
       closeModals();
       if (F.issueFromDescribe) { F.describe[F.project] = ""; const box = $("#f-describe-input"); if (box) { box.value = ""; window.CA.autosize(box); } }
-      toast(queue ? `Filed ${ref(made.item_id)} and queued it` : `Filed ${ref(made.item_id)} in the backlog`, "success");
-      world?.spark($("#f-describe-go"), "ok", 24);
+      // An issue missing one of its links is filed but not handed over: say which link, and why. So is one
+      // the tracker would not label once its links were set.
+      const unlinked = made.unlinked || [];
+      const why = unlinked.length ? `it could not be set to depend on ${unlinked.map((u) => `${ref(u.id)} (${u.reason})`).join(", ")}`
+        : queue && made.queued === false ? `the “${p?.trigger_label}” label could not be added${made.refused ? ` (${made.refused})` : ""}` : "";
+      if (why) toast(`Filed ${ref(made.item_id)}, but it was not handed to the agents: ${why}.${p?.has_backlog ? " It is in the backlog." : ""}`, "error");
+      else {
+        toast(queue ? `Filed ${ref(made.item_id)} and queued it` : `Filed ${ref(made.item_id)} in the backlog`, "success");
+        world?.spark($("#f-describe-go"), "ok", 24);
+      }
       if (F.tab !== "board") setTab("board");
-      await Promise.all([loadBoard(), queue ? null : loadBacklog(true)]);
+      await Promise.all([loadBoard(), queue && !why ? null : loadBacklog(true)]);
       loadOverview();
     } catch { /* shown */ } finally { button.disabled = false; }
   }
@@ -2603,6 +2705,18 @@
     });
     $("#f-issue-kind").onclick = (e) => { const b = e.target.closest("[data-kind]"); if (b) setIssueKind(b.dataset.kind); };
     $("#f-issue-form").onsubmit = submitIssue;
+    const depInput = $("#f-issue-deps-input");
+    depInput.addEventListener("input", () => { F.depActive = 0; renderDepList(true); });
+    depInput.addEventListener("focus", () => renderDepList(true));
+    depInput.addEventListener("click", () => renderDepList(true));
+    depInput.addEventListener("blur", () => renderDepList(false));
+    depInput.addEventListener("keydown", depKey);
+    $("#f-issue-deps-list").addEventListener("mousedown", (e) => e.preventDefault());   // choosing with the mouse keeps the input focused
+    $("#f-issue-deps").addEventListener("click", (e) => {
+      const pick = e.target.closest("[data-dep-pick]"), remove = e.target.closest("[data-dep-remove]");
+      if (pick) pickDep(pick.dataset.depPick);
+      else if (remove) removeDep(remove.dataset.depRemove);
+    });
     $("#f-issue-body").addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) submitIssue(e); });
     $("#f-fix-form").onsubmit = submitFix;
     $("#f-fix-text").addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) submitFix(e); });

@@ -360,8 +360,12 @@ when that is an issue the factory isn't working on, once it is closed. It can
 be an issue in another repository, Jira project or Linear team. A link added
 or removed takes effect on the next sync, for an issue no agent has started.
 
-A line in the description no longer does anything, on any tracker. Set the
-dependency with the tracker's own control: on GitHub, **Mark as blocked by**
+A line in the description no longer does anything, on any tracker. When
+filing an issue from the app, set the dependency with the form's
+**Depends on** field (see
+[Describing work in your own words](#describing-work-in-your-own-words)),
+which sets the tracker's link. On an issue that already exists, set it with
+the tracker's own control: on GitHub, **Mark as blocked by**
 under an issue's Relationships; in Jira, a link of the "is blocked by" kind;
 in Linear, the **Blocked by** relation. Issues that were waiting because of
 such a line when this changed were linked in the tracker once, the first time
@@ -447,6 +451,15 @@ agents**; turn "Hand to agents now" off to save it to the Backlog column
 instead. If the model can't be reached the form opens with your words as the
 description, and **Write it myself** opens the same form without a draft. The Assistant chat can file issues the same way, and always asks
 before it does.
+Under its description the form has a **Depends on** field, on a tracker whose
+dependency links the factory can set (GitHub, Jira, Linear). Type a number or
+part of a title to choose the issues the new one waits for, among the
+project's open issues on the board and in the Backlog; each one chosen is
+shown as a chip that can be removed. They are set as dependency links in the
+tracker when the issue is filed, and the description is filed as written. If
+a link can't be set, the issue is still filed but it is not handed to the
+agents, and the app says which one failed and why. To change the dependencies
+of an issue that is already filed, use the tracker.
 
 ### Asking about the code
 

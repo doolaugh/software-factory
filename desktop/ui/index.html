@@ -387,6 +387,16 @@
         <textarea id="f-issue-body" rows="7" placeholder="What should change, and how will you know it works?"></textarea>
         <small id="f-issue-hint"></small>
       </label>
+      <div class="field f-deps" id="f-issue-deps" hidden>
+        <span id="f-issue-deps-label">Depends on</span>
+        <div class="f-deps-chosen" id="f-issue-deps-chosen" role="list" aria-labelledby="f-issue-deps-label"></div>
+        <div class="f-deps-pick">
+          <input id="f-issue-deps-input" role="combobox" aria-labelledby="f-issue-deps-label" aria-autocomplete="list"
+                 aria-expanded="false" aria-controls="f-issue-deps-list" placeholder="Type a number or part of a title">
+          <div class="f-deps-list" id="f-issue-deps-list" role="listbox" aria-labelledby="f-issue-deps-label" hidden></div>
+        </div>
+        <small>Open issues this one waits for. To change them after filing, use the tracker.</small>
+      </div>
       <label class="f-toggle"><input type="checkbox" id="f-issue-queue" checked><div><b>Hand to agents now</b><span id="f-issue-queue-text"></span></div></label>
       <div class="modal-actions">
         <span class="spacer"></span>
