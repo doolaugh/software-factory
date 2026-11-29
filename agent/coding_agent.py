@@ -2,6 +2,7 @@ from botocore.config import Config
 from strands import Agent
 from strands.agent.conversation_manager import SlidingWindowConversationManager
 from strands.models import BedrockModel
+from strands.models.model import CacheConfig
 
 from .tools.files import edit_file, list_dir, read_file, write_file
 from .tools.github import open_pull_request
@@ -115,6 +116,7 @@ def bedrock_model(model_id: str, level: int = 0) -> BedrockModel:
     fields = LIVE_STREAM_FIELDS[level]
     timeout = MODEL_READ_TIMEOUT_SECONDS if fields else QUIET_READ_TIMEOUT_SECONDS
     model = BedrockModel(model_id=model_id, boto_client_config=Config(read_timeout=timeout, connect_timeout=10),
+                         cache_config=CacheConfig(strategy="auto"),
                          **({"additional_request_fields": fields} if fields else {}))
     if not model.get_config().get("max_tokens"):
         model.update_config(max_tokens=FALLBACK_MAX_TOKENS)
@@ -186,4 +188,4 @@ def build_agent(model_id: str, tools: list | None = None, system_prompt: str | N
     model = bedrock_model(model_id)
     extra = {"callback_handler": None} if quiet else {}
     return Agent(model=model, system_prompt=system_prompt or SYSTEM_PROMPT, tools=tools or DEFAULT_TOOLS,
-                 conversation_manager=ThinkingSafeWindow(), **extra)
+                 conversation_manager=ThinkingSafeWindow(pin_first=1), **extra)

@@ -25,6 +25,8 @@ class ScriptedAgent:
     """Plays the model: each turn runs the next scripted step (which edits
     and commits like the real agent would), then 'says' something."""
 
+    usage = {"inputTokens": 1000, "outputTokens": 200}        # what each model call reports
+
     def __init__(self, steps):
         self.steps, self.prompts = list(steps), []
 
@@ -33,7 +35,7 @@ class ScriptedAgent:
         step = self.steps.pop(0) if self.steps else None
         reply = (step() if step else None) or "done"
         yield {"event": {"contentBlockDelta": {"delta": {"text": reply}}}}
-        yield {"event": {"metadata": {"usage": {"inputTokens": 1000, "outputTokens": 200}}}}
+        yield {"event": {"metadata": {"usage": dict(self.usage)}}}
 
 
 @pytest.fixture
@@ -526,6 +528,128 @@ def test_trimming_the_conversation_also_drops_the_thinking_bound_to_it():
     assert [m["content"] for m in long.messages if m["role"] == "assistant"] == [[{"text": f"did {n}"}] for n in (2, 3, 4)]
 
     assert isinstance(build_agent("us.anthropic.claude-sonnet-5", quiet=True).conversation_manager, ThinkingSafeWindow)
+
+    # With the first message pinned it is kept, and the thinking left behind the cut still goes.
+    pinned = SimpleNamespace(messages=conversation(5))
+    window = ThinkingSafeWindow(window_size=6, pin_first=1)
+    window.apply_management(pinned)
+    assert [m["content"] for m in pinned.messages if m["role"] == "user"] == [[{"text": f"step {n}"}] for n in (0, 2, 3, 4)]
+    assert [m["content"] for m in pinned.messages if m["role"] == "assistant"] == [[{"text": f"did {n}"}] for n in (2, 3, 4)]
+    assert not has_thinking(pinned.messages)
+    # Nothing cut, nothing stripped: a conversation that fits replays its thinking as it was.
+    fits = SimpleNamespace(messages=conversation(3))
+    window.apply_management(fits)
+    assert len(fits.messages) == 6 and has_thinking(fits.messages)
+    # An overflow shortens old tool results in place, which changes what the thinking was signed against.
+    overflow = SimpleNamespace(messages=conversation(2))
+    overflow.messages[2]["content"] = [{"toolResult": {"toolUseId": "t", "status": "success", "content": [{"text": "x" * 5000}]}}]
+    ThinkingSafeWindow(pin_first=1).reduce_context(overflow, RuntimeError("the context is too long"))
+    assert overflow.messages[0]["content"] == [{"text": "step 0"}] and not has_thinking(overflow.messages)
+
+
+def _answer(messages, prompt, calls):
+    """Append one prompt and the agent's answer to it, shaped like a coding run: `calls` tool calls, each
+    with its thinking and its result, then the reply."""
+    def thinking(n):
+        return {"reasoningContent": {"reasoningText": {"text": f"plan {n}", "signature": f"sig{n}"}}}
+
+    turn = sum(1 for m in messages if "text" in m["content"][0] and m["role"] == "user")
+    messages.append({"role": "user", "content": [{"text": prompt}]})
+    for n in range(calls):
+        call = f"tool-{turn}-{n}"
+        messages.append({"role": "assistant", "content": [thinking(n), {"toolUse": {"toolUseId": call, "name": "shell", "input": {"command": "ls"}}}]})
+        messages.append({"role": "user", "content": [{"toolResult": {"toolUseId": call, "status": "success", "content": [{"text": "calc.py"}]}}]})
+    messages.append({"role": "assistant", "content": [thinking(calls), {"text": f"answered: {prompt}"}]})
+
+
+def test_the_issue_stays_in_the_conversation_through_every_trim():
+    """A coding run's first answer is longer than the window, so the first message (the issue and its code
+    context) was cut before the fix rounds, the review rounds and the pull request description."""
+    from agent.coding_agent import build_agent
+
+    agent = build_agent("us.anthropic.claude-fable-5-2", quiet=True)
+    window = agent.conversation_manager.window_size
+    issue = [{"text": "Resolve this issue.\n<issue>add() returns the wrong result</issue>"}]
+    starts = []
+    for prompt, calls in ((issue[0]["text"], 30), ("The checks failed. Fix round 1 of 5.", 12), ("The reviewer found a problem.", 25)):
+        _answer(agent.messages, prompt, calls)
+        assert len(agent.messages) > window                             # 62 messages, then 66 and 79
+        agent.conversation_manager.apply_management(agent)             # what the library does when a prompt is answered
+        assert agent.messages[0]["role"] == "user" and agent.messages[0]["content"] == issue
+        assert len(agent.messages) <= window + 1 and agent.messages[-1]["content"] == [{"text": f"answered: {prompt}"}]
+        assert not any("reasoningContent" in block for m in agent.messages for block in m["content"])
+        # What is left is still a conversation the model takes: every tool result follows its call.
+        for index, message in enumerate(agent.messages):
+            for block in message["content"]:
+                if "toolResult" in block:
+                    asked = [b["toolUse"]["toolUseId"] for b in agent.messages[index - 1]["content"] if "toolUse" in b]
+                    assert block["toolResult"]["toolUseId"] in asked
+        starts.append((agent.messages[1]["role"], next(iter(agent.messages[1]["content"][0]))))
+    # When the cut falls inside an answer, the issue is followed by a tool call. When the whole answer fits, it
+    # is followed by that answer's prompt: two user messages in a row, which Bedrock takes.
+    assert starts == [("assistant", "toolUse"), ("user", "text"), ("assistant", "toolUse")]
+
+
+def test_a_pinned_message_is_sent_to_bedrock_without_the_mark_that_pins_it():
+    """The library pins a message by writing `metadata` on it. Bedrock rejects a message with any key but
+    `role` and `content`, so the mark must not reach the request."""
+    from botocore.validate import ParamValidator
+
+    from agent.coding_agent import build_agent
+
+    agent = build_agent("us.anthropic.claude-fable-5-2", quiet=True)
+    _answer(agent.messages, "Resolve this issue.", 30)
+    agent.conversation_manager.apply_management(agent)
+    _answer(agent.messages, "The checks failed.", 2)
+    assert agent.messages[0]["metadata"] == {"custom": {"pinned": True}}       # how the library keeps it through later trims
+
+    request = agent.model.format_request(agent.messages, agent.tool_registry.get_all_tool_specs(), [{"text": agent.system_prompt}])
+    assert len(request["messages"]) == len(agent.messages) and request["messages"][0]["content"][0] == {"text": "Resolve this issue."}
+    assert all(set(message) == {"role", "content"} for message in request["messages"])
+    # The whole request against the API's own definition of it, which is what refuses an unknown key.
+    converse_stream = agent.model.client.meta.service_model.operation_model("ConverseStream").input_shape
+    assert ParamValidator().validate(request, converse_stream).generate_report() == ""
+    unformatted = {**request, "messages": agent.messages}
+    assert 'Unknown parameter in messages[0]: "metadata"' in ParamValidator().validate(unformatted, converse_stream).generate_report()
+
+
+def test_every_agent_caches_its_prompt_and_keeps_doing_so_when_asked_to_stream_less(monkeypatch):
+    """Without caching every model call paid full price for the whole conversation."""
+    from types import SimpleNamespace
+
+    from strands.models.model import CacheConfig
+
+    from agent import coding_agent
+
+    def cached(model):
+        return model.get_config().get("cache_config") == CacheConfig(strategy="auto")
+
+    assert cached(coding_agent.bedrock_model("us.anthropic.claude-fable-5-2"))
+    assert cached(coding_agent.bedrock_model("some.other-model", 2))
+    agent = coding_agent.build_agent("us.anthropic.claude-fable-5-2", quiet=True)
+    assert cached(agent.model)
+
+    # The request marks where the cached prefix ends: after the system prompt (which the tool definitions
+    # come before) and at the end of the conversation so far.
+    agent.messages.append({"role": "user", "content": [{"text": "Resolve this issue."}]})
+    request = agent.model.format_request(agent.messages, agent.tool_registry.get_all_tool_specs(), [{"text": agent.system_prompt}])
+    point = {"cachePoint": {"type": "default"}}
+    assert request["system"][-1] == point and request["messages"][-1]["content"][-1] == point
+    assert request["additionalModelRequestFields"] == coding_agent.LIVE_STREAM_FIELDS[0]
+    # A model that takes no cache points is sent none.
+    other = coding_agent.bedrock_model("meta.llama3-70b-instruct-v1:0", 2)
+    plain = other.format_request(agent.messages, None, [{"text": "Be brief."}])
+    assert "cachePoint" not in str(plain)
+
+    # A model that refused what it was asked to stream is replaced: the new one caches too.
+    refusal = RuntimeError("An error occurred (ValidationException) when calling the ConverseStream operation: "
+                           "thinking.type: adaptive thinking is not supported on this model")
+    picky = SimpleNamespace(model=coding_agent.bedrock_model("anthropic.claude-old"), messages=[])
+    for level in (1, 2):
+        before = picky.model
+        assert coding_agent._ask_for_less(picky, refusal, [])
+        assert picky.model is not before and cached(picky.model)
+        assert picky.model.get_config().get("additional_request_fields") == coding_agent.LIVE_STREAM_FIELDS[level]
 
 
 def test_every_model_gets_an_output_limit_and_a_cut_off_response_does_not_fail_the_run(monkeypatch):

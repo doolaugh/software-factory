@@ -14,6 +14,7 @@ import json
 from strands import Agent
 
 from .coding_agent import bedrock_model, invoke
+from .events import count_usage, new_usage
 from .tools.factory import get_code_context
 from .tools.files import list_dir, read_file
 
@@ -82,4 +83,6 @@ async def review(model_id: str, title: str, body: str, diff: str) -> tuple[dict,
     result = await invoke(reviewer,
         f"<issue>\n{title}\n\n{body}\n</issue>\n\n<diff>\n{clipped}\n</diff>\n\nReview this change.")
     usage = getattr(getattr(result, "metrics", None), "accumulated_usage", None) or {}
-    return parse_verdict(str(result)), {"input_tokens": usage.get("inputTokens", 0), "output_tokens": usage.get("outputTokens", 0)}
+    counted = new_usage()
+    count_usage(counted, usage)         # cached tokens are counted as they are for the coding agent
+    return parse_verdict(str(result)), counted

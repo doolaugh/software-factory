@@ -19,6 +19,34 @@ def cap(value):
     return value
 
 
+def new_usage() -> dict:
+    """An empty token count. `input_tokens` is all input, cached or not; the cache counts say how much
+    of it was read from the prompt cache and how much was written to it."""
+    return {"input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0}
+
+
+def total_tokens(usage: dict) -> int:
+    """The tokens a count holds: what budgets and spend are measured in. The cache counts are part of
+    `input_tokens` already, so summing every value would count cached tokens twice."""
+    return usage.get("input_tokens", 0) + usage.get("output_tokens", 0)
+
+
+def count_usage(usage: dict, reported: dict) -> None:
+    """Add what the model reported (one call's usage, or a sum of calls) to a token count.
+
+    With prompt caching on, Bedrock leaves cached tokens out of `inputTokens` and reports them in
+    `cacheReadInputTokens` and `cacheWriteInputTokens`, both absent when caching is off. A provider
+    that counts them inside `inputTokens` shows it by `totalTokens` being input plus output alone
+    (the rule in the docstring of strands.types.event_loop.Usage); its input is taken as it is."""
+    fresh, output = reported.get("inputTokens") or 0, reported.get("outputTokens") or 0
+    read, write = reported.get("cacheReadInputTokens") or 0, reported.get("cacheWriteInputTokens") or 0
+    included = reported.get("totalTokens") == fresh + output
+    usage["input_tokens"] = usage.get("input_tokens", 0) + (fresh if included else fresh + read + write)
+    usage["output_tokens"] = usage.get("output_tokens", 0) + output
+    usage["cache_read_tokens"] = usage.get("cache_read_tokens", 0) + read
+    usage["cache_write_tokens"] = usage.get("cache_write_tokens", 0) + write
+
+
 def client_events(event: dict, usage: dict):
     """Translate one Strands stream event into zero or more client events."""
     model_event = event.get("event")
@@ -28,8 +56,7 @@ def client_events(event: dict, usage: dict):
             yield {"type": "text", "text": text}
         tokens = model_event.get("metadata", {}).get("usage")
         if tokens:
-            usage["input_tokens"] += tokens.get("inputTokens", 0)
-            usage["output_tokens"] += tokens.get("outputTokens", 0)
+            count_usage(usage, tokens)
         return
 
     message = event.get("message")
