@@ -35,7 +35,7 @@ from cli import sessions
 from desktop import browser
 from desktop.factory_api import _LIMITS
 from desktop.setup_api import _aws_message, list_claude_models, model_for_region, tool_path
-from factory import secrets, store
+from factory import secrets, store, trackers
 from factory.config import project_setting
 
 WORKSPACES = sessions.STATE_DIR / "workspaces"
@@ -186,11 +186,19 @@ TOOLS = [
                                                           "The person can choose otherwise when they confirm."}}),
 ]
 
-DRAFT_TOOL = _tool("draft_issue", "The issue to file for this request.", {
+# What every drafted issue has. A single draft adds depends_on; the drafts made from a conversation do not yet.
+_DRAFT_FIELDS = {
     "title": {"type": "string", "description": "Short and imperative, at most 80 characters."},
     "body": {"type": "string", "description": "Markdown: what should change and why, then acceptance criteria as a short list."},
     "kind": {"type": "string", "enum": ["task", "prd"],
              "description": "task: one agent, one pull request. prd: a feature that needs several pull requests and is planned into sub-tasks first."},
+}
+
+DRAFT_TOOL = _tool("draft_issue", "The issue to file for this request.", {
+    **_DRAFT_FIELDS,
+    "depends_on": {"type": "array", "items": {"type": "string"},
+                   "description": "Ids, taken from the list of this project's open issues, of the ones that must be done "
+                                  "before work on this issue starts. Usually empty."},
 }, ["title", "body", "kind"])
 
 DRAFT_SYSTEM = """You turn a person's description of work into an issue for autonomous coding agents in the \
@@ -198,15 +206,21 @@ project "{project}" ({repo}). The agent that picks the issue up sees only the is
 it self-contained: keep every concrete detail the person gave, state what should change and how to tell it \
 works, and do not invent requirements they did not ask for. Do not ask questions; where something is \
 unspecified, leave the choice to the agent. Choose "task" unless the work clearly needs several pull requests.
+What the issue must wait for is a field, depends_on, and not part of the body. Never write a dependency into \
+the body: leave lines such as "Depends on #12" out of it, where nothing reads them. depends_on takes only ids \
+from the list of this project's open issues below, and only of issues that must be done before work on this one \
+can start. Most issues wait for nothing, and then depends_on is empty, as it is when no list is given below. The \
+person sees what you propose and can change it before the issue is filed.
 {context}"""
 
 
 MAX_DRAFTS = 8                 # issues one conversation is turned into at a time
 MAX_TRANSCRIPT_CHARS = 80_000  # how much of the conversation the drafting call reads (the most recent part)
+MAX_FILED = 40                 # open issues a drafting call is shown, the board's before the backlog's
 
 DRAFTS_TOOL = _tool("draft_issues", "The issues to file from this conversation.", {
     "issues": {"type": "array", "maxItems": MAX_DRAFTS, "items": {
-        "type": "object", "properties": DRAFT_TOOL["toolSpec"]["inputSchema"]["json"]["properties"], "required": ["title", "body", "kind"]}},
+        "type": "object", "properties": dict(_DRAFT_FIELDS), "required": ["title", "body", "kind"]}},
 }, ["issues"])
 
 DRAFTS_SYSTEM = """You read a conversation between a person and their assistant about the project "{project}" \
@@ -666,7 +680,7 @@ class AssistantApi:
             raise ValueError("Describe what you want done first.")
         project = self._assistant_project(project_id)
         workspace = self._assistant_workspace(project_id)
-        context = self._assistant_filed(project_id)
+        context, open_ids = self._assistant_filed(project_id)
         if (workspace / ".git").exists():
             try:
                 context.append("Files in the repository:\n" + _clip(self._tool_list_files(None, project, workspace, {}, None), 4000))
@@ -684,17 +698,38 @@ class AssistantApi:
         title = " ".join(str(draft.get("title", "")).split())[:120]
         if not title:
             raise RuntimeError("The model didn't return a draft.")
+        # Only what the form can offer is kept: open issues of this project, on a tracker that can link them.
+        wanted = draft.get("depends_on") or []
+        named = (str(d).strip().lstrip("#").strip() for d in (wanted if isinstance(wanted, (list, tuple)) else []))
+        depends_on = [d for d in dict.fromkeys(named) if d in open_ids] if self._assistant_can_depend(project) else []
         return {"title": title, "body": str(draft.get("body", "")).strip(), "kind": "prd" if draft.get("kind") == "prd" else "task",
-                "model_id": self._assistant_model()}
+                "depends_on": depends_on, "model_id": self._assistant_model()}
 
-    def _assistant_filed(self, project_id: str) -> list[str]:
-        """Context for a drafting call: the work already on the board, so it isn't filed twice."""
+    @staticmethod
+    def _assistant_can_depend(project: dict) -> bool:
+        """Can the project's tracker record what an issue waits for? Read off the adapter's class, as the board does."""
+        kind = (project.get("tracker") or {}).get("type", "github")
+        return bool(getattr(trackers.TRACKERS.get(kind), "can_depend", False))
+
+    def _assistant_filed(self, project_id: str) -> tuple[list[str], set[str]]:
+        """Context for a drafting call: the project's open issues with their ids, so that none is filed twice and
+        a draft can name the ones it waits for. Open is an item on the board that is not finished or cancelled,
+        or a backlog issue, where the backlog can be listed. Best effort: what cannot be read is left out.
+        Returns the context (at most MAX_FILED issues are shown) and the ids of every open issue found."""
+        found: dict[str, str] = {}
         try:
-            open_items = [f"- {i['title']}" for i in self.factory_board(project_id)["items"]
-                          if i["status"] not in ("DONE", "CANCELLED") and i.get("title")][:30]
+            for item in self.factory_board(project_id)["items"]:
+                if item.get("status") not in (store.DONE, store.CANCELLED):
+                    found.setdefault(str(item["item_id"]), item.get("title") or "")
         except Exception:  # noqa: BLE001 - context is a nicety
-            return []
-        return ["Work already filed (do not duplicate it):\n" + "\n".join(open_items)] if open_items else []
+            pass
+        try:
+            for issue in self.factory_backlog(project_id).get("issues") or []:
+                found.setdefault(str(issue["id"]), issue.get("title") or "")
+        except Exception:  # noqa: BLE001 - no backlog to list here, or the tracker did not answer
+            pass
+        shown = [f"- {_ref(issue_id)} {' '.join(title.split())[:120] or '(untitled)'}" for issue_id, title in list(found.items())[:MAX_FILED]]
+        return (["Open issues of this project, each with its id (do not duplicate them):\n" + "\n".join(shown)] if shown else []), set(found)
 
     @staticmethod
     def _assistant_transcript(chat: Chat) -> str:
@@ -725,7 +760,7 @@ class AssistantApi:
         if "Person: " not in transcript:
             raise ValueError("There's no conversation to draw on yet. Talk through what you want first.")
         system = DRAFTS_SYSTEM.format(project=project_id, repo=project.get("repo_url", ""), limit=MAX_DRAFTS,
-                                      context="\n\n".join(self._assistant_filed(project_id)))
+                                      context="\n\n".join(self._assistant_filed(project_id)[0]))
         ask = "The conversation:\n\n" + _clip(transcript, MAX_TRANSCRIPT_CHARS, tail=True) + "\n\nDraft the issues."
         try:
             drafted = self._assistant_complete(self._assistant_model(), system, [{"role": "user", "content": [{"text": ask}]}],

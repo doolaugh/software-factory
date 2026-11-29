@@ -450,8 +450,11 @@ both. The factory's token needs push access to it (checked when you save).
 The box above a project's board takes a plain description ("let me pause the
 game with P"). The assistant model turns it into an issue draft, with a title,
 a description with acceptance criteria, and a choice of task or PRD, and
-shows it for you to check. Nothing is filed until you press **Hand to
-agents**; turn "Hand to agents now" off to save it to the Backlog column
+shows it for you to check. The draft can also propose dependencies: open
+issues of the project that the new one should wait for. They are already
+chosen in the form's **Depends on** field (described below), where you can
+keep, change or remove them before filing. Nothing is filed until you press
+**Hand to agents**; turn "Hand to agents now" off to save it to the Backlog column
 instead. If the model can't be reached the form opens with your words as the
 description, and **Write it myself** opens the same form without a draft. The Assistant chat can file issues the same way, and always asks
 before it does.

@@ -332,9 +332,9 @@ def test_drafting_an_issue_from_a_description(origin):
     api._assistant_complete = complete
     draft = api.assistant_draft_issue("demo", " let me pause the game ")
     assert draft == {"title": "Add a pause button", "body": "Pause with P.\n\n- [ ] P toggles pause", "kind": "task",
-                     "model_id": "us.anthropic.claude-sonnet-5"}
+                     "depends_on": [], "model_id": "us.anthropic.claude-sonnet-5"}
     assert seen["text"] == "let me pause the game" and seen["tool"] == "draft_issue"
-    assert "- Tetris" in seen["system"]                       # what's already filed, so it isn't duplicated
+    assert "- #1 Tetris" in seen["system"]                    # what's already filed, with its id, so it isn't duplicated
     with pytest.raises(ValueError):
         api.assistant_draft_issue("demo", "  ")
     api._assistant_complete = lambda *a: {"title": "", "body": "x", "kind": "prd"}
@@ -753,6 +753,115 @@ def test_the_model_is_told_that_dependencies_are_a_field_and_not_body_text(origi
     system = api.sent[0][1]
     assert "give their ids in depends_on" in system and "Never write a dependency into the body" in system
     assert "is a field, depends_on, and not part of the body" in system
+
+
+class Drafting(Linking):
+    """Linking's project, whose backlog can be listed: issue 8, and item 2 once more, which is on the board already.
+    The model's answer to a drafting call is `answer`, and `asked` is the system prompt it was sent."""
+
+    def __init__(self, repo_url, answer):
+        super().__init__(repo_url, [])
+        self.answer, self.asked, self.backlog = answer, "", {"supported": True, "issues": [
+            {"id": "8", "title": "Write a\nchangelog"}, {"id": "2", "title": "Add a pause button"}]}
+
+    def factory_backlog(self, project_id):
+        if isinstance(self.backlog, Exception):
+            raise self.backlog
+        return self.backlog
+
+    def _assistant_complete(self, model_id, system, messages, tools, tool_name, max_tokens=2000):
+        self.asked = system
+        return self.answer
+
+
+def issues_listed(system):
+    """The open issues a drafting prompt lists, one line each."""
+    return [line for line in system.splitlines() if line.startswith("- ")]
+
+
+def test_a_draft_proposes_dependencies_and_keeps_only_the_open_issues_of_the_project(origin):
+    api = Drafting(origin, {"title": "Pause on blur", "body": "Pause when the window loses focus.", "kind": "task",
+                            "depends_on": ["2", "999"]})
+    draft = api.assistant_draft_issue("demo", "pause when the window loses focus, once the pause button is in")
+    assert draft == {"title": "Pause on blur", "body": "Pause when the window loses focus.", "kind": "task",
+                     "depends_on": ["2"], "model_id": "us.anthropic.claude-sonnet-5"}
+
+    # The prompt lists the open issues with their ids: the board's items that are not finished or cancelled, then the backlog.
+    assert "Open issues of this project, each with its id" in api.asked
+    assert issues_listed(api.asked) == ["- #1 Tetris", "- #5 Sound", "- #6 High scores", "- #2 Add a pause button", "- #8 Write a changelog"]
+
+    # A backlog issue can be waited for too. Ids are read as people and models write them, and each is kept once.
+    api.answer = {**api.answer, "depends_on": ["#8", 2, " 2 ", "3", "4", "", None]}
+    assert api.assistant_draft_issue("demo", "pause on blur")["depends_on"] == ["8", "2"]
+    # A done item (3) and a cancelled one (4) are not open, and an answer that is not a list names nothing.
+    for nothing in (["3", "4"], [], None, "2", {"2": True}):
+        api.answer = {**api.answer, "depends_on": nothing}
+        assert api.assistant_draft_issue("demo", "pause on blur")["depends_on"] == []
+    del api.answer["depends_on"]
+    assert api.assistant_draft_issue("demo", "pause on blur")["depends_on"] == []
+
+
+def test_a_draft_proposes_no_dependencies_where_the_tracker_cannot_record_them(origin, monkeypatch):
+    api = Drafting(origin, {"title": "Pause on blur", "body": "Pause.", "kind": "task", "depends_on": ["2", "8"]})
+    assert api.assistant_draft_issue("demo", "pause on blur")["depends_on"] == ["2", "8"]
+    with monkeypatch.context() as patch:
+        patch.setattr(assistant_api.trackers.TRACKERS["github"], "can_depend", False)
+        assert api.assistant_draft_issue("demo", "pause on blur")["depends_on"] == []
+        assert "- #2 Add a pause button" in api.asked            # still listed, so that it is not filed twice
+    # A tracker of a kind the factory has no adapter for cannot record them either.
+    api.project["tracker"] = {"type": "trello"}
+    assert api.assistant_draft_issue("demo", "pause on blur")["depends_on"] == []
+    api.project["tracker"] = {"type": "jira"}
+    assert api.assistant_draft_issue("demo", "pause on blur")["depends_on"] == ["2", "8"]
+
+
+def test_the_list_of_open_issues_is_best_effort_and_has_a_cap(origin):
+    api = Drafting(origin, {"title": "Pause on blur", "body": "Pause.", "kind": "task", "depends_on": ["2", "8"]})
+    # A backlog that cannot be listed, or a tracker that does not answer: the board alone.
+    for backlog in ({"supported": False, "issues": []}, {"supported": True, "error": "GitHub said no", "issues": []},
+                    RuntimeError("the tracker is down")):
+        api.backlog = backlog
+        assert api.assistant_draft_issue("demo", "pause on blur")["depends_on"] == ["2"]
+        assert issues_listed(api.asked) == ["- #1 Tetris", "- #5 Sound", "- #6 High scores", "- #2 Add a pause button"]
+    # No board: nothing is listed, nothing is proposed, and the draft is still made.
+    api.factory_board = lambda project_id: 1 / 0
+    draft = api.assistant_draft_issue("demo", "pause on blur")
+    assert (draft["title"], draft["depends_on"]) == ("Pause on blur", []) and issues_listed(api.asked) == []
+    assert "Open issues of this project" not in api.asked
+
+    # A long board is cut, the backlog after it: the prompt stays short.
+    del api.factory_board
+    api.items = {str(n): {"item_id": str(n), "title": f"Item {n}", "status": "READY"} for n in range(100, 100 + assistant_api.MAX_FILED - 1)}
+    api.backlog = {"supported": True, "issues": [{"id": "8", "title": "Write a changelog"}, {"id": "9", "title": "Old idea"}]}
+    api.assistant_draft_issue("demo", "pause on blur")
+    listed = issues_listed(api.asked)
+    assert len(listed) == assistant_api.MAX_FILED and listed[0] == "- #100 Item 100" and listed[-1] == "- #8 Write a changelog"
+
+
+def test_the_drafting_model_is_told_that_dependencies_are_a_field_and_not_body_text(origin):
+    schema = assistant_api.DRAFT_TOOL["toolSpec"]["inputSchema"]["json"]
+    assert schema["properties"]["depends_on"]["type"] == "array" and schema["properties"]["depends_on"]["items"] == {"type": "string"}
+    assert "Usually empty" in schema["properties"]["depends_on"]["description"] and schema["required"] == ["title", "body", "kind"]
+    assert "is a field, depends_on, and not part of the body" in assistant_api.DRAFT_SYSTEM
+    assert "Never write a dependency into the body" in assistant_api.DRAFT_SYSTEM
+    assert "only ids from the list of this project's open issues" in assistant_api.DRAFT_SYSTEM
+    api = Drafting(origin, {"title": "Pause on blur", "body": "Pause.", "kind": "task"})
+    api.assistant_draft_issue("demo", "pause on blur")
+    assert "Never write a dependency into the body" in api.asked and api.asked.index("depends_on") < api.asked.index("- #1 Tetris")
+
+
+def test_the_drafts_made_from_a_conversation_propose_no_dependencies_yet(origin):
+    items = assistant_api.DRAFTS_TOOL["toolSpec"]["inputSchema"]["json"]["properties"]["issues"]["items"]
+    assert sorted(items["properties"]) == ["body", "kind", "title"] and items["required"] == ["title", "body", "kind"]
+    assert "depends_on" not in assistant_api.DRAFTS_SYSTEM
+    api = Drafting(origin, {"issues": [{"title": "Pause on blur", "body": "Pause.", "kind": "task", "depends_on": ["2"]}]})
+    api.script = [[{"text": "Pausing on blur makes sense."}]]
+    api.assistant_send("demo", "pause when the window loses focus")
+    finish(api)
+    drafted = api.assistant_draft_issues("demo")
+    assert drafted == {"issues": [{"title": "Pause on blur", "body": "Pause.", "kind": "task"}], "model_id": "us.anthropic.claude-sonnet-5"}
+    # Its prompt lists the same open issues, now with their ids, and says nothing of dependencies.
+    assert "- #2 Add a pause button" in api.asked and "- #8 Write a changelog" in api.asked and "depends_on" not in api.asked
 
 
 class SlowBedrock:
