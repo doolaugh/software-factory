@@ -859,7 +859,8 @@ async def _plan(run: Run) -> None:
             unlinked[sub_task] = held[sub_task]
         else:
             run.note("label_failed", f"sub-task {tracker.ref(sub_task)} is linked to the issues it waits for, but the tracker "
-                     f"refused its label: {filed.refused}. It is filed with no label, so no agent starts it", sub_task=sub_task)
+                     f"refused its label: {filed.refused}. It is filed with no label, so no agent starts it until the plan "
+                     "is released or it is labelled in the tracker", sub_task=sub_task)
 
     def checkpoint(done: dict) -> None:
         run.save(plan_issues=dict(done), **({"plan_unlinked": dict(unlinked)} if unlinked else {}))

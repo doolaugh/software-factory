@@ -203,8 +203,87 @@ def test_a_prd_is_planned_into_dependent_sub_issues(sandbox):
     docs = sandbox.tracker.issues[created["docs"]]
     assert docs.title == "Document subtract()" and f"Depends on #{created['impl']}" in docs.body and "Part of #9" in docs.body
     assert docs.labels == [board.PROPOSED]
+    # The dependency is a link in the tracker, set before the label that leads to the agents.
+    assert sandbox.tracker.links == {created["docs"]: [created["impl"]]}
+    assert [entry for entry in sandbox.tracker.log if entry[1] == created["docs"]] == [
+        ("create", created["docs"]), ("link", created["docs"], created["impl"]), ("label", created["docs"], board.PROPOSED)]
+    assert "plan_unlinked" not in item
     assert "calc.py" in sandbox.agent.prompts[0]                    # the planner saw the repo's code context
     assert "/factory approve" in sandbox.tracker.comments[-1][1] and sandbox.branches() == ["main"]
+    assert "Not handed over" not in sandbox.tracker.comments[-1][1]
+
+
+SUBTRACTION = [
+    {"key": "impl", "title": "Add subtract()", "description": "In calc.py.", "acceptance_criteria": ["subtract(5, 3) == 2"]},
+    {"key": "docs", "title": "Document subtract()", "description": "README.", "acceptance_criteria": ["README mentions it"],
+     "depends_on": ["impl"]},
+    {"key": "cli", "title": "A subtract command", "description": "cli.py.", "acceptance_criteria": ["`calc sub 5 3` prints 2"],
+     "depends_on": ["impl"]},
+]
+
+
+def test_a_sub_task_that_could_not_be_linked_is_recorded_on_the_prd_and_is_not_released(sandbox):
+    sandbox.tracker.add(9, "PRD: subtraction support", "Users need subtract() and docs.", labels=["factory", "prd"])
+    sandbox.tracker.link_errors["101"] = "the token may not link issues"       # #101 will be the impl task
+
+    def submit():
+        factory_tools.submitted_plan = SUBTRACTION[:2]
+        return "Two tasks."
+
+    item = sandbox.start([submit], item_id="9", kind="prd")
+    assert item["status"] == store.PLANNED and item["plan_issues"] == {"impl": "101", "docs": "102"}
+    assert sandbox.tracker.issues["102"].labels == [] and sandbox.tracker.links == {}     # filed, with neither label
+    assert "Part of #9" in sandbox.tracker.issues["102"].body
+    assert item["plan_unlinked"] == {"102": "not linked to #101 (the token may not link issues)"}
+
+    events = store.list_events("demo", "9")
+    failure, = [e for e in events if e["kind"] == "link_failed"]
+    assert "#102" in failure["message"] and "#101" in failure["message"] and "the token may not link issues" in failure["message"]
+    assert failure["data"] == {"sub_task": "102", "dependency": "101", "reason": "the token may not link issues"}
+    assert "1 not handed over (#102)" in [e["message"] for e in events if e["kind"] == "planned"][0]
+    comment = sandbox.tracker.comments[-1][1]
+    assert "- #102: not linked to #101 (the token may not link issues)" in comment and "/factory approve" in comment
+
+    result = sync.release_plan(store.get_project("demo"), item)
+    assert result["released"] == ["101"] and list(result["failed"]) == ["102"]
+    assert "not linked to #101 (the token may not link issues)" in result["failed"]["102"]
+    assert "link it in the tracker" in result["failed"]["102"]
+    assert sandbox.tracker.issues["102"].labels == [] and store.get_item("demo", "102") is None
+
+
+def test_a_retry_of_a_plan_keeps_the_missing_links_an_earlier_attempt_found(sandbox, monkeypatch):
+    store.update_project("demo", auto_approve_plans=True)
+    sandbox.tracker.add(9, "PRD: subtraction support", "Users need subtract() and docs.", labels=["factory", "prd"])
+    sandbox.tracker.link_errors["101"] = "the token may not link issues"
+    create = sandbox.tracker.create_issue
+
+    def create_issue(title, body, labels, parent_id=None):
+        if title == "A subtract command":
+            raise RuntimeError("the tracker is down")
+        return create(title, body, labels, parent_id=parent_id)
+
+    def submit():
+        factory_tools.submitted_plan = SUBTRACTION
+        return "Three tasks."
+
+    monkeypatch.setattr(sandbox.tracker, "create_issue", create_issue)
+    died = sandbox.start([submit], item_id="9", kind="prd")
+    assert died["status"] == store.READY and died["plan_issues"] == {"impl": "101", "docs": "102"}       # to be tried again
+    assert died["plan_unlinked"] == {"102": "not linked to #101 (the token may not link issues)"}      # saved with the issue it is about
+    payload = dispatch.agent_payload(store.get_project("demo"), died | {"lock_owner": "x", "fence": 1}, 0)
+    assert payload["item"]["plan_unlinked"] == died["plan_unlinked"]
+
+    monkeypatch.setattr(sandbox.tracker, "create_issue", create)
+    del sandbox.tracker.link_errors["101"]
+    item = sandbox.start([], item_id="9", kind="prd")
+    assert item["status"] == store.PLANNED and item["plan_issues"] == {"impl": "101", "docs": "102", "cli": "103"}
+    assert list(sandbox.tracker.issues) == ["1", "9", "101", "102", "103"] and sandbox.tracker.links == {"103": ["101"]}    # no duplicates
+    assert item["plan_unlinked"] == {"102": "not linked to #101 (the token may not link issues)"}      # not overwritten by the retry
+    assert [sandbox.tracker.issues[i].labels for i in ("101", "102", "103")] == [["factory"], [], ["factory"]]
+    assert len([e for e in store.list_events("demo", "9") if e["kind"] == "link_failed"]) == 1          # said once, by the attempt that saw it
+    comment = sandbox.tracker.comments[-1][1]
+    assert "Agents will pick the others up" in comment and "- #102: not linked to #101" in comment
+    assert sync.release_plan(store.get_project("demo"), item)["failed"].keys() == {"102"}
 
 
 def test_the_review_gate_holds_the_pull_request_until_a_person_approves(sandbox, monkeypatch):

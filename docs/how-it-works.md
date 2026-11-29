@@ -601,10 +601,28 @@ An issue with the PRD label is planned, not coded.
 
 1. A planning agent reads the repo (it can't change files) and calls `submit_plan` with a task list:
    key, title, description, acceptance criteria, dependencies. At most `max_plan_tasks` (20).
-2. `factory/planner.py` validates the plan and creates one issue per task in dependency order,
-   writing `Depends on` lines so the dispatcher holds each until the ones before it merge.
+2. `factory/planner.py` validates the plan and files one issue per task in dependency order,
+   each linked in the tracker to the issues it waits for (`planner.create_issues`, through
+   `filing.file_issue`).
+   - **The order is create, link, then label.** A sub-task with dependencies is created with no
+     label, linked to each issue it waits for, and only then given the label that hands it over:
+     the trigger label with `auto_approve_plans`, otherwise the proposed label. So it never
+     carries a label an agent could pick it up by before its links exist. A sub-task that waits
+     for nothing is created with the label already on it.
+   - **A link that cannot be set** (the tracker refuses it, or has no dependency links) leaves the
+     sub-task filed with neither label. Each failure is written into the PRD's history as a
+     `link_failed` event naming the sub-task, the dependency and the reason; the sub-task is saved
+     on the PRD item as `plan_unlinked` (issue id -> reason), and the comment on the PRD lists it.
+     Releasing the plan skips it (step 4): a person links it in the tracker and adds the trigger
+     label there.
+   - **The description still carries its dependency line** (`planner.task_body`). The sync reads
+     dependencies from the description today, so that line is what holds a sub-task until the
+     ones before it merge; it stays until the sync reads the tracker's links. `Part of #N` and
+     the sub-issue link to the PRD (`parent_id`) stay.
 3. The plan and the issues created so far are saved on the item as it goes, so a retry after a
-   crash reuses them and doesn't create duplicates.
+   crash reuses them and doesn't create duplicates. An issue is saved only after it has been
+   linked and labelled, together with `plan_unlinked`, so a retry never passes over one that was
+   left half-linked.
 4. The PRD becomes `PLANNED`. Its sub-tasks carry a "proposed" label, not the trigger label, until
    a person approves all or some of them. With `auto_approve_plans` they start at once.
    - **Releasing** (`sync.release_plan`; the app's Approve plan and Release buttons, `/factory
@@ -616,6 +634,9 @@ An issue with the PRD label is planned, not coded.
      only logs a refused label, so a missing one is asked for once more directly. What couldn't be
      released (label refused, issue closed or gone) is returned with its reason and recorded as one
      `release_failed` event; the `approved` event counts what was actually queued.
+   - A sub-task in the PRD's `plan_unlinked` is not labelled or queued: nothing in the tracker
+     would hold it back. It is returned as failed, with the reason its link could not be set and
+     the advice to link it in the tracker and label it there.
    - In the app the buttons read "Releasing…" and the checkboxes are disabled while this runs
      (`releasePlan` in `desktop/ui/factory.js`), and the confetti is for sub-tasks that were
      released, not for the click.
