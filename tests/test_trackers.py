@@ -216,22 +216,138 @@ def test_jira_rich_text_round_trips_and_config_is_validated():
         for_project({"tracker": {"type": "trello"}})
 
 
+def _jira_link(kind, status="new", **end):
+    """One entry of an issue's `issuelinks`: the link type and the issue at the other end, as
+    `inwardIssue` or `outwardIssue`, with the few fields Jira sends along."""
+    (side, (key, summary)), = end.items()
+    return {"id": "1", "type": {"id": "10000", "name": kind},
+            side: {"id": "2", "key": key, "fields": {"summary": summary, "status": {"name": "Any", "statusCategory": {"key": status}}}}}
+
+
 def test_jira_search_maps_fields(monkeypatch):
     seen = []
 
     def fake(method, url, headers=None, body=None, timeout=20):
         seen.append((method, url, body))
         return {"issues": [{"key": "ENG-5", "fields": {
-            "summary": "Fix it", "description": jira.text_to_adf("Blocked by ENG-4"), "labels": ["factory"],
-            "status": {"statusCategory": {"key": "indeterminate"}}, "priority": {"name": "Highest"}}}]}, {}
+            "summary": "Fix it", "description": jira.text_to_adf("See ENG-2 for the background"), "labels": ["factory"],
+            "status": {"statusCategory": {"key": "indeterminate"}}, "priority": {"name": "Highest"},
+            "issuelinks": [
+                _jira_link("Blocks", "indeterminate", inwardIssue=("ENG-4", "Lay the cable")),
+                _jira_link("Blocks", "done", inwardIssue=("OPS-7", "Rotate the keys")),     # another Jira project, and finished
+                _jira_link("Blocks", outwardIssue=("ENG-6", "Waits for this one")),         # this issue is the blocking side
+                _jira_link("Relates", inwardIssue=("ENG-3", "Something similar")),          # another link type
+            ]}}]}, {}
 
     monkeypatch.setattr(http, "request", fake)
     tracker = jira.JiraTracker({"tracker": {"base_url": "https://acme.atlassian.net/", "project_key": "ENG"}},
                                {"email": "bot@acme.com", "token": "x"})
     issue = tracker.list_issues("factory")[0]
     assert (issue.id, issue.priority, issue.open, issue.url) == ("ENG-5", 0, True, "https://acme.atlassian.net/browse/ENG-5")
-    assert base.parse_deps(issue.body) == ["ENG-4"]
+    assert issue.body == "See ENG-2 for the background"
     assert seen[0][1] == "https://acme.atlassian.net/rest/api/3/search/jql" and 'labels = "factory"' in seen[0][2]["jql"]
+    assert "issuelinks" in seen[0][2]["fields"]
+    assert [(i.id, i.title, i.url, i.open) for i in issue.blockers] == [
+        ("ENG-4", "Lay the cable", "https://acme.atlassian.net/browse/ENG-4", True),
+        ("OPS-7", "Rotate the keys", "https://acme.atlassian.net/browse/OPS-7", False)]
+    assert tracker.can_depend is True and tracker.blocked_by(issue) == issue.blockers and len(seen) == 1   # the listing carried them
+
+
+def test_jira_reads_dependencies_from_links_of_the_configured_type(monkeypatch):
+    seen = []
+    links = [_jira_link("Blocks", inwardIssue=("ENG-4", "Named as the default type")),
+             _jira_link("Blockiert", "done", inwardIssue=("ENG-3", "Named as this site names it"))]
+
+    def fake(method, url, headers=None, body=None, timeout=20):
+        seen.append((method, url.rsplit("/rest/api/3", 1)[-1]))
+        if "ENG-1" in url:
+            raise http.HttpError(404, "", url)
+        return {"key": "ENG-5", "fields": {"summary": "Fix it", "status": {"statusCategory": {"key": "new"}},
+                                           **({} if "ENG-9" in url else {"issuelinks": links})}}, {}
+
+    monkeypatch.setattr(http, "request", fake)
+    settings = {"base_url": "https://acme.atlassian.net", "project_key": "ENG"}
+    issue = jira.JiraTracker({"tracker": settings}, {}).get_issue("ENG-5")
+    assert seen == [("GET", "/issue/ENG-5?fields=summary,description,labels,status,priority,issuelinks")]
+    assert [(i.id, i.open) for i in issue.blockers] == [("ENG-4", True)]
+
+    german = jira.JiraTracker({"tracker": {**settings, "link_type": "Blockiert"}}, {})
+    issue = german.get_issue("ENG-5")
+    assert [(i.id, i.title, i.open) for i in german.blocked_by(issue)] == [("ENG-3", "Named as this site names it", False)]
+    assert german.get_issue("ENG-9").blockers == [] and german.get_issue("ENG-1") is None   # no links at all; no such issue
+    assert german.blocked_by(issue) == issue.blockers and len(seen) == 4                    # one request a read, none to ask what blocks it
+
+
+def _jira_linking(monkeypatch, refusal=None, link_types=("Blocks", "Relates"), missing=(), settings=None):
+    """A Jira site that answers POST /issueLink with `refusal` (an HTTP status and Jira's error
+    message), or links the issues when there is none."""
+    seen = []
+
+    def fake(method, url, headers=None, body=None, timeout=20):
+        path = url.rsplit("/rest/api/3", 1)[-1]
+        seen.append((method, path, body))
+        if path == "/issueLink" and refusal:
+            raise http.HttpError(refusal[0], json.dumps({"errorMessages": [refusal[1]], "errors": {}}), url)
+        if path == "/issueLinkType":
+            if link_types is None:
+                raise http.HttpError(404, json.dumps({"errorMessages": ["Issue linking is currently disabled."]}), url)
+            return {"issueLinkTypes": [{"id": str(n), "name": name} for n, name in enumerate(link_types)]}, {}
+        if path.startswith("/issue/"):
+            if path.split("/")[2].split("?")[0] in missing:
+                raise http.HttpError(404, json.dumps({"errorMessages": ["Issue does not exist or you do not have permission to see it."]}), url)
+            return {"key": path.split("/")[2].split("?")[0], "fields": {"summary": "There", "status": {"statusCategory": {"key": "new"}}}}, {}
+        return None, {}   # 201 with nothing in it: linked, or linked already
+
+    monkeypatch.setattr(http, "request", fake)
+    tracker = jira.JiraTracker({"tracker": {"base_url": "https://acme.atlassian.net", "project_key": "ENG", **(settings or {})}},
+                               {"email": "b", "token": "x"})
+    return tracker, seen
+
+
+def test_jira_links_the_waiting_issue_to_the_one_that_blocks_it(monkeypatch):
+    tracker, seen = _jira_linking(monkeypatch)
+    tracker.add_dependency("ENG-5", "ENG-4")
+    tracker.add_dependency("ENG-5", "ENG-4")   # Jira answers a link that is already there as created
+    link = ("POST", "/issueLink", {"type": {"name": "Blocks"}, "inwardIssue": {"key": "ENG-4"}, "outwardIssue": {"key": "ENG-5"}})
+    assert seen == [link, link]
+
+    # Reading agrees on the direction: the waiting issue's links show the blocking one at their inward end.
+    waiting = tracker._issue({"key": "ENG-5", "fields": {"issuelinks": [_jira_link("Blocks", inwardIssue=("ENG-4", "First"))]}})
+    blocking = tracker._issue({"key": "ENG-4", "fields": {"issuelinks": [_jira_link("Blocks", outwardIssue=("ENG-5", "Second"))]}})
+    assert [i.id for i in waiting.blockers] == ["ENG-4"] and blocking.blockers == []
+
+    tracker, seen = _jira_linking(monkeypatch, settings={"link_type": "Blockiert"})
+    tracker.add_dependency("ENG-5", "OPS-7")
+    assert seen == [("POST", "/issueLink", {"type": {"name": "Blockiert"}, "inwardIssue": {"key": "OPS-7"}, "outwardIssue": {"key": "ENG-5"}})]
+
+
+def test_jira_says_why_it_could_not_link_two_issues(monkeypatch):
+    def refused(match, *args, **kwargs):
+        tracker, seen = _jira_linking(monkeypatch, *args, **kwargs)
+        with pytest.raises(DependencyError, match=match):
+            tracker.add_dependency("ENG-5", "ENG-4")
+        return [(method, path.split("?")[0]) for method, path, _ in seen[1:]]   # what it asked after the refusal
+
+    # Jira answers 404 for all of these, so the adapter looks which it was. Nothing is read from a description.
+    no_type = (404, "No issue link type with name 'Blocks' found.")
+    assert refused('offers no issue link type named "Blocks"; it has Dependency, Relates. Set the tracker\'s link_type setting',
+                   no_type, link_types=("Dependency", "Relates")) == [("GET", "/issueLinkType")]
+    assert refused('offers no issue link type named "blocks"; it has Blocks', no_type, link_types=("Blocks",),
+                   settings={"link_type": "blocks"}) == [("GET", "/issueLinkType")]
+    assert refused('issue linking is switched off on this Jira site, so it offers no "Blocks" link type .the tracker\'s link_type setting.',
+                   (404, "Issue linking is currently disabled."), link_types=None) == [("GET", "/issueLinkType")]
+    gone = (404, "Issue does not exist or you do not have permission to see it.")
+    assert refused("there is no issue ENG-4, or the Jira account can't see it", gone, missing=("ENG-4",)) == [
+        ("GET", "/issueLinkType"), ("GET", "/issue/ENG-4")]
+    assert refused("there is no issue ENG-5, or", gone, missing=("ENG-5",))[1:] == [("GET", "/issue/ENG-4"), ("GET", "/issue/ENG-5")]
+    assert len(refused("isn't allowed to link ENG-5 and ENG-4: it needs the Link issues permission in their projects "
+                       ".Jira: No Link Issue Permission for issue 'ENG-5'.", (404, "No Link Issue Permission for issue 'ENG-5'"))) == 3
+
+    # The other refusals say what they are, with no questions asked.
+    assert refused("isn't allowed to link ENG-5 and ENG-4", (403, "Forbidden")) == []
+    assert refused("Jira didn't accept the tracker's credentials$", (401, "")) == []
+    assert refused("ENG-5 or ENG-4 has as many links as Jira allows on one issue", (413, "Too many")) == []
+    assert refused("Jira refused to link ENG-5 and ENG-4: Internal server error", (500, "Internal server error")) == []
 
 
 class _Queue:
