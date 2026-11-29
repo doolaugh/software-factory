@@ -63,6 +63,7 @@ STAGES = [
 # deploy (how _is_deploy recognises the process), $1 the script, $2 the exit-code file.
 # Cancelling signals the whole process group. `trap :` lets the wrapper outlive that signal to record
 # the code, where `trap ''` would be inherited by the script, which would then ignore it too.
+DEPLOY_NAME = "cloudagent-deploy-"
 DEPLOY_WRAPPER = 'trap : TERM INT HUP; bash "$1"; code=$?; echo "$code" > "$2.tmp" && mv "$2.tmp" "$2"; exit "$code"'
 _LINE_END = re.compile(rb"\r\n|\n|\r(?!\Z)")     # a trailing \r may be half of a \r\n still being written
 
@@ -77,7 +78,7 @@ def deploy_files() -> tuple[Path, Path, Path]:
 def _is_deploy(pid: int, name: str) -> bool:
     """Whether process `pid` is the deploy that was started under `name`. A process id is
     reused once its process is gone, so the id alone doesn't say."""
-    if not pid or not name:
+    if not pid or not str(name).startswith(DEPLOY_NAME):
         return False
     try:
         if Path("/proc/self/cmdline").exists():
@@ -684,7 +685,7 @@ class SetupApi:
             _, log_file, exit_file = deploy_files()
             log_file.parent.mkdir(parents=True, exist_ok=True)
             exit_file.unlink(missing_ok=True)                      # the previous deploy's
-            name = f"cloudagent-deploy-{uuid.uuid4().hex}"
+            name = DEPLOY_NAME + uuid.uuid4().hex
             # Nothing of the deploy's is a pipe to the app, so it carries on when the app quits.
             with open(log_file, "wb") as log:
                 proc = subprocess.Popen(["bash", "-c", DEPLOY_WRAPPER, name, str(script), str(exit_file)],
