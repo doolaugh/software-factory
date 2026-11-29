@@ -112,7 +112,9 @@ not the lock.
 
 The quickest way is the desktop app: `./install.sh`, then follow its setup
 wizard (AWS account, requirements, GitHub token, deploy) and connect a project
-from the Factory view. By hand:
+from the Factory view. A deploy started from the wizard survives quitting the
+app: it carries on, and the next time the app is opened setup shows it still in
+progress, or how it ended. Its log is `~/.cloudagent/deploy.log`. By hand:
 
 ```bash
 ./deploy/deploy.sh                       # image, runtime, the factory stack; waits for the runtime to be ready

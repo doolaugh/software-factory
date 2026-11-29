@@ -234,7 +234,7 @@
       }).join("");
       return `
         <h1>${d.running ? "Deploying to your account…" : "The deploy didn't finish"}</h1>
-        <p class="setup-lede">${d.running ? "This usually takes 5 to 10 minutes; most of it is building and uploading the agent image. The last step waits for AWS to finish rolling out the agent runtime. You can close setup and keep working: the deploy carries on, and Run setup in Settings brings you back to it." : "Nothing is lost: fix the problem below and deploy again. It picks up what's already there."}</p>
+        <p class="setup-lede">${d.running ? "This usually takes 5 to 10 minutes; most of it is building and uploading the agent image. The last step waits for AWS to finish rolling out the agent runtime. You can close setup and keep working, or quit the app: the deploy carries on, and Run setup in Settings brings you back to it." : "Nothing is lost: fix the problem below and deploy again. It picks up what's already there."}</p>
         <div class="setup-card">
           <div class="su-stages">${stages}</div>
           ${d.ok === false ? `<div class="dr-note bad">${esc(d.error || "The deploy failed.")}</div>` : ""}

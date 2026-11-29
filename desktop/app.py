@@ -8,6 +8,7 @@ pushed back with `window.cloudagent.onEvent(...)`.
 Local state, shared with the CLI:
     ~/.cloudagent/sessions.json          session records (cli/sessions.py)
     ~/.cloudagent/config.json            AWS profile + region, runtime ARN (written by the setup wizard)
+    ~/.cloudagent/deploy.{json,log,exit} the last deploy from the setup wizard: its record, output and exit code
     ~/.cloudagent/transcripts/<id>.json  conversation history per session
     ~/.cloudagent/runs/<id>.json         terminal command history per session
     ~/.cloudagent/previews/<id>/         web app screenshots per session (+ index.json)

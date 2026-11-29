@@ -1008,18 +1008,48 @@ finishes, the wizard shows its closing screen once; opened again in the same ses
 the account afresh (`setup_use_account`) and offers the update again, so several deploys in a row
 don't need the app restarted.
 
-The deploy is a background process of the app (`setup_deploy`), not of the wizard, so the wizard
-can be closed while it runs. `desktop/ui/setup.js` keeps polling `setup_deploy_status` either way:
+The deploy survives quitting the app. `setup_deploy` starts the script as a process of its own
+(`start_new_session=True`), with nothing of it tied to the app:
+
+- Its output goes to a log file, `~/.cloudagent/deploy.log`, not to a pipe the app holds. A pipe
+  closes when the app quits, and the script would die on its next write.
+- `~/.cloudagent/deploy.json` records the deploy as it starts: process id, start time, region,
+  account and the log's path.
+- The script runs inside a small wrapper command (`DEPLOY_WRAPPER`) that writes its exit code to
+  `~/.cloudagent/deploy.exit` when it ends, so how it ended is on record with no app open.
+
+`_setup_follow` reads the log as it grows: the stage (from the `==>` lines), the runtime ARN and,
+after a failure, the error summary. The app looks for a deploy it didn't start when it opens
+(`Api.__init__`) and whenever it is asked for the status (`_setup_resume`), and picks up the one in
+the state file:
+
+| What it finds | What it does |
+| --- | --- |
+| The process is still running | Follows the log from there. The wizard shows the deploy in progress, at its stage; Cancel works; a second deploy is refused. |
+| It ended, with an exit code | Works out how it went from the code and the log, exactly as for a deploy that ended with the app open. After a success it saves the runtime ARN and the default model, once. |
+| It ended, with no exit code | The wrapper never got to write one, as when the machine restarts. Reported as interrupted, with the log; it can be deployed again. |
+
+A process id is reused once its process is gone, so the id in the state file is not taken on
+trust. The wrapper is started under a name unique to that deploy, and the id counts as the deploy
+(and is signalled by Cancel) only while the process with that id carries that name (`_is_deploy`).
+
+The wizard can be closed while a deploy runs, too. `desktop/ui/setup.js` keeps polling
+`setup_deploy_status` either way, and starts doing so as the app opens if a deploy is running:
 
 - Opened during a deploy, the wizard goes straight to the progress screen, at the stage it is on.
 - If the deploy ends while the wizard is closed, a toast says how it went, and the outcome is
   kept (`W.unseen`): the next time the wizard opens it shows the closing screen, or the failure
   with its log, before anything else.
+- If it ended while the app was closed, the status says so (`unseen`), and the wizard shows it
+  the same way the next time it opens. Showing it calls `setup_deploy_seen`, which marks the state
+  file, so it is shown once and not again each time the app starts.
 
 The Deploy step of an account that already has a deployment says when it was last deployed, the
 runtime's version and its status. These come from the runtime itself (`lastUpdatedAt`,
 `agentRuntimeVersion` and `status`, read in `_setup_existing`), so they are right whichever
-machine deployed it.
+machine deployed it. While the status is `CREATING` or `UPDATING`, the screen reads it again every
+five seconds (`setup_use_account`) and redraws that line when it changes, until the rollout
+settles or the wizard leaves the screen (`watchRollout`).
 
 One more thing follows from the design: agents work on a clone of the project's base branch. When
 the project *is* this repo, a fix on a feature branch isn't in what agents see, or in the tests

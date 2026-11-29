@@ -5,7 +5,9 @@ account.
 `SetupApi` is mixed into `desktop.app.Api`; the wizard in desktop/ui/setup.js
 calls its `setup_*` methods. Everything is deployed into the user's own AWS
 account by running deploy/deploy.sh with the chosen profile and region; the
-app itself holds no cloud state beyond ~/.cloudagent/config.json.
+app itself holds no cloud state beyond ~/.cloudagent/config.json. The deploy
+is a process of its own that carries on when the app quits: its record, log
+and exit code are files beside the config (deploy_files()).
 
 Nothing here imports pywebview, so it can be tested without a window.
 """
