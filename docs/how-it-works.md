@@ -337,10 +337,27 @@ tool call ends the turn.
   request. `save_progress` keeps the note a later attempt continues from (section 15);
   `file_follow_up` hands on what a run low on budget won't get to (below).
 - **Tools for a planning run:** `shell`, `read_file`, `list_dir`, `get_code_context`, `submit_plan`.
-- **Conversation length.** A sliding window drops the oldest messages. Newer Claude models sign
-  each thinking block against everything before it, and refuse a request that replays one after
-  earlier content changed. So whenever the history is cut, the thinking blocks left in it are
-  removed too (`ThinkingSafeWindow`).
+- **Conversation length.** A sliding window keeps about 40 messages and drops the oldest when a
+  prompt has been answered. The first message is pinned (`pin_first=1` in `build_agent`) and is
+  never dropped: in a coding run it is the "Resolve this issue" prompt with the issue and the
+  gathered code context, and one answer is often longer than the window, so without the pin the
+  fix rounds, the review rounds and the pull request description ran without it. After a trim the
+  issue can be followed directly by the next prompt, two user messages in a row, which Bedrock
+  accepts. Newer Claude models sign each thinking block against everything before it, and refuse a
+  request that replays one after earlier content changed. So whenever the history is cut, the
+  thinking blocks left in it are removed too (`ThinkingSafeWindow`).
+- **Prompt caching.** On for every agent, the planner and the reviewer:
+  `cache_config=CacheConfig(strategy="auto")` in `bedrock_model` (`agent/coding_agent.py`). The
+  library marks the end of the system prompt and the end of the conversation so far, and Bedrock
+  reads everything up to a mark from its cache when an earlier call sent the same thing. The tool
+  definitions come before the system prompt in a request, so they are inside the first mark and
+  get none of their own. A model that takes no cache points is sent none. A trim changes the
+  conversation, so the call after one writes the conversation to the cache again.
+- **Library version.** `strands-agents` is pinned (`requirements.txt`, `pyproject.toml`) to the
+  version in the sandbox image, because trimming and caching depend on it. A task's setup installs
+  the repo's requirements into the Python the agent itself runs in, so for this repository a pin
+  that differs from the image would replace the library under a running agent. Change the pin and
+  redeploy together.
 - **Output limit.** A model the agent library has no data on gets `max_tokens = 32000`. Without it
   Bedrock applies a small default, and a response cut off mid tool call fails the turn.
 
@@ -352,8 +369,15 @@ and when it is done. The model cannot declare success; the checks do.
 What wraps every turn (`Run._ask`):
 
 - Each streamed event checks the lock, so a revoked agent stops within a step.
-- Tokens are counted as they stream. Passing the per-attempt budget (`max_tokens`, 4,000,000) ends
-  the turn and fails the run. Before that point a coding run winds down (below).
+- Tokens are counted as they stream (`count_usage` in `agent/events.py`; the reviewer's are
+  counted the same way). With caching on, Bedrock's `inputTokens` leaves out what was read from or
+  written to the cache and reports it as `cacheReadInputTokens` and `cacheWriteInputTokens`. All
+  three are added into `input_tokens`, so it stays "all input" and a cached token counts toward
+  every budget like any other. The two cache counts are also kept apart (`cache_read_tokens`,
+  `cache_write_tokens`) on the item's `tokens`, in `live.json` and in the month's usage record, to
+  show what caching saves. They are a part of `input_tokens`, never an addition to it: a total is
+  `input_tokens + output_tokens` (`total_tokens`). Passing the per-attempt budget (`max_tokens`,
+  4,000,000) ends the turn and fails the run. Before that point a coding run winds down (below).
 - A response cut off for length doesn't fail the attempt: the agent is told why and asked to take
   smaller steps, up to three times.
 - Text before a tool call is treated as thinking aloud. Only the text after the last tool call is
@@ -658,9 +682,10 @@ An issue with the PRD label is planned, not coded.
 ## 14. Watching and steering a working agent
 
 **Live view.** Every 10 seconds the sandbox writes `live.json` under the attempt's S3 prefix: when
-it was last alive, when the model last produced anything, tokens so far, and the last 80 transcript
-entries shortened. The desktop app reads it. From the two timestamps it tells "working" from "the
-sandbox is up but the agent is quiet" from "no word from the sandbox".
+it was last alive, when the model last produced anything, tokens so far (and how many of them were
+read from and written to the prompt cache), and the last 80 transcript entries shortened. The
+desktop app reads it. From the two timestamps it tells "working" from "the sandbox is up but the
+agent is quiet" from "no word from the sandbox".
 
 **Notes to a working agent** (`agent/steer.py`). The app records a note as a `steer` event on the
 item. The sandbox polls for new ones at most every 8 seconds and attaches them to the output of the
