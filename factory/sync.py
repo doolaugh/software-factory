@@ -9,18 +9,61 @@ expected status and carries no live lock.
 import json
 import time
 
-from . import board, http, metrics, secrets, store, trackers
+from . import board, convert, http, metrics, secrets, store, trackers
 from .config import project_setting
 from .trackers.github import GitHub, repo_from_url
 
 
-def issue_fields(project: dict, issue: trackers.Issue) -> dict:
+def issue_fields(project: dict, issue: trackers.Issue, tracker) -> dict:
+    """What an item takes from its issue. `deps` are the ids of the issues the tracker's own
+    dependency links say it waits for, and nothing else: the description is not read for them. A
+    tracker without such links (`can_depend` is False) gives none. Whatever the tracker raises
+    while its links are read is raised from here: see `_store_issue`."""
+    return {**_own_fields(project, issue),
+            "deps": [str(blocker.id) for blocker in tracker.blocked_by(issue) if blocker] if tracker.can_depend else []}
+
+
+def _own_fields(project: dict, issue: trackers.Issue) -> dict:
+    """The fields an issue carries itself: everything but what it waits for."""
     return {
         "title": issue.title, "body": issue.body, "url": issue.url, "labels": issue.labels,
-        "deps": trackers.parse_deps(issue.body),
         "priority": 5 if issue.priority is None else issue.priority,
         "kind": "prd" if project_setting(project, "prd_label") in issue.labels else "task",
     }
+
+
+class LinksUnread(RuntimeError):
+    """An issue's dependency links couldn't be read, and it isn't an item yet: it is not queued.
+    The message is the reason."""
+
+
+def _store_issue(project: dict, issue: trackers.Issue, tracker) -> dict | None:
+    """Create or refresh the item of an issue that carries the trigger label, and return the
+    item as it was before (None: it is new), as `store.upsert_item` does.
+
+    When the issue's dependency links can't be read, nothing is known about what it waits for,
+    and an empty list is never stored in place of an answer. An item that exists keeps the
+    `deps` it has and gets the rest refreshed. An issue that isn't an item yet is left out
+    (LinksUnread): queued without its dependencies it could start early."""
+    pid = project["id"]
+    try:
+        fields = issue_fields(project, issue, tracker)
+    except Exception as exc:  # noqa: BLE001 - whatever stopped the read, the stored dependencies stand
+        reason = str(exc)[:300] or type(exc).__name__
+        print(f"could not read the dependency links of {pid}/{issue.id}: {reason}")
+        if store.get_item(pid, issue.id) is None:
+            raise LinksUnread(f"its dependency links couldn't be read ({reason})") from exc
+        fields = _own_fields(project, issue)
+    return store.upsert_item(pid, issue.id, fields)
+
+
+def _convert_once(project: dict, tracker) -> None:
+    """Make sure the project's stored dependencies have been written to the tracker as links
+    (convert.link_stored_deps, once per project) before anything is read back from there: read
+    first, an item that waits because of a line in its description would stop waiting. If the
+    conversion is cut short it raises, and the caller reads nothing."""
+    if not project.get(convert.MARKER):     # set: nothing to do, and no need to ask the store
+        convert.link_stored_deps(project, tracker)
 
 
 # An item the factory took back still has the trigger label for a moment (longer when the
@@ -99,15 +142,24 @@ def requeue(project: dict, item_id: str, message: str) -> bool:
 
 
 def sync_project(project: dict, tracker=None) -> dict:
-    """Reconcile one project with its tracker. Returns counts for logging."""
+    """Reconcile one project with its tracker. Returns counts for logging.
+
+    What each item waits for is read from the tracker's dependency links on every sync, so a
+    link a person adds or removes there holds or releases an item no agent has started from the
+    next one. The first sync of a project writes its stored dependencies to the tracker as links
+    before reading any (`_convert_once`); if that is cut short, the sync fails and stores nothing."""
     tracker = tracker or trackers.for_project(project)
     pid, label = project["id"], project_setting(project, "trigger_label")
     counts = {"new": 0, "done": 0, "cancelled": 0, "requeued": 0}
+    _convert_once(project, tracker)
 
     seen = set()
     for issue in tracker.list_issues(label):
         seen.add(issue.id)
-        before = store.upsert_item(pid, issue.id, issue_fields(project, issue))
+        try:
+            before = _store_issue(project, issue, tracker)
+        except LinksUnread:
+            continue        # not an item yet, and not queued without knowing what it waits for: the next sync asks again
         if before is None:
             counts["new"] += 1
             store.add_event(pid, issue.id, "queued", f"picked up from the tracker: {issue.title}")
@@ -515,12 +567,19 @@ def _command(project: dict, event: dict) -> None:
         approve_plan(project, item)
 
 
-def queue_issue(project: dict, issue: trackers.Issue) -> None:
+def queue_issue(project: dict, issue: trackers.Issue, tracker=None) -> None:
     """Put an issue that was just given the trigger label straight on the board, from the
     issue itself. Asking the tracker to list labelled issues right after labelling one often
-    misses it (GitHub's lists lag behind writes), which leaves it invisible until a later sync."""
+    misses it (GitHub's lists lag behind writes), which leaves it invisible until a later sync.
+
+    What it waits for is read from the tracker's dependency links, as a sync does, after the
+    project's one-time conversion (`_convert_once`, which raises when it is cut short). Raises
+    LinksUnread when those links can't be read and the issue isn't an item yet: it is not
+    queued, and the next sync, which finds it by its label, tries again."""
+    tracker = tracker or trackers.for_project(project)
     pid = project["id"]
-    before = store.upsert_item(pid, issue.id, issue_fields(project, issue))
+    _convert_once(project, tracker)
+    before = _store_issue(project, issue, tracker)
     if before is None:
         store.add_event(pid, issue.id, "queued", f"picked up from the tracker: {issue.title}")
         metrics.emit("ItemsQueued", project=pid)
@@ -566,8 +625,10 @@ def release_plan(project: dict, prd_item: dict, only: list | None = None) -> dic
             elif label not in issue.labels:
                 failed[issue_id] = f"the tracker didn't keep the '{label}' label"
             else:
-                queue_issue(project, issue)
+                queue_issue(project, issue, tracker)
                 released.append(issue_id)
+        except LinksUnread as exc:
+            failed[issue_id] = f"{exc}; it has the '{label}' label, and the next sync queues it once they can be read"
         except Exception as exc:  # noqa: BLE001 - one sub-task's trouble doesn't hold back the others
             failed[issue_id] = f"{type(exc).__name__}: {exc}"
     if released:

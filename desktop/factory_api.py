@@ -924,13 +924,20 @@ class FactoryApi:
         return backlog
 
     @staticmethod
-    def _queue_now(project: dict, issue) -> None:
+    def _queue_now(project: dict, issue, tracker) -> None:
         """Put an issue we just labelled straight on the board. Asking the tracker to
         list labelled issues right away often misses it (GitHub's lists lag behind
-        writes), which left new issues invisible until a later sync."""
+        writes), which left new issues invisible until a later sync.
+
+        One whose dependency links can't be read just now is not put there: it has its
+        label, and the next sync queues it once it knows what the issue waits for."""
         if issue is None:
             return
-        sync.queue_issue(project, issue)
+        try:
+            sync.queue_issue(project, issue, tracker)
+        except sync.LinksUnread as exc:
+            print(f"issue {project['id']}/{issue.id} not queued yet: {exc}")
+            return
         store.update_project(project["id"], last_synced=int(time.time()))
 
     @_locked
@@ -944,7 +951,7 @@ class FactoryApi:
         if prd:
             tracker.add_label(issue_id, project_setting(project, "prd_label"))
         tracker.add_label(issue_id, project_setting(project, "trigger_label"))
-        self._queue_now(project, tracker.get_issue(issue_id))
+        self._queue_now(project, tracker.get_issue(issue_id), tracker)
         FactoryApi._factory_backlogs.pop(project_id, None)
 
     def _create_webhook(self, project: dict, outputs: dict) -> dict:
@@ -1004,7 +1011,7 @@ class FactoryApi:
         tracker = trackers.for_project(project)
         issue = tracker.create_issue(title, (body or "").strip(), labels)
         if queue:
-            self._queue_now(project, issue)
+            self._queue_now(project, issue, tracker)
         FactoryApi._factory_backlogs.pop(project_id, None)
         return {"item_id": issue.id, "url": issue.url, "queued": bool(queue)}
 

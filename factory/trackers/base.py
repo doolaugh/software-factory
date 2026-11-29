@@ -9,7 +9,6 @@ store, so adding a tracker means implementing this class and registering it
 in trackers/__init__.py.
 """
 
-import re
 from dataclasses import dataclass, field
 
 
@@ -95,22 +94,9 @@ class Tracker:
         return f"Resolves {self.ref(issue_id)} ({url})" if url else f"Resolves {self.ref(issue_id)}"
 
 
-_DEP_LINE = re.compile(r"(?:depends\s+on|blocked\s+by)\s*:?\s*([^\n]+)", re.IGNORECASE)
-_REF = re.compile(r"#(\d+)\b|\b([A-Z][A-Z0-9]+-\d+)\b")
 _PRIORITY_LABELS = {
     "p0": 0, "critical": 0, "urgent": 0, "p1": 2, "high": 2, "p2": 5, "medium": 5, "p3": 8, "low": 8,
 }
-
-
-def parse_deps(body: str) -> list[str]:
-    """Issue ids named on "Depends on ..." / "Blocked by ..." lines."""
-    deps: list[str] = []
-    for line in _DEP_LINE.findall(body or ""):
-        for number, key in _REF.findall(line):
-            ref = number or key
-            if ref not in deps:
-                deps.append(ref)
-    return deps
 
 
 def priority_from_labels(labels: list[str]) -> int | None:
