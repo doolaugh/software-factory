@@ -2,6 +2,8 @@
 
 An adapter is a handful of methods: list the issues waiting for an agent,
 read one, comment, label, and create (for sub-tasks planned from a PRD).
+Where the tracker links issues that wait for each other, it also reads
+those dependency links and sets them (`can_depend`).
 Everything else - locking, scheduling, retries - lives in the factory's own
 store, so adding a tracker means implementing this class and registering it
 in trackers/__init__.py.
@@ -21,6 +23,11 @@ class Issue:
     open: bool = True
     priority: int | None = None   # 0 (most urgent) .. 9, None when the tracker doesn't say
     pull_request: bool = False    # GitHub numbers pull requests with its issues and reads one as an issue: this is one
+    blockers: list["Issue"] | None = None   # the issues this one waits for, when the read that produced it carried them; None: ask the tracker
+
+
+class DependencyError(RuntimeError):
+    """A dependency link couldn't be made. The message is the reason, for a person to read."""
 
 
 class Tracker:
@@ -56,6 +63,22 @@ class Tracker:
         raise NotImplementedError(f"Closing issues isn't supported for {self.kind or 'this tracker'}; close it there.")
 
     can_close = False
+
+    def blocked_by(self, issue: Issue) -> list[Issue]:
+        """The issues `issue` waits for according to the tracker's own dependency
+        links, open or closed, each with its id, title, url and open. It takes
+        the issue as it was read, so an adapter can use what a listing already
+        carried instead of asking again."""
+        return issue.blockers or []
+
+    def add_dependency(self, issue_id: str, blocking_id: str) -> None:
+        """Make `issue_id` wait for `blocking_id`. Already linked is success.
+        Raises DependencyError with the reason when it can't: the tracker has no
+        dependency links, the credentials may not set them, there is no such
+        blocking issue. Optional - trackers that can do it set `can_depend`."""
+        raise DependencyError(f"{self.kind or 'this tracker'} doesn't support dependencies")
+
+    can_depend = False
 
     def list_backlog(self, label: str, limit: int | None = 100) -> list[Issue] | None:
         """Open issues that do NOT carry `label`: work nobody has handed to the

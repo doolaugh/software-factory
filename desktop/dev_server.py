@@ -44,7 +44,7 @@ from moto import mock_aws  # noqa: E402
 
 from desktop import app, assistant_api, setup_api  # noqa: E402
 from factory import http, store, trackers  # noqa: E402
-from factory.trackers.base import Issue, Tracker  # noqa: E402
+from factory.trackers.base import DependencyError, Issue, Tracker  # noqa: E402
 
 REGION, ACCOUNT = "us-west-2", "123456789012"
 UI = Path(__file__).parent / "ui"
@@ -72,7 +72,9 @@ class DemoTracker(Tracker):
     """Issues kept in memory, shared by every project."""
     kind = "github"
     can_close = True
+    can_depend = True
     issues: dict[str, Issue] = {}
+    links: dict[str, list[str]] = {}   # issue id -> the ids of the issues it waits for
     next_id = 100
 
     def list_issues(self, label):
@@ -105,6 +107,17 @@ class DemoTracker(Tracker):
         ident = str(DemoTracker.next_id)
         self.issues[ident] = Issue(ident, title, body, f"https://github.com/acme/demo/issues/{ident}", list(labels), True, None)
         return self.issues[ident]
+
+    def blocked_by(self, issue):
+        return [self.issues[blocking_id] for blocking_id in self.links.get(issue.id, []) if blocking_id in self.issues]
+
+    def add_dependency(self, issue_id, blocking_id):
+        for ident in (issue_id, blocking_id):
+            if str(ident) not in self.issues:
+                raise DependencyError(f"there is no issue {self.ref(ident)}")
+        waits_for = self.links.setdefault(str(issue_id), [])
+        if str(blocking_id) not in waits_for:
+            waits_for.append(str(blocking_id))
 
     def ref(self, issue_id):
         return f"#{issue_id}"

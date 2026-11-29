@@ -253,8 +253,10 @@ failed, or someone commented a command (`/factory retry`, `/factory fix <text>`,
 changed", which triggers a sync.
 
 A tracker adapter is a small class (`trackers/base.py`): list the issues waiting, read one, comment,
-label, create, close. GitHub, Jira and Linear exist. The code always lives on GitHub whatever the
-tracker, so pull requests and CI always go through `trackers/github.py`.
+label, create, close, and, where the tracker has them, read and set the dependency links between
+issues (`blocked_by`, `add_dependency`; an adapter that can says so with `can_depend`). GitHub, Jira
+and Linear exist. The code always lives on GitHub whatever the tracker, so pull requests and CI
+always go through `trackers/github.py`.
 
 ## 7. The sandbox
 

@@ -23,7 +23,7 @@ import pytest  # noqa: E402
 from moto import mock_aws  # noqa: E402
 
 from factory import metrics, store, trackers  # noqa: E402
-from factory.trackers.base import Issue, Tracker  # noqa: E402
+from factory.trackers.base import DependencyError, Issue, Tracker  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -50,14 +50,24 @@ def table():
 
 
 class FakeTracker(Tracker):
-    """An in-memory tracker that records what the factory did to it."""
-    kind = "fake"
+    """An in-memory tracker that records what the factory did to it.
 
-    def __init__(self, project=None):
+    It has dependency links, as a tracker with `can_depend` does. `block` and `unblock` are a person
+    using the tracker's own controls; `add_dependency` is the factory. Set `can_depend` to False (here
+    or on the instance) for a tracker without them: it then answers as the base class does."""
+    kind = "fake"
+    can_depend = True
+
+    def __init__(self, project=None, can_depend=True):
         super().__init__(project or {}, {})
+        self.can_depend = can_depend
         self.issues: dict[str, Issue] = {}
+        self.outside: dict[str, Issue] = {}         # issues a link can point at that aren't this project's: see add_outside
+        self.links: dict[str, list[str]] = {}       # issue id -> the ids of the issues it waits for
+        self.link_errors: dict[str, str] = {}       # blocking id -> why add_dependency refuses to link to it
         self.comments: list[tuple[str, str]] = []
         self.closed: list[tuple[str, str]] = []
+        self.log: list[tuple] = []                  # ("create", id), ("link", id, blocking id), ("label", id, label), in the order they happened
         self.next_id = 100
 
     def add(self, issue_id, title="Do a thing", body="", labels=("factory",), open=True, priority=None):
@@ -67,8 +77,14 @@ class FakeTracker(Tracker):
     def list_issues(self, label):
         return [i for i in self.issues.values() if i.open and label in i.labels]
 
+    def add_outside(self, issue_id, title="Somewhere else", open=True):
+        """An issue outside the project (another repository, another team): never listed, but it can
+        be read, linked to, and is open or closed on its own."""
+        self.outside[str(issue_id)] = Issue(str(issue_id), title, "", f"https://elsewhere/{issue_id}", [], open, None)
+        return self.outside[str(issue_id)]
+
     def get_issue(self, issue_id):
-        return self.issues.get(str(issue_id))
+        return self.issues.get(str(issue_id)) or self.outside.get(str(issue_id))
 
     def comment(self, issue_id, text):
         self.comments.append((str(issue_id), text))
@@ -76,6 +92,35 @@ class FakeTracker(Tracker):
     def add_label(self, issue_id, label):
         if label not in self.issues[str(issue_id)].labels:
             self.issues[str(issue_id)].labels.append(label)
+        self.log.append(("label", str(issue_id), label))
+
+    def block(self, issue_id, by):
+        """A person links the two in the tracker: `issue_id` now waits for `by`."""
+        assert self.get_issue(issue_id) and self.get_issue(by), f"the fake tracker has no issue {issue_id} or no issue {by}"
+        waits_for = self.links.setdefault(str(issue_id), [])
+        if str(by) not in waits_for:
+            waits_for.append(str(by))
+
+    def unblock(self, issue_id, by):
+        """A person removes that link."""
+        if str(by) in self.links.get(str(issue_id), []):
+            self.links[str(issue_id)].remove(str(by))
+
+    def blocked_by(self, issue):
+        if not self.can_depend:
+            return super().blocked_by(issue)
+        return [self.get_issue(blocking_id) for blocking_id in self.links.get(issue.id, [])]
+
+    def add_dependency(self, issue_id, blocking_id):
+        if not self.can_depend:
+            return super().add_dependency(issue_id, blocking_id)
+        if str(blocking_id) in self.link_errors:
+            raise DependencyError(self.link_errors[str(blocking_id)])
+        for ident in (issue_id, blocking_id):
+            if not self.get_issue(ident):
+                raise DependencyError(f"there is no issue {self.ref(ident)}")
+        self.block(issue_id, blocking_id)
+        self.log.append(("link", str(issue_id), str(blocking_id)))
 
     can_close = True
 
@@ -89,6 +134,7 @@ class FakeTracker(Tracker):
 
     def create_issue(self, title, body, labels, parent_id=None):
         self.next_id += 1
+        self.log.append(("create", str(self.next_id)))
         return self.add(self.next_id, title, body, labels)
 
     def ref(self, issue_id):

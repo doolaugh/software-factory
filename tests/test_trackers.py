@@ -2,12 +2,16 @@
 
 import hashlib
 import hmac
+import importlib.util
 import json
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
 from factory import handlers, http, secrets, store
-from factory.trackers import base, for_project, github, jira, linear
+from factory.trackers import DependencyError, base, for_project, github, jira, linear
 
 
 def test_dependencies_and_priority_are_read_from_issue_text():
@@ -15,6 +19,113 @@ def test_dependencies_and_priority_are_read_from_issue_text():
     assert base.parse_deps("no deps here") == []
     assert base.priority_from_labels(["bug", "priority:high"]) == 2 and base.priority_from_labels(["P0"]) == 0
     assert base.priority_from_labels(["bug"]) is None
+
+
+def test_a_tracker_without_dependency_links_reads_what_the_issue_carried_and_refuses_to_set_one():
+    class Plain(base.Tracker):
+        kind = "plain"
+
+    tracker, first = Plain({}, {}), base.Issue("1", "First", "", "u/1", open=False)
+    assert tracker.can_depend is False and DependencyError is base.DependencyError and issubclass(DependencyError, RuntimeError)
+    assert base.Issue("2", "Second", "", "u/2").blockers is None                                   # None: ask the tracker
+    assert tracker.blocked_by(base.Issue("2", "Second", "", "u/2")) == []
+    assert tracker.blocked_by(base.Issue("2", "Second", "", "u/2", blockers=[])) == []
+    assert tracker.blocked_by(base.Issue("2", "Second", "", "u/2", blockers=[first])) == [first]   # what the read carried
+    with pytest.raises(DependencyError, match="plain doesn't support dependencies"):
+        tracker.add_dependency("2", "1")
+    with pytest.raises(DependencyError, match="this tracker doesn't support dependencies"):
+        base.Tracker({}, {}).add_dependency("2", "1")
+
+
+def test_the_fake_tracker_keeps_dependency_links(tracker):
+    tracker.add(1, "Second")
+    tracker.add(2, "First", open=False)
+    tracker.add(3, "Also first")
+    assert tracker.can_depend is True and tracker.blocked_by(tracker.get_issue("1")) == []
+
+    # A person links and unlinks them in the tracker; every read sees the links as they are now.
+    tracker.block(1, by=2)
+    tracker.block(1, by=2)
+    assert tracker.blocked_by(tracker.get_issue("1")) == [tracker.issues["2"]] and tracker.links == {"1": ["2"]}
+    assert [(i.id, i.title, i.url, i.open) for i in tracker.blocked_by(tracker.get_issue("1"))] == [("2", "First", "https://t/2", False)]
+    tracker.unblock(1, by=2)
+    tracker.unblock(1, by=2)
+    assert tracker.blocked_by(tracker.get_issue("1")) == []
+
+    # The factory links them: twice is as good as once.
+    tracker.add_dependency("1", "3")
+    tracker.add_dependency("1", "3")
+    tracker.add_dependency("1", "2")
+    assert [i.id for i in tracker.blocked_by(tracker.get_issue("1"))] == ["3", "2"]
+
+    # It says why when it can't.
+    tracker.link_errors["3"] = "the token may not link issues"
+    with pytest.raises(DependencyError, match="the token may not link issues"):
+        tracker.add_dependency("2", "3")
+    with pytest.raises(DependencyError, match="there is no issue #99"):
+        tracker.add_dependency("1", "99")
+    with pytest.raises(DependencyError, match="there is no issue #98"):
+        tracker.add_dependency("98", "1")
+    assert tracker.links == {"1": ["3", "2"]}
+
+
+def test_the_fake_tracker_links_to_an_issue_outside_the_project(tracker):
+    tracker.add(1)
+    elsewhere = tracker.add_outside("OPS-7", "Rotate the keys")
+    assert tracker.get_issue("OPS-7") is elsewhere and elsewhere.open and tracker.list_issues("factory") == [tracker.issues["1"]]
+    tracker.add_dependency("1", "OPS-7")
+    assert tracker.blocked_by(tracker.get_issue("1")) == [elsewhere]
+    elsewhere.open = False   # closed over there, whatever happens here
+    assert [(i.id, i.open) for i in tracker.blocked_by(tracker.get_issue("1"))] == [("OPS-7", False)]
+
+
+def test_the_fake_tracker_records_creating_linking_and_labelling_in_order(tracker):
+    first = tracker.create_issue("First", "", ["proposed"])
+    second = tracker.create_issue("Second", "", ["proposed"])
+    tracker.add_dependency(second.id, first.id)
+    tracker.add_label(first.id, "factory")
+    tracker.link_errors[second.id] = "not allowed"
+    with pytest.raises(DependencyError):
+        tracker.add_dependency(first.id, second.id)   # a link that wasn't made isn't recorded
+    tracker.block(first.id, by=second.id)             # nor is what a person did
+    tracker.add_label(second.id, "factory")
+    assert tracker.log == [("create", "101"), ("create", "102"), ("link", "102", "101"), ("label", "101", "factory"), ("label", "102", "factory")]
+
+
+def test_a_fake_tracker_can_be_one_without_dependency_links(tracker):
+    tracker.add(1)
+    tracker.add(2)
+    tracker.block(1, by=2)
+    tracker.can_depend = False
+    assert tracker.blocked_by(tracker.get_issue("1")) == []
+    assert tracker.blocked_by(base.Issue("1", "T", "", "u", blockers=[tracker.issues["2"]])) == [tracker.issues["2"]]
+    with pytest.raises(DependencyError, match="fake doesn't support dependencies"):
+        tracker.add_dependency("1", "2")
+    assert type(tracker)(can_depend=False).can_depend is False and type(tracker)().can_depend is True and tracker.log == []
+
+
+def test_the_demo_tracker_keeps_dependency_links():
+    """In its own process: importing the demo server replaces HOME and AWS for the whole process."""
+    if not importlib.util.find_spec("webview"):
+        pytest.skip("the demo server needs the desktop extras (pywebview)")
+    script = """
+from desktop.dev_server import DemoTracker, DependencyError
+tracker = DemoTracker({}, {})
+first, second = tracker.create_issue("First", "", []), tracker.create_issue("Second", "", [])
+assert tracker.can_depend is True and tracker.blocked_by(second) == []
+tracker.add_dependency(second.id, first.id)
+tracker.add_dependency(second.id, first.id)
+assert DemoTracker({}, {}).blocked_by(tracker.get_issue(second.id)) == [first]
+try:
+    tracker.add_dependency(second.id, "999")
+except DependencyError as e:
+    assert "#999" in str(e), e
+else:
+    raise AssertionError("linked to an issue that isn't there")
+print("linked")
+"""
+    done = subprocess.run([sys.executable, "-c", script], cwd=Path(__file__).resolve().parent.parent, capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0 and done.stdout.strip() == "linked", done.stderr
 
 
 def _github(monkeypatch, responses):

@@ -1,7 +1,7 @@
 """Issue tracker adapters. `for_project` returns the one a project uses."""
 
 from .. import secrets
-from .base import Issue, Tracker, parse_deps, priority_from_labels
+from .base import DependencyError, Issue, Tracker, parse_deps, priority_from_labels
 from .github import GitHubTracker
 from .jira import JiraTracker
 from .linear import LinearTracker
@@ -16,4 +16,4 @@ def for_project(project: dict) -> Tracker:
     return TRACKERS[kind](project, secrets.tracker_credentials(project))
 
 
-__all__ = ["Issue", "Tracker", "TRACKERS", "for_project", "parse_deps", "priority_from_labels"]
+__all__ = ["DependencyError", "Issue", "Tracker", "TRACKERS", "for_project", "parse_deps", "priority_from_labels"]
