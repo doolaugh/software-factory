@@ -614,6 +614,51 @@ def test_a_pinned_message_is_sent_to_bedrock_without_the_mark_that_pins_it():
     assert 'Unknown parameter in messages[0]: "metadata"' in ParamValidator().validate(unformatted, converse_stream).generate_report()
 
 
+def test_three_prompts_through_the_agent_library_keep_the_issue_and_count_every_call_once():
+    """The real agent loop, with Bedrock's answers scripted: 24 tool calls and a reply to each prompt, every
+    model call reporting what a call with caching on does."""
+    from strands import tool
+
+    from agent import coding_agent
+    from agent.events import client_events, new_usage, total_tokens
+
+    @tool
+    def look() -> str:
+        """Look at the code."""
+        return "calc.py"
+
+    agent, requests = coding_agent.build_agent("us.anthropic.claude-fable-5-2", tools=[look], quiet=True), []
+
+    def converse_stream(**request):
+        requests.append(request)
+        call = len(requests)
+        last = call % 25 == 0
+        block = [{"contentBlockDelta": {"delta": {"text": "done"}, "contentBlockIndex": 0}}] if last else [
+            {"contentBlockStart": {"start": {"toolUse": {"toolUseId": f"call-{call}", "name": "look"}}, "contentBlockIndex": 0}},
+            {"contentBlockDelta": {"delta": {"toolUse": {"input": "{}"}}, "contentBlockIndex": 0}}]
+        return {"stream": iter([{"messageStart": {"role": "assistant"}}, *block, {"contentBlockStop": {"contentBlockIndex": 0}},
+                                {"messageStop": {"stopReason": "end_turn" if last else "tool_use"}},
+                                {"metadata": {"usage": {**CACHED_CALL, "totalTokens": 14932}, "metrics": {"latencyMs": 1}}}])}
+
+    agent.model.client.converse_stream = converse_stream
+
+    async def ask(prompt):
+        usage = new_usage()
+        async for event in coding_agent.stream(agent, prompt):
+            list(client_events(event, usage))
+        return usage
+
+    for asked, prompt in enumerate(("Resolve this issue.", "The checks failed.", "Write the pull request description."), 1):
+        usage = asyncio.run(ask(prompt))
+        assert len(requests) == 25 * asked
+        assert total_tokens(usage) == 25 * 14932 and usage["cache_read_tokens"] == 25 * 14887 and usage["cache_write_tokens"] == 25 * 37
+        assert len(agent.messages) <= 41 and agent.messages[0]["content"] == [{"text": "Resolve this issue."}]     # 51 before the trim
+    # The issue led every request after the first trim too, and none carried the mark that pins it.
+    assert all(request["messages"][0]["content"][0] == {"text": "Resolve this issue."} for request in requests)
+    assert all(set(message) == {"role", "content"} for request in requests for message in request["messages"])
+    assert agent.messages[0]["metadata"]["custom"]["pinned"] is True
+
+
 def test_every_agent_caches_its_prompt_and_keeps_doing_so_when_asked_to_stream_less(monkeypatch):
     """Without caching every model call paid full price for the whole conversation."""
     from types import SimpleNamespace
