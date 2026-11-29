@@ -116,6 +116,10 @@ class Api(FactoryApi, SetupApi, AssistantApi):
         self._pending: dict[str, tuple[dict, dict]] = {}  # created by start_task, not yet running
         self._exec: dict[str, dict] = {}  # session name -> the terminal command currently running
         self._lock = threading.Lock()
+        try:
+            self._setup_resume()   # a deploy that was still running, or ended unseen, when the app last quit
+        except Exception:  # noqa: BLE001 - the app opens regardless; setup looks again when it is opened
+            pass
 
     # ---- config -----------------------------------------------------------
 

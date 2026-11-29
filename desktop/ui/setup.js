@@ -25,11 +25,14 @@
     lines: [], logOpen: false, timer: null, busy: false, done: false,
     hasProjects: false,   // set when setup finishes: a redeploy keeps the projects already connected
     unseen: false,        // a deploy ended while setup was closed: show how it went when setup is next opened
+    rollout: null,        // the timer that re-reads the runtime's status while AWS is rolling it out (watchRollout)
   };
 
   const stepIndex = (key = W.step) => STEPS.findIndex((s) => s.key === key);
   const spinner = '<span class="spinner"></span>';
   const fmtTime = (s) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+  const ROLLING = /^(CREATING|UPDATING)$/;   // the runtime's status while AWS is rolling out a create or an update
+  const ROLLOUT_POLL_MS = 5000;
 
   // What's finished, which decides how far ahead the rail lets you jump.
   const complete = {
@@ -196,6 +199,17 @@
       ${foot("deploy", { enabled: complete.github() })}`;
   }
 
+  /** When the runtime was last updated, which every deploy does; its status says how that went. */
+  function lastDeployHtml(ex) {
+    const status = ex.runtime_status || "";
+    return [
+      ex.deployed_at ? `Last deployed ${esc(new Date(ex.deployed_at * 1000).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }))}` : "",
+      ex.runtime_version ? `runtime version ${esc(ex.runtime_version)}` : "",
+      status === "READY" ? "ready" : ROLLING.test(status) ? "AWS is still rolling it out"
+        : /FAILED$/.test(status) ? `<b>its last rollout failed (${esc(status)}); update the deployment to try again</b>` : esc(status.toLowerCase()),
+    ].filter(Boolean).join(" · ");
+  }
+
   function deployHtml() {
     const d = W.deploy;
     const id = W.identity;
@@ -204,7 +218,7 @@
         <div class="su-done">
           <div class="su-done-mark">${ICONS.check}</div>
           <h1>You're set up</h1>
-          <p class="setup-lede">AWS Software Factory is running in account ${esc(id?.account || "")} (${esc(id?.region || W.state.region)})${W.adopted ? ", using the deployment that was already there; nothing in your account was changed" : ""}. ${W.hasProjects
+          <p class="setup-lede">AWS Software Factory is running in account ${esc(id?.account || d?.account || "")} (${esc(id?.region || d?.region || W.state.region)})${W.adopted ? ", using the deployment that was already there; nothing in your account was changed" : ""}. ${W.hasProjects
             ? (W.adopted ? "Your projects are still connected." : "Your projects are still connected and will use the new deploy from here on.")
             : "Connect a repo, describe what you want built, and agents take it from there."}</p>
           <div class="f-row-actions" style="justify-content:center">
@@ -240,15 +254,8 @@
     const deployedModel = id?.existing?.model_id;
     const modelChange = existing && deployedModel && deployedModel !== W.state.model_id;
     const modelName = (mid) => W.models?.models.find((m) => m.id === mid)?.name || mid;
-    // When the runtime was last updated, which every deploy does; its status says how that went.
     const ex = id?.existing || {};
-    const status = ex.runtime_status || "";
-    const lastDeploy = existing && (ex.deployed_at || status) ? `<p class="muted" style="margin:0">${[
-      ex.deployed_at ? `Last deployed ${esc(new Date(ex.deployed_at * 1000).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }))}` : "",
-      ex.runtime_version ? `runtime version ${esc(ex.runtime_version)}` : "",
-      status === "READY" ? "ready" : /^(CREATING|UPDATING)$/.test(status) ? "AWS is still rolling it out"
-        : /FAILED$/.test(status) ? `<b>its last rollout failed (${esc(status)}); update the deployment to try again</b>` : esc(status.toLowerCase()),
-    ].filter(Boolean).join(" · ")}</p>` : "";
+    const lastDeploy = existing && (ex.deployed_at || ex.runtime_status) ? `<p class="muted" id="su-last-deploy" style="margin:0">${lastDeployHtml(ex)}</p>` : "";
     return `
       <h1>${existing ? "AWS Software Factory is already deployed here" : "Ready to deploy"}</h1>
       <p class="setup-lede">${existing
@@ -280,6 +287,36 @@
     $("#setup-body").innerHTML = html;
     const log = $("#su-log");
     if (log) log.scrollTop = log.scrollHeight;
+    watchRollout();
+  }
+
+  // The "already deployed here" screen says how the runtime's last rollout is going. Read once, that
+  // goes stale: it would say AWS is still rolling it out long after AWS has finished. So while the
+  // status is CREATING or UPDATING and that screen is the one showing, it is read again every few seconds.
+  const onExistingScreen = () => W.open && W.step === "deploy" && !W.done && !!W.identity?.existing?.runtime_arn
+    && !(W.deploy?.started && (W.deploy.running || W.deploy.ok === false));
+  const rollingOut = () => onExistingScreen() && ROLLING.test(W.identity.existing.runtime_status || "");
+
+  function watchRollout() {
+    if (!rollingOut()) { clearInterval(W.rollout); W.rollout = null; return; }
+    if (W.rollout) return;
+    let asking = false;
+    W.rollout = setInterval(async () => {
+      if (!rollingOut()) return void watchRollout();
+      if (asking) return;   // the last answer is still on its way
+      const asked = W.identity;
+      let now;
+      asking = true;
+      try { now = await api().setup_use_account(asked.profile, asked.region); } catch { return; } finally { asking = false; }
+      // Another account, or another screen, since it was asked; or the runtime couldn't be read this time.
+      if (W.identity !== asked || !rollingOut() || !now.existing?.runtime_arn) return void watchRollout();
+      const changed = ["runtime_status", "deployed_at", "runtime_version"].some((k) => now.existing[k] !== asked.existing[k]);
+      asked.existing = now.existing;
+      // Only that line: the rest of the screen has a field that may be half typed.
+      const line = $("#su-last-deploy");
+      if (changed && line) line.innerHTML = lastDeployHtml(now.existing);
+      watchRollout();   // stops once it has settled
+    }, ROLLOUT_POLL_MS);
   }
 
   // ---------------------------------------------------------------- flow
@@ -361,6 +398,9 @@
     follow();
   }
 
+  /** Tell the app the deploy's outcome has been shown, so the next time it starts it doesn't show it again. */
+  const seen = () => api().setup_deploy_seen().catch(() => { /* it is shown once more, at worst */ });
+
   function follow() {
     clearInterval(W.timer);
     W.timer = setInterval(async () => {
@@ -373,7 +413,7 @@
         clearInterval(W.timer);
         if (d.ok) { W.adopted = false; await finished(); window.CA.world?.celebrate(); }
         else W.logOpen = true;
-        if (W.open) render();
+        if (W.open) { render(); seen(); }
         else {
           // It ended while setup was closed: say so now, and keep the outcome for when setup is opened.
           W.unseen = true;
@@ -421,8 +461,18 @@
     $("#setup").hidden = false;
     $("#setup-body").innerHTML = `<div class="loading">${spinner}Loading…</div>`;
     try { W.state = await api().setup_state(); } catch (e) { $("#setup-body").innerHTML = `<div class="dr-note bad">${esc(errMsg(e))}</div>`; return; }
-    if (W.state.deploy?.running) { W.deploy = W.state.deploy; W.lines = [...(W.deploy.lines || [])]; W.step = "deploy"; follow(); }
-    else if (W.unseen) W.step = "deploy";   // it ended while setup was closed: show how it went, once
+    const last = W.state.deploy;
+    let outcome = false;
+    if (last?.running) { W.deploy = last; W.lines = [...(W.deploy.lines || [])]; W.step = "deploy"; follow(); }
+    else if (W.unseen || last?.unseen) {
+      // It ended while setup was closed, or while the app was: show how it went, once.
+      if (!W.unseen) {   // this session never saw it end, so what the app recorded is all there is
+        W.deploy = last; W.lines = [...(last.lines || [])];
+        if (last.ok) { W.adopted = false; await finished(); } else W.logOpen = true;
+      }
+      W.step = "deploy"; outcome = true;
+      seen();
+    }
     else if (W.done) {
       // Opened again after it finished: the closing screen has been seen. Look at the account
       // afresh, so the Deploy step offers to update the deployment that is there now.
@@ -432,13 +482,14 @@
       catch { W.identity = null; }
     }
     W.unseen = false;
-    if (!W.identity && !W.deploy?.running) W.step = "account";
+    if (!W.identity && !W.deploy?.running && !outcome) W.step = "account";
     render();
   }
 
   function close() {
     W.open = false;
     $("#setup").hidden = true;
+    watchRollout();   // nothing to keep fresh while setup is closed
     if (W.deploy?.running) toast("The deploy keeps running. Reopen setup from Settings to watch it.");
   }
 
@@ -461,6 +512,19 @@
     if (e.key === "Enter" && e.target.id === "su-token") { e.preventDefault(); saveToken(); }
   });
   $("#setup-close").onclick = close;
+
+  // A deploy outlives the app. One that was still running when the app last quit is followed from
+  // here on, so its end is announced like any other's; one that ended meanwhile is shown when setup opens.
+  async function resume() {
+    let d;
+    try { d = await api().setup_deploy_status(); } catch { return; }
+    if (W.open || W.deploy) return;   // setup was opened meanwhile, and has it
+    if (d.running) { W.deploy = d; W.lines = [...(d.lines || [])]; follow(); }
+    else if (d.unseen && d.ok) toast("The deploy finished while the app was closed.", "success");
+    else if (d.unseen) toast("The deploy didn't finish. Run setup from Settings to see why.", "error");
+  }
+  if (window.pywebview?.api) resume();
+  else window.addEventListener("pywebviewready", resume, { once: true });
 
   window.Setup = { open, close, isOpen: () => W.open };
 })();

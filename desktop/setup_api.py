@@ -19,6 +19,7 @@ import signal
 import subprocess
 import threading
 import time
+import uuid
 from pathlib import Path
 
 import boto3
@@ -54,6 +55,37 @@ STAGES = [
     ("settle", "Waiting for the agent runtime to be ready", re.compile(r"^==> Waiting for the agent runtime")),
     ("ready", "Ready", re.compile(r"^==> Factory ready")),
 ]
+
+# The deploy must outlive the app, so it is started through this wrapper, which leaves the script's
+# exit code in a file whether or not the app is there to see it end. $0 is a name unique to this
+# deploy (how _is_deploy recognises the process), $1 the script, $2 the exit-code file.
+# Cancelling signals the whole process group. `trap :` lets the wrapper outlive that signal to record
+# the code, where `trap ''` would be inherited by the script, which would then ignore it too.
+DEPLOY_WRAPPER = 'trap : TERM INT HUP; bash "$1"; code=$?; echo "$code" > "$2.tmp" && mv "$2.tmp" "$2"; exit "$code"'
+_LINE_END = re.compile(rb"\r\n|\n|\r(?!\Z)")     # a trailing \r may be half of a \r\n still being written
+
+
+def deploy_files() -> tuple[Path, Path, Path]:
+    """The deploy's record in the app's state directory: its state file, its log, and the
+    file the wrapper leaves the script's exit code in."""
+    home = CONFIG_FILE.parent
+    return home / "deploy.json", home / "deploy.log", home / "deploy.exit"
+
+
+def _is_deploy(pid: int, name: str) -> bool:
+    """Whether process `pid` is the deploy that was started under `name`. A process id is
+    reused once its process is gone, so the id alone doesn't say."""
+    if not pid or not name:
+        return False
+    try:
+        if Path("/proc/self/cmdline").exists():
+            command = Path(f"/proc/{int(pid)}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+        else:   # macOS has no /proc
+            command = subprocess.run(["ps", "-ww", "-o", "command=", "-p", str(int(pid))], capture_output=True, text=True,
+                                     errors="replace", timeout=10, env={**os.environ, "PATH": tool_path()}).stdout
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return False
+    return name in command.split()
 
 
 FAMILIES = ("fable", "mythos", "opus", "sonnet", "haiku")          # shown in this order, most capable first
@@ -160,7 +192,7 @@ def apply_aws(profile: str, region: str) -> None:
 
 class SetupApi:
     _setup_run: dict | None = None
-    _setup_lock = threading.Lock()
+    _setup_lock = threading.RLock()     # re-entrant: setup_deploy looks for an earlier deploy while holding it
 
     # ---- where things stand ------------------------------------------------
 
@@ -202,7 +234,7 @@ class SetupApi:
             raise RuntimeError(f"Those credentials didn't work: {message}.{hint}") from None
 
         existing = self._setup_existing(region)
-        self._save_config(profile=profile, region=region)
+        self._save_config(profile=profile, region=region, account=identity["Account"])
         # The model saved in the factory's settings is the one in use; a deployment that has one
         # reads it at the start of each run, so it can change without a redeploy ("model_live").
         saved = self._saved_model()
@@ -617,6 +649,11 @@ class SetupApi:
         return self.setup_github_accounts()
 
     # ---- deploy ------------------------------------------------------------
+    #
+    # The deploy is a process of its own, not of the app: its output goes to a log file and its
+    # record to a state file, both in the app's state directory (deploy_files()), so quitting the
+    # app neither stops it nor loses it. `_setup_run` is this app session's view of it; a session
+    # that has none picks the deploy up from the state file (_setup_resume).
 
     def setup_deploy(self, options: dict | None = None) -> dict:
         """Run deploy/deploy.sh against the chosen account in the background.
@@ -624,7 +661,7 @@ class SetupApi:
         options = options or {}
         config = self._config()
         with self._setup_lock:
-            run = SetupApi._setup_run
+            run = self._setup_resume()      # one an earlier app session started counts too
             if run and run["running"]:
                 raise RuntimeError("A deploy is already running.")
             script = Path(os.environ.get("CLOUDAGENT_DEPLOY_SCRIPT") or DEPLOY_SCRIPT)
@@ -642,51 +679,173 @@ class SetupApi:
                 env["AWS_PROFILE"] = config["profile"]
             else:
                 env.pop("AWS_PROFILE", None)
-            proc = subprocess.Popen(["bash", str(script)], cwd=str(script.parent.parent), env=env, text=True,
-                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True, errors="replace")
-            run = {"proc": proc, "running": True, "ok": None, "error": None, "lines": [], "stage": "account",
-                   "started": time.time(), "finished": None, "runtime_arn": None, "cancelled": False, "dropped": 0}
+            _, log_file, exit_file = deploy_files()
+            log_file.parent.mkdir(parents=True, exist_ok=True)
+            exit_file.unlink(missing_ok=True)                      # the previous deploy's
+            name = f"cloudagent-deploy-{uuid.uuid4().hex}"
+            # Nothing of the deploy's is a pipe to the app, so it carries on when the app quits.
+            with open(log_file, "wb") as log:
+                proc = subprocess.Popen(["bash", "-c", DEPLOY_WRAPPER, name, str(script), str(exit_file)],
+                                        cwd=str(script.parent.parent), env=env, stdin=subprocess.DEVNULL, stdout=log,
+                                        stderr=subprocess.STDOUT, start_new_session=True)
+            run = self._setup_new_run({"pid": proc.pid, "name": name, "started": time.time(), "region": config["region"],
+                                       "account": config.get("account", ""), "log": str(log_file)}, proc)
             SetupApi._setup_run = run
+            self._setup_record(run)
         threading.Thread(target=self._setup_follow, args=(run,), daemon=True).start()
         return self.setup_deploy_status()
 
-    def _setup_follow(self, run: dict) -> None:
-        proc = run["proc"]
-        for line in proc.stdout:
-            line = line.rstrip("\n")
-            run["lines"].append(line)
-            if len(run["lines"]) > MAX_LOG_LINES:
-                run["dropped"] += len(run["lines"]) - MAX_LOG_LINES
-                del run["lines"][:-MAX_LOG_LINES]
-            for key, _, pattern in STAGES:
-                if pattern.search(line):
-                    run["stage"] = key
-            match = re.match(r"^agentRuntimeArn: (arn:aws:bedrock-agentcore:\S+)", line)
-            if match:
-                run["runtime_arn"] = match.group(1)
-        code = proc.wait()
-        run["finished"] = time.time()
-        if code == 0 and run["runtime_arn"]:
-            self._save_config(arn=run["runtime_arn"])
-            from desktop.factory_api import FactoryApi
-            FactoryApi._factory_stack = None
-            # The model just deployed becomes the saved default, which is what runs read from now on.
+    @staticmethod
+    def _setup_new_run(state: dict, proc: subprocess.Popen | None = None) -> dict:
+        """This session's view of a deploy: `state` is what its state file holds, and `proc` the
+        process when this session started it (a deploy from an earlier session is known by its id)."""
+        _, log_file, exit_file = deploy_files()
+        return {"proc": proc, "pid": int(state["pid"]), "name": str(state["name"]), "started": float(state["started"]),
+                "region": str(state.get("region") or ""), "account": str(state.get("account") or ""),
+                "log": Path(state.get("log") or log_file), "exit": exit_file,
+                "cancelled": bool(state.get("cancelled")), "settled": bool(state.get("settled")), "seen": bool(state.get("seen")),
+                "running": True, "ok": None, "error": None, "lines": [], "stage": "account", "finished": None,
+                "runtime_arn": None, "dropped": 0}
+
+    def _setup_record(self, run: dict) -> None:
+        """Write the deploy's state file: what a later app session needs to pick this deploy up."""
+        with self._setup_lock:
+            if SetupApi._setup_run is not run:
+                return
+            state = {"pid": run["pid"], "name": run["name"], "started": run["started"], "region": run["region"],
+                     "account": run["account"], "log": str(run["log"]), "cancelled": run["cancelled"],
+                     "settled": run["settled"], "seen": run["seen"]}
+            state_file = deploy_files()[0]
             try:
-                if getattr(self, "_factory", None) and self._config().get("model_id"):
-                    self._factory()
-                    store.set_default_model(self._config()["model_id"])
-            except Exception as exc:  # noqa: BLE001 - the deploy itself succeeded; agents fall back to the deployed model
-                run["lines"].append(f"(couldn't save the default model in the factory's settings: {exc})")
+                tmp = state_file.with_suffix(".tmp")
+                tmp.write_text(json.dumps(state, indent=2))
+                tmp.replace(state_file)
+            except OSError:
+                pass        # the deploy itself is unaffected; only a later session would miss it
+
+    def _setup_resume(self) -> dict | None:
+        """The deploy this app session knows of. When it knows of none, the one an earlier
+        session recorded: still running, it is followed from here on; ended, how it went is
+        settled now. One whose outcome has already been shown is history, and isn't picked up."""
+        with self._setup_lock:
+            run = SetupApi._setup_run
+            if run:
+                return run
+            state_file, _, exit_file = deploy_files()
+            try:
+                run = self._setup_new_run(json.loads(state_file.read_text()))
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                return None
+            # The id on record is only the deploy's while that process is still the deploy.
+            running = not exit_file.exists() and _is_deploy(run["pid"], run["name"])
+            if run["seen"] and not running:
+                return None
+            SetupApi._setup_run = run
+            if running:
+                threading.Thread(target=self._setup_follow, args=(run,), daemon=True).start()
+            else:
+                self._setup_follow(run)     # nothing to wait for: read the log and settle it
+            return run
+
+    @staticmethod
+    def _setup_alive(run: dict) -> bool:
+        """Whether the deploy's process is still there. Never true of another process that has
+        since been given the same id."""
+        proc = run["proc"]
+        return proc.poll() is None if proc else _is_deploy(run["pid"], run["name"])
+
+    def _setup_follow(self, run: dict) -> None:
+        """Read the deploy's log as it grows until its process has ended, then settle how it went."""
+        try:
+            log = open(run["log"], "rb")
+        except OSError as exc:
+            log = None
+            self._setup_line(run, f"(couldn't read the deploy's log: {exc})")
+        pending, asked = b"", 0.0
+        try:
+            while True:
+                if SetupApi._setup_run is not run:
+                    return                  # no longer the deploy this session is following
+                ended = run["exit"].exists()
+                # A process this session started is asked about with a poll(); another one by
+                # looking it up, which costs more, so once a second.
+                if not ended and (run["proc"] or time.monotonic() - asked >= 1):
+                    ended, asked = not self._setup_alive(run), time.monotonic()
+                # Read after asking, so everything written before the end is read.
+                chunk = log.read() if log else b""
+                *lines, pending = _LINE_END.split(pending + chunk)
+                for line in lines:
+                    self._setup_line(run, line.decode(errors="replace"))
+                if ended:
+                    break
+                if not chunk:
+                    time.sleep(0.1)
+        finally:
+            if log:
+                log.close()
+        if pending.rstrip(b"\r"):
+            self._setup_line(run, pending.rstrip(b"\r").decode(errors="replace"))
+        self._setup_finish(run)
+
+    @staticmethod
+    def _setup_line(run: dict, line: str) -> None:
+        run["lines"].append(line)
+        if len(run["lines"]) > MAX_LOG_LINES:
+            run["dropped"] += len(run["lines"]) - MAX_LOG_LINES
+            del run["lines"][:-MAX_LOG_LINES]
+        for key, _, pattern in STAGES:
+            if pattern.search(line):
+                run["stage"] = key
+        match = re.match(r"^agentRuntimeArn: (arn:aws:bedrock-agentcore:\S+)", line)
+        if match:
+            run["runtime_arn"] = match.group(1)
+
+    def _setup_finish(self, run: dict) -> None:
+        """The deploy's process has ended: work out how it went, and after a success save what
+        it deployed. The same whether it ended under this session's eyes or while no app was open."""
+        if run["proc"]:
+            try:
+                run["proc"].wait(timeout=10)        # it has written its exit code and is on its way out
+            except subprocess.TimeoutExpired:
+                pass
+        try:
+            code = int(run["exit"].read_text().strip())
+        except (OSError, ValueError):
+            code = None                             # it never got to write one: it was killed, or the machine went down
+        try:    # When it ended, which for a deploy that ended with no app open is not now.
+            ended_at = (run["exit"] if code is not None else run["log"]).stat().st_mtime
+        except OSError:
+            ended_at = time.time()
+        run["finished"] = max(ended_at, run["started"])
+        if code == 0 and run["runtime_arn"]:
+            if not run["settled"]:                  # once, not again each time an unseen outcome is read
+                self._save_config(arn=run["runtime_arn"])
+                from desktop.factory_api import FactoryApi
+                FactoryApi._factory_stack = None
+                # The model just deployed becomes the saved default, which is what runs read from now on.
+                try:
+                    if getattr(self, "_factory", None) and self._config().get("model_id"):
+                        self._factory()
+                        store.set_default_model(self._config()["model_id"])
+                except Exception as exc:  # noqa: BLE001 - the deploy itself succeeded; agents fall back to the deployed model
+                    run["lines"].append(f"(couldn't save the default model in the factory's settings: {exc})")
             run["ok"] = True
         else:
             run["ok"] = False
+            label = self._stage_label(run["stage"])
+            label = label[:1].lower() + label[1:]
             if run["cancelled"]:
                 run["error"] = "Deploy cancelled. Anything already created stays in the account; deploying again picks up where it left off."
+            elif code is None:
+                run["error"] = (f"The deploy was interrupted while {label}: its process ended without finishing, as it does when "
+                                "this machine restarts. Anything already created stays in the account; deploying again picks up "
+                                "where it left off.")
             else:
                 tail = [text for text in run["lines"][-40:] if text.strip()]
                 problem = next((text for text in reversed(tail) if re.search(r"error|denied|not authorized|failed|invalid", text, re.I)), tail[-1] if tail else "")
-                label = self._stage_label(run["stage"])
-                run["error"] = f"The deploy stopped while {label[:1].lower() + label[1:]}: {problem.strip()[:400]}"
+                run["error"] = f"The deploy stopped while {label}: {problem.strip()[:400]}"
+        run["settled"] = True
+        self._setup_record(run)
         run["running"] = False
 
     @staticmethod
@@ -695,8 +854,9 @@ class SetupApi:
 
     def setup_deploy_status(self, since: int = 0) -> dict:
         """Progress of the current (or last) deploy; `since` is how many log
-        lines the caller already has."""
-        run = SetupApi._setup_run
+        lines the caller already has. `unseen` says it has ended and the wizard
+        hasn't yet shown how (setup_deploy_seen)."""
+        run = self._setup_resume()
         stages = [{"key": key, "label": label} for key, label, _ in STAGES if key != "ready"]
         if not run:
             return {"started": False, "running": False, "stages": stages}
@@ -704,14 +864,29 @@ class SetupApi:
             "started": True, "running": run["running"], "ok": run["ok"], "error": run["error"], "stage": run["stage"],
             "stages": stages, "elapsed": round((run["finished"] or time.time()) - run["started"]),
             "lines": run["lines"][max(0, since - run["dropped"]):], "total_lines": run["dropped"] + len(run["lines"]),
-            "runtime_arn": run["runtime_arn"],
+            "runtime_arn": run["runtime_arn"], "unseen": not run["running"] and not run["seen"],
+            "account": run["account"], "region": run["region"],
         }
 
+    def setup_deploy_seen(self) -> None:
+        """The wizard has shown how the last deploy ended, so a later app session needn't."""
+        with self._setup_lock:
+            run = SetupApi._setup_run
+            if run and not run["running"] and not run["seen"]:
+                run["seen"] = True
+                self._setup_record(run)
+
     def setup_cancel_deploy(self) -> None:
-        run = SetupApi._setup_run
-        if run and run["running"]:
+        with self._setup_lock:
+            run = self._setup_resume()
+            if not run or not run["running"]:
+                return
             run["cancelled"] = True
+            self._setup_record(run)             # a later app session should know why it stopped, too
+            # Signal the deploy and nothing else: a process id on record may by now belong to another process.
+            if not self._setup_alive(run):
+                return
             try:
-                os.killpg(os.getpgid(run["proc"].pid), signal.SIGTERM)
+                os.killpg(os.getpgid(run["pid"]), signal.SIGTERM)
             except (ProcessLookupError, PermissionError):
                 pass
