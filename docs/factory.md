@@ -57,8 +57,9 @@ own, acceptance criteria, likely files, and the tasks it depends on. The
 plan is rejected and sent back if it has cycles, unknown dependencies, or
 missing fields.
 
-Each task becomes an issue in your tracker with a `Depends on #…` line, and
-the dispatcher holds a task until everything it depends on has merged.
+Each task becomes an issue in your tracker, linked there to the tasks it
+depends on, and the dispatcher holds a task until everything it depends on
+has merged.
 Independent tasks run in parallel.
 
 By default the sub-tasks are created with the `factory:proposed` label and
@@ -327,8 +328,9 @@ project's Configuration (`auto_merge`, off by default; `--auto-merge` when
 adding a project from the CLI) and you don't have to merge at all: each sync
 puts a finished pull request in the same merge queue once it is open, merges
 cleanly, and the repository's own CI has finished without a failure (a
-repository with no CI counts as passed). This is what lets a chain of issues
-that each say "Depends on #N" run from the first to the last without you. The
+repository with no CI counts as passed). This is what lets a chain of issues,
+each linked in the tracker as waiting for the one before it, run from the
+first to the last without you. The
 factory's checks and its reviewer have still run before the pull request
 opened, but nobody has read the diff, so use it where that is acceptable.
 What it leaves for a person:
@@ -351,8 +353,19 @@ request opening (or of its CI passing), and the work that depends on it starts
 right after. Without one, it happens on the next sync, a couple of minutes
 later at most.
 
-To avoid conflicts in the first place, write "Depends on #N" in an issue: it
-waits until #N merges.
+To avoid conflicts in the first place, make one issue wait for the other, in
+the tracker: the factory reads the tracker's dependency links and nothing
+else. The waiting issue starts once the one it is linked to has merged, or,
+when that is an issue the factory isn't working on, once it is closed. It can
+be an issue in another repository, Jira project or Linear team. A link added
+or removed takes effect on the next sync, for an issue no agent has started.
+
+A line in the description no longer does anything, on any tracker. Set the
+dependency with the tracker's own control: on GitHub, **Mark as blocked by**
+under an issue's Relationships; in Jira, a link of the "is blocked by" kind;
+in Linear, the **Blocked by** relation. Issues that were waiting because of
+such a line when this changed were linked in the tracker once, the first time
+their project was synced, so they go on waiting.
 
 ### A task too big for its budget
 

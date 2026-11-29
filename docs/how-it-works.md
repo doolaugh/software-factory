@@ -205,7 +205,9 @@ In order:
 4. **Dispatch.** For each `READY` item, in index order, skip it when:
    - the project or the whole factory is paused;
    - it has used up its attempts (it becomes `FAILED`);
-   - an issue it depends on isn't finished;
+   - an issue it waits for isn't finished. Those are the item's `deps`, which the sync takes from
+     the tracker's dependency links (section 6). One that is an item is finished when it is `DONE`;
+     one that isn't, when it is closed in the tracker;
    - the project's monthly token budget is spent;
    - the project has no free slot (the rest of that project's items are skipped too).
 
@@ -232,8 +234,26 @@ Two details:
 - An item whose issue was closed becomes `DONE`. One whose issue lost the label becomes `CANCELLED`.
   A cancelled item whose label came back is queued again, unless the label is only still there
   because the factory's own removal hasn't gone through (`unlabelling`, section 3).
-- `Depends on #12` lines in an issue body become the item's `deps`; the dispatcher holds the item
-  until each is done.
+- An item's `deps` are the issues the tracker's dependency links say it waits for, and nothing
+  else: the description is not consulted, and a line there naming another issue has no effect on
+  any tracker. The links are read on every sync, and when an issue is queued the moment it is
+  labelled (`sync.queue_issue`), so one added or removed in the tracker holds or releases an item
+  no agent has started from the next sync. The dispatcher holds the item until each is done
+  (section 5). The blocking issue doesn't have to be an item, or even be among the issues this
+  tracker lists (another repository, another team): the item then waits until it is closed.
+- If an issue's links can't be read, nothing is known about what it waits for, and an empty list
+  is never stored in place of an answer. An item that exists keeps the `deps` it has; an issue
+  that isn't an item yet is not queued until a sync can read them.
+
+**The one-time conversion** (`factory/convert.py`). `deps` used to come from the description.
+Before the first read of a project's links (its first sync, or the first issue queued for it),
+`link_stored_deps` writes the dependencies stored on its unfinished items to the tracker as links,
+so an issue that was waiting goes on waiting. Only a dependency that holds its item today and
+isn't linked yet is written, and descriptions are left as they are. `deps_linked_at` on the project
+record says it has run; it never runs again, so a link someone removes afterwards stays removed.
+A link the tracker refuses goes into the item's history (`link_failed`), and a `READY` item is taken
+back from the agents so that it cannot start early. Any other error stops the conversion: that sync
+fails for the project, the stored `deps` stay as they are, and the next sync starts it over.
 
 **Webhooks** make this immediate instead of waiting for the poll:
 
@@ -252,12 +272,30 @@ requested changes, CI failed, or someone commented a command (`/factory retry`,
 `/factory fix <text>`, `/factory cancel`, `/factory approve`). For other trackers a signed webhook
 only means "something changed", which triggers a sync.
 
+A dependency link added or removed on GitHub is handled as an event: GitHub sends
+`issue_dependencies`, and `normalize_webhook` reduces it to the same `issue_changed` event an edited
+issue produces, which syncs the project, so the item is held or released within seconds. A webhook
+made before that event was in the list the factory subscribes to doesn't receive it. There, and in
+Jira or Linear when their webhook doesn't report link changes, the change is picked up on the next
+sync, a poll later at most.
+
 A tracker adapter is a small class (`trackers/base.py`): list the issues waiting, read one, comment,
 label, create, close, and, where the tracker has them, read and set the dependency links between
 issues (`blocked_by`, `add_dependency`; an adapter that can says so with `can_depend`). GitHub, Jira
-and Linear exist; the GitHub one has dependency links, and names a blocking issue in another
-repository `owner/repo#N`. The code always lives on GitHub whatever the tracker, so pull requests
-and CI always go through `trackers/github.py`.
+and Linear exist, and each keeps the links in its own way:
+
+- **GitHub**: issue dependencies, read and set through the REST API. Reading them needs read
+  access to Issues for the factory's token, and setting them read and write (a fine-grained token's
+  "Issues" permission, a classic token's `repo` scope). A listing says how many each issue has, so
+  only an issue that has some costs a request. A blocking issue in another repository is named
+  `owner/repo#N`, and the token has to be able to read it.
+- **Jira**: issue links of one type, named by the tracker's `link_type` setting (`Blocks` unless
+  the site renamed or translated it). They come with every issue read, from any Jira project.
+- **Linear**: issue relations of type `blocks`. They come with every issue read, from any team.
+
+An adapter without them leaves `can_depend` off, and every item of such a project has empty `deps`.
+The code always lives on GitHub whatever the tracker, so pull requests and CI always go through
+`trackers/github.py`.
 
 ## 7. The sandbox
 
@@ -427,9 +465,9 @@ is told before the budget is gone, while there is still enough left to land some
   for the missing part. The pull request says it covers part of the issue and what is left.
 - **Filing it** (`_file_follow_up`, once the pull request is open or the branch is waiting at the
   review gate). The new issue is linked to this issue in the tracker as waiting for it, so it
-  starts only after this pull request merges and its agent sees the landed work. Its description
-  still ends with `Depends on #<this issue>` for now, because the sync reads that line until it
-  is switched to read the links. It is filed through `filing.file_issue`, in an order that
+  starts only after this pull request merges and its agent sees the landed work. That link is what
+  holds it: its description still ends with a line naming this issue, which nothing reads. It is
+  filed through `filing.file_issue`, in an order that
   cannot start it early: created without the label that hands it to the agents (a PRD follow-up
   with the `prd` label), then linked, then labelled. That label is the trigger label with
   `auto_approve_plans`, and it starts by itself; otherwise `factory:proposed`, and it waits in
@@ -623,9 +661,8 @@ An issue with the PRD label is planned, not coded.
      on the PRD item as `plan_unlinked` (issue id -> reason), and the comment on the PRD lists it.
      Releasing the plan skips it (step 4): a person links it in the tracker and adds the trigger
      label there.
-   - **The description still carries its dependency line** (`planner.task_body`). The sync reads
-     dependencies from the description today, so that line is what holds a sub-task until the
-     ones before it merge; it stays until the sync reads the tracker's links. `Part of #N` and
+   - **The description still carries its dependency line** (`planner.task_body`), which nothing
+     reads: the links are what hold a sub-task until the ones before it merge. `Part of #N` and
      the sub-issue link to the PRD (`parent_id`) stay.
 3. The plan and the issues created so far are saved on the item as it goes, so a retry after a
    crash reuses them and doesn't create duplicates. An issue is saved only after it has been
