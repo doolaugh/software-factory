@@ -116,7 +116,8 @@ def test_failures_go_back_to_the_agent_until_the_gate_passes_then_a_pr_opens(san
 
     # Only then did anything leave the sandbox.
     assert item["status"] == store.IN_REVIEW and item["pr_number"] == 7 and "lock_owner" not in item
-    assert item["tokens"]["input_tokens"] == 4050
+    # Four turns of the agent, and three reviews: one beside each gate run, counted toward the run's review rounds or not.
+    assert item["tokens"]["input_tokens"] == 4150
     branch = item["branch"]
     assert branch.startswith("factory/1-add-returns-the-wrong-result") and sandbox.branches() == [branch, "main"]
     assert _git(sandbox.remote, "show", f"{branch}:calc.py") == RIGHT
@@ -971,7 +972,8 @@ def test_an_agent_low_on_budget_lands_what_works_and_hands_on_the_rest(sandbox):
     assert refused[0].startswith("error: a follow-up is only for when")          # not a way out of an ordinary task
     prompts = sandbox.agent.prompts
     assert [("Budget notice from the factory" in p) for p in prompts] == [False, False, False, True, False]
-    assert "3,600 of its 7,200 tokens" in prompts[3] and "file_follow_up" in prompts[3]
+    # Three calls, and the stand-in reviewer's 55 tokens for each of the three reviews that ran beside failing checks.
+    assert "3,765 of its 7,200 tokens" in prompts[3] and "file_follow_up" in prompts[3]
     assert "covers part of the issue" in prompts[4]
 
     # The smaller change went out as a pull request that says so...
@@ -1106,10 +1108,11 @@ def test_a_run_that_reads_nearly_everything_from_the_cache_still_winds_down_and_
     item, _created = hands_on_the_rest(sandbox, monkeypatch)                     # a budget of 7,200 with 3 calls' worth kept back
     prompts = sandbox.agent.prompts
     assert [("Budget notice from the factory" in p) for p in prompts] == [False, False, False, True, False]
-    assert "3,600 of its 7,200 tokens" in prompts[3]
+    assert "3,765 of its 7,200 tokens" in prompts[3]
     assert item["status"] == store.IN_REVIEW and item["follow_up"] == "101"
-    # 5 model calls and the stand-in reviewer's 55 tokens. Each token is in the total once.
-    assert item["tokens"] == {"input_tokens": 5 * 1014 + 50, "output_tokens": 5 * 186 + 5, "cache_read_tokens": 5000, "cache_write_tokens": 50}
+    # 5 model calls and the stand-in reviewer's 55 tokens for each of 4 reviews: one beside each of the three gate
+    # runs that failed, and the one of the code that passed. Each token is in the total once.
+    assert item["tokens"] == {"input_tokens": 5 * 1014 + 4 * 50, "output_tokens": 5 * 186 + 4 * 5, "cache_read_tokens": 5000, "cache_write_tokens": 50}
     # The month's record has the same counts.
     assert store.get_usage("demo") == {"month": store.get_usage("demo")["month"], "runs": 1, **item["tokens"]}
 

@@ -4,17 +4,23 @@ The harness (agent/factory_run.py) sets the module-level state before each
 run: which checks the gate will apply, and the size limit for a plan.
 """
 
+import time
+
 from strands import tool
 
 from factory import planner
 
-from .. import checks, context
+from .. import checks, context, workspace
 from ..workspace import WORKSPACE_ROOT
 
 # Set by factory_run before the agent starts.
 gate_checks: list[checks.Check] = []
 check_timeout = 900
 baseline_failing: set[str] = set()
+# What the most recent run_checks found and a fingerprint of the files it ran on (workspace.fingerprint), so the
+# gate needn't run the same checks on the same files a second time. None when there is nothing it may use. It
+# lives in this process's memory and nowhere else: the agent's shell can't write it. Cleared at the start of a run.
+last_checks: dict | None = None
 plan_limit = 20
 submitted_plan: list[dict] | None = None
 progress_note = ""                    # the agent's own account of where the work stands (save_progress)
@@ -44,9 +50,17 @@ def run_checks() -> str:
     before your work is allowed out of the sandbox, and get back each
     failing check's stdout and stderr. Run this before you say you're done.
     """
+    global last_checks
     if not gate_checks:
         return "No checks are configured or detected for this repo. Verify your change another way and say how."
-    results = checks.run_all(gate_checks, WORKSPACE_ROOT, check_timeout)
+    last_checks = None      # this call is now the most recent one: what an earlier one found no longer stands
+    check_list, timeout = list(gate_checks), check_timeout
+    before = workspace.fingerprint()
+    results = checks.run_all(check_list, workspace.WORKSPACE_ROOT, timeout)
+    # Kept only when the files were the same before and after: results from a run during which something was
+    # edited (another tool call at the same time, say) describe neither state.
+    if before and workspace.fingerprint() == before:
+        last_checks = {"fingerprint": before, "results": results, "checks": check_list, "timeout": timeout, "at": time.time()}
     blocking = checks.blocking_failures(results, baseline_failing)
     lines = [f"{'PASS' if r.passed else 'SKIP' if r.unavailable else 'FAIL'}  {r.name}: {r.command}" for r in results]
     if not blocking:

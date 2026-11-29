@@ -554,6 +554,19 @@ def _uncommitted() -> str:
     return workspace.git("status", "--porcelain")
 
 
+def _already_checked(check_list: list, timeout: int, baseline: set[str]) -> dict | None:
+    """What the agent's most recent run_checks recorded (tools/factory.py), when running the checks again would
+    tell the gate nothing new: it ran these checks with this time limit, nothing the agent is responsible for
+    failed, and the files are still exactly the ones it ran on. None in every other case, and then the gate runs
+    the checks itself. The rule of agent/baseline.py: a pass is reused, a failure is run again."""
+    record = factory_tools.last_checks
+    if not record or record["checks"] != check_list or record["timeout"] != timeout:
+        return None
+    if checks.blocking_failures(record["results"], baseline):
+        return None
+    return record if workspace.fingerprint() == record["fingerprint"] else None
+
+
 async def _implement(run: Run) -> None:
     root = workspace.WORKSPACE_ROOT
     item, project = run.item, run.project
@@ -613,63 +626,114 @@ async def _implement(run: Run) -> None:
     summary = await run.ask(agent, _task_prompt(run, pack.markdown, check_list, source, baseline, "\n\n".join(setup_problems)),
                             steerable=True)
 
+    def read_diff(fork: str):
+        """A review of the diff as it is now (not awaited: the caller decides when)."""
+        diff = workspace.git("diff", fork, "HEAD")
+        return review.review(run.model_id, item.get("title") or "", "\n\n".join(filter(None, [
+            item.get("body") or "", run.instructions(), _partial_note(factory_tools.follow_up)])), diff)
+
     fix_rounds = review_rounds = 0
     results: list[checks.CheckResult] = []
-    verdict = None
+    verdict = None              # the last review of code whose checks passed: the one the pull request reports
+    reused = None               # set when the gate took its results from the agent's own run_checks
     while True:
-        run.phase("verifying", "running compiler, linter and tests")
         fork = workspace.git("merge-base", f"origin/{workspace.base_branch}", "HEAD")
-        if not workspace.git("log", "--oneline", f"{fork}..HEAD") and not _uncommitted():
+        changed = bool(workspace.git("log", "--oneline", f"{fork}..HEAD") or _uncommitted())
+        # The same checks on the same files in the same sandbox would say what the agent's run_checks already did.
+        reused = await asyncio.to_thread(_already_checked, check_list, timeout, baseline) if changed else None
+        review_due = bool(run.setting("review")) and review_rounds < run.setting("max_review_rounds")
+        # The reviewer reads the diff while the checks run instead of after them. Not when something is
+        # uncommitted: that round goes back to the agent whatever the checks say, and the diff isn't final.
+        beside = bool(changed and check_list and not reused and review_due and not _uncommitted()
+                      and not any(workspace.related_state(r)["dirty"] for r in run.linked))
+        run.phase("verifying", "the agent's run_checks passed on these same files: using its results" if reused
+                  else "running compiler, linter and tests; a reviewer is reading the diff at the same time" if beside
+                  else "running compiler, linter and tests")
+        if not changed:
             elsewhere = [r["name"] for r in run.linked if workspace.related_state(r)["commits"]]
             if elsewhere:
                 raise GaveUp(f"the agent only changed {', '.join(elsewhere)}, not this repository. Work that belongs entirely "
                              "to another repository should be an issue in that repository's own project", summary)
             raise GaveUp("the agent made no changes", summary)
-        results = await asyncio.to_thread(checks.run_all, check_list, root, timeout)
-        report = checks.failure_report(results, baseline)
-        dirty = _uncommitted()
-        if dirty:
-            report += ("\n\n" if report else "") + (
-                "## uncommitted changes\nCommit what belongs in the change and delete (or .gitignore) what doesn't:\n" + dirty[:3000])
-        for repo in run.linked:
-            left = workspace.related_state(repo)["dirty"]
-            if left:
-                dirty = dirty or left
+        reading = asyncio.ensure_future(read_diff(fork)) if beside else None
+        read = None             # what that review found, once it has finished
+        try:
+            results = reused["results"] if reused else await asyncio.to_thread(checks.run_all, check_list, root, timeout)
+            report = checks.failure_report(results, baseline)
+            dirty = _uncommitted()
+            if dirty:
                 report += ("\n\n" if report else "") + (
-                    f"## uncommitted changes in {repo['path']}\nCommit them inside that repository (or undo them):\n" + left[:2000])
-        failing = [r.name for r in checks.blocking_failures(results, baseline)] + (["uncommitted changes"] if dirty else [])
-        # A check that failed before the agent touched anything isn't held against it, but it didn't pass either: say so.
-        summaries = [{**r.summary(), "already_failing": r.name in baseline and not r.passed} for r in results]
-        excused = [s["name"] for s in summaries if s["already_failing"]]
-        run.keep("checks.json", json.dumps([{**s, "stdout": r.stdout[-20000:], "stderr": r.stderr[-20000:]} for s, r in zip(summaries, results)]))
-        run.note("checks", f"failing: {', '.join(failing)}" if failing
-                 else f"passed, except {', '.join(excused)}: already failing before the change, so not held against it" if excused
-                 else "all checks passed", checks=summaries, round=fix_rounds)
+                    "## uncommitted changes\nCommit what belongs in the change and delete (or .gitignore) what doesn't:\n" + dirty[:3000])
+            for repo in run.linked:
+                left = workspace.related_state(repo)["dirty"]
+                if left:
+                    dirty = dirty or left
+                    report += ("\n\n" if report else "") + (
+                        f"## uncommitted changes in {repo['path']}\nCommit them inside that repository (or undo them):\n" + left[:2000])
+            failing = [r.name for r in checks.blocking_failures(results, baseline)] + (["uncommitted changes"] if dirty else [])
+            # A check that failed before the agent touched anything isn't held against it, but it didn't pass either: say so.
+            summaries = [{**r.summary(), "already_failing": r.name in baseline and not r.passed} for r in results]
+            excused = [s["name"] for s in summaries if s["already_failing"]]
+            run.keep("checks.json", json.dumps([{**s, "stdout": r.stdout[-20000:], "stderr": r.stderr[-20000:]} for s, r in zip(summaries, results)]))
+            origin = {"source": "run_checks", "at": reused["at"]} if reused else None
+            run.note("checks", (f"failing: {', '.join(failing)}" if failing
+                                else f"passed, except {', '.join(excused)}: already failing before the change, so not held against it" if excused
+                                else "all checks passed")
+                     + ("; results from the agent's run_checks on the same files, not run again" if reused else ""),
+                     checks=summaries, round=fix_rounds, reused=origin)
 
-        if not dirty and all(r.passed for r in results):
-            # Every check passes on exactly what is committed: the next run that starts from this code (this branch
-            # reworked, or the base branch once this is squash-merged while up to date) needn't find that out again.
-            await asyncio.to_thread(baseline_cache.remember, run.pid, baseline_cache.key(root, setup, check_list, timeout),
-                                    results, run.item_id, "verify")
+            if not dirty and all(r.passed for r in results):
+                # Every check passes on exactly what is committed: the next run that starts from this code (this branch
+                # reworked, or the base branch once this is squash-merged while up to date) needn't find that out again.
+                await asyncio.to_thread(baseline_cache.remember, run.pid, baseline_cache.key(root, setup, check_list, timeout),
+                                        results, run.item_id, "verify")
+            if reading:
+                if not failing and not reading.done():
+                    run.phase("reviewing", "the checks passed; the review that started with them is still reading the diff")
+                try:
+                    read = await reading
+                except Exception as exc:  # noqa: BLE001
+                    if not failing:
+                        raise           # as when the review runs after the checks
+                    # The round goes back for the failures either way, and the fixed code is reviewed again.
+                    run.note("review_failed", f"the review beside the failing checks didn't finish ({type(exc).__name__}: {exc}); "
+                             "the failures go back to the agent without it")
+        finally:
+            if reading and not reading.done():
+                reading.cancel()        # nothing is left running when the round ends some other way (a lost lock)
 
         if failing:
+            findings = ""
+            if read:
+                # The review ran beside checks that failed. Its tokens are spent like any review's, and what it found
+                # goes back with the failures, but it isn't one of the run's review rounds and never the review the
+                # pull request reports: the fixed code is reviewed again.
+                unpublished, usage = read
+                run.spend(usage)
+                run.note("review", f"{unpublished['verdict']}: {unpublished['summary']} (read beside checks that failed, so not "
+                         "counted as a review round: the fixed code is reviewed again)", findings=unpublished["findings"][:20], counted=False)
+                findings = review.findings_report(unpublished) if unpublished["verdict"] == "request_changes" else ""
             fix_rounds += 1
             metrics.emit("FixRounds", project=run.pid)
             if fix_rounds > run.setting("max_fix_iterations"):
                 raise GaveUp(f"checks were still failing after {fix_rounds - 1} fix rounds: {', '.join(failing)}", report)
-            run.phase("fixing", f"sending failures back to the agent (round {fix_rounds})")
+            run.phase("fixing", f"sending failures back to the agent (round {fix_rounds})"
+                      + (", with what the reviewer found" if findings else ""))
             summary = await run.ask(agent, (
                 f"The factory ran the checks on your work and it can't leave the sandbox yet "
                 f"(fix round {fix_rounds} of {run.setting('max_fix_iterations')}). Here is the output of everything "
-                f"that failed. Find the root cause, fix it, commit, and confirm with run_checks.\n\n{report}"), steerable=True)
+                f"that failed. Find the root cause, fix it, commit, and confirm with run_checks.\n\n{report}"
+                + (f"\n\n## review findings\nA reviewer read your diff while the checks ran and found problems that must "
+                   f"also be fixed before the pull request is opened. Address each one in this same round (or, if one is "
+                   f"mistaken, say why in your reply):\n{findings}" if findings else "")), steerable=True)
             continue
 
-        if run.setting("review") and review_rounds < run.setting("max_review_rounds"):
+        if review_due:
             review_rounds += 1
-            run.phase("reviewing", "independent review of the diff")
-            diff = workspace.git("diff", fork, "HEAD")
-            verdict, usage = await review.review(run.model_id, item.get("title") or "", "\n\n".join(filter(None, [
-                item.get("body") or "", run.instructions(), _partial_note(factory_tools.follow_up)])), diff)
+            if not read:        # not read while the checks ran
+                run.phase("reviewing", "independent review of the diff")
+                read = await read_diff(fork)
+            verdict, usage = read
             run.spend(usage)
             run.note("review", f"{verdict['verdict']}: {verdict['summary']}", findings=verdict["findings"][:20])
             if verdict["verdict"] == "request_changes":
@@ -688,7 +752,7 @@ async def _implement(run: Run) -> None:
         "reviewer should look at closely, and how it was verified. "
         + ("Begin by saying that this covers part of the issue, and which part. " if follow_up else "")
         + "Reply with the description only."), notice=False)
-    await _publish(run, description or summary, results, baseline, verdict, fix_rounds, follow_up)
+    await _publish(run, description or summary, results, baseline, verdict, fix_rounds, follow_up, reused=bool(reused))
 
 
 def _partial_note(follow_up: dict | None) -> str:
@@ -745,9 +809,10 @@ def _file_follow_up(run: Run, follow_up: dict, tracker, pr_url: str = "") -> str
 
 
 async def _publish(run: Run, description: str, results: list, baseline: set[str], verdict: dict | None, fix_rounds: int,
-                   follow_up: dict | None = None) -> None:
+                   follow_up: dict | None = None, reused: bool = False) -> None:
     """The only place work leaves the sandbox. Re-checks the lock first: an
-    agent that lost its item must not push."""
+    agent that lost its item must not push. `reused`: the results are the ones
+    the agent's own run_checks produced on these same files."""
     item, project = run.item, run.project
     rework = item.get("rework") or {}
     tracker = trackers.for_project(project)
@@ -763,6 +828,10 @@ async def _publish(run: Run, description: str, results: list, baseline: set[str]
     if results:
         body += ["**Verification** (run by the factory in the sandbox before this left it)", "",
                  checks.markdown_table(results, baseline), ""]
+        if reused:
+            body += ["These results are from the agent's own `run_checks`: the factory ran these checks when the agent "
+                     "asked, on exactly the files in this pull request, so it did not run them a second time. The times "
+                     "are from that run.", ""]
     else:
         body += ["**Verification:** no checks were configured or detected for this repo.", ""]
     if fix_rounds:
@@ -933,6 +1002,7 @@ async def run(payload: dict) -> None:
     threading.Thread(target=task.live, daemon=True).start()
     steer.start(task.pid, task.item_id, payload["item"].get("steer_seen") or "", task.steered, notice=task.budget_notice)
     factory_tools.progress_note, factory_tools.follow_up, factory_tools.follow_up_allowed = "", None, False
+    factory_tools.last_checks = None      # what an earlier run's run_checks found is never this run's
     try:
         task.phase("setup", "cloning the repo and installing dependencies")
         if not (task.item.get("rework") or task.item.get("kind") == "prd"):

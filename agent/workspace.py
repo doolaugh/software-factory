@@ -6,10 +6,13 @@ agents"), so a single fixed workspace directory is naturally scoped to one
 task - there's no risk of two tasks' checkouts colliding.
 """
 
+import hashlib
+import json
 import os
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from urllib.parse import urlparse
@@ -248,6 +251,35 @@ def snapshot() -> str:
     finally:
         index.unlink(missing_ok=True)
     return patch if patch.strip() and len(patch) <= MAX_SNAPSHOT_BYTES else ""
+
+
+def _worktree_tree(repo: Path) -> str:
+    """The tree `git add -A` would commit in `repo`: the tracked files as they are in the working copy, plus
+    the untracked files git doesn't ignore. Staged into a copy of the index, as `snapshot` does."""
+    with tempfile.TemporaryDirectory(prefix="fingerprint-") as scratch:
+        index = Path(scratch) / "index"
+        env = {**os.environ, "GIT_INDEX_FILE": str(index)}
+        if (repo / ".git" / "index").exists():
+            shutil.copyfile(repo / ".git" / "index", index)
+        subprocess.run(["git", "add", "-A"], cwd=repo, env=env, check=True, capture_output=True, timeout=300)
+        return subprocess.run(["git", "write-tree"], cwd=repo, env=env, check=True, capture_output=True, text=True,
+                              timeout=300).stdout.strip()
+
+
+def fingerprint() -> str | None:
+    """Names the contents of every file that would go into the pull request, committed or not: in the checkout
+    and in every related repository cloned beside it, the tracked files as they are in the working copy plus the
+    untracked files git doesn't ignore. Committing doesn't change it; any edit, new file or deletion does. Files
+    git ignores are left out: test runs rewrite their own caches. None when it can't be computed, which must be
+    read as "different from everything". Safe to take while the agent is using git."""
+    try:
+        beside = related_root()
+        repos = [WORKSPACE_ROOT] + sorted(d for d in (beside.iterdir() if beside.is_dir() else []) if (d / ".git").exists())
+        trees = [[repo.name if repo != WORKSPACE_ROOT else "", _worktree_tree(repo)] for repo in repos]
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"[workspace] couldn't fingerprint the files: {exc}")
+        return None
+    return hashlib.sha256(json.dumps(trees).encode()).hexdigest() if all(tree for _, tree in trees) else None
 
 
 def restore(patch: str, message: str) -> bool:
