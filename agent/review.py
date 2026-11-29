@@ -34,7 +34,8 @@ Report only problems that matter:
 - unrelated edits, leftover debugging code, or files that shouldn't be committed
 
 Do not report style preferences, naming, or anything a linter enforces. The \
-compiler, linter and tests have already passed. If the change is acceptable, \
+compiler, linter and tests are run separately, usually while you read, and \
+what they find is reported without you. If the change is acceptable, \
 approve it; an empty findings list is a good review.
 
 End your reply with a JSON object and nothing after it:

@@ -27,14 +27,21 @@ SQS and API Gateway.
    import, what imports them, their tests), HTTP routes and API schema
    files, declared dependencies, and excerpts.
 4. **Code.** The agent works the issue. It can ask for more context
-   (`get_code_context`) and run the gate itself (`run_checks`).
+   (`get_code_context`) and run the gate itself (`run_checks`). When it
+   ends on a passing `run_checks` and changes no file afterwards
+   (committing is not a change), the gate in step 5 uses those results
+   instead of running the same checks on the same files again. The item's
+   history and the pull request say so.
 5. **Verify and self-correct.** The harness, not the model, runs the repo's
    checks. For each failing check it captures stdout and stderr separately
    and sends them straight back to the agent as its next message. This
    repeats until everything passes or the fix rounds run out (5 by default).
 6. **Review.** A second agent with a fresh context reviews the diff against
-   the issue. Blocking findings go back to the coding agent, then step 5
-   runs again.
+   the issue. It reads the diff while step 5's checks run, not after them.
+   Blocking findings go back to the coding agent, then step 5 runs again.
+   If the checks fail, the findings go back with the failures in one
+   message, and the fixed code is reviewed again before anything is
+   published.
 7. **Publish.** Only now does anything leave the sandbox: the harness
    re-checks the lock, pushes the branch and opens the pull request, with
    the verification results in its description. The item becomes
@@ -675,7 +682,7 @@ Per project, all adjustable in its config (`factory/config.py:DEFAULTS`):
 | `max_agents` | 3 | sandboxes working the project at once |
 | `max_attempts` | 3 | fresh sandboxes tried before an item is `FAILED` |
 | `max_fix_iterations` | 5 | check-and-fix rounds inside one sandbox |
-| `max_review_rounds` | 2 | reviewer-and-fix rounds |
+| `max_review_rounds` | 2 | reviewer-and-fix rounds. Only a review of code whose checks passed counts: one that ran beside failing checks goes back with the failures and uses no round |
 | `max_rework_rounds` | 3 | times a PR is automatically reworked after review or CI |
 | `max_tokens` | 4,000,000 | model tokens per attempt, cached ones included |
 | `wind_down_turns` | 30 | model calls' worth of budget kept back so a task that is too big can still land a smaller change; 0 turns this off |

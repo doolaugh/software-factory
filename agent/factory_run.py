@@ -11,11 +11,13 @@ A coding task goes through:
                earlier run on exactly this code (agent/baseline.py)
     context    build the code context pack for the issue (agent/context.py)
     coding     the agent works the issue
-    verifying  the harness runs compiler / linter / tests (agent/checks.py);
-               failures go straight back to the agent with stdout + stderr,
-               and this repeats until they pass or the rounds run out
-    reviewing  a second agent reviews the diff; blocking findings go back to
-               the coding agent, then verifying runs again
+    verifying  the harness runs compiler / linter / tests (agent/checks.py), unless
+               the agent's last run_checks passed on exactly these files: then it
+               uses those results. Failures go straight back to the agent with
+               stdout + stderr, and this repeats until they pass or the rounds run out
+    reviewing  a second agent reviews the diff, while the checks run when they do;
+               blocking findings go back to the coding agent (with the failures,
+               when the checks failed too), then verifying runs again
     publishing only now does anything leave the sandbox: push the branch,
                open the pull request, report on the issue
 

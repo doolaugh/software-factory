@@ -260,7 +260,10 @@ def _worktree_tree(repo: Path) -> str:
         index = Path(scratch) / "index"
         env = {**os.environ, "GIT_INDEX_FILE": str(index)}
         if (repo / ".git" / "index").exists():
-            shutil.copyfile(repo / ".git" / "index", index)
+            # With the index's own modification time. Git only trusts a file's size and time over its contents when
+            # the file is older than the index; a copy stamped "now" would hide a same-size edit made right after
+            # the agent's last `git add`.
+            shutil.copy2(repo / ".git" / "index", index)
         subprocess.run(["git", "add", "-A"], cwd=repo, env=env, check=True, capture_output=True, timeout=300)
         return subprocess.run(["git", "write-tree"], cwd=repo, env=env, check=True, capture_output=True, text=True,
                               timeout=300).stdout.strip()

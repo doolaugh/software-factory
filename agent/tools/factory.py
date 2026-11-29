@@ -1,7 +1,8 @@
 """Tools the factory gives its agents on top of the usual shell and file tools.
 
 The harness (agent/factory_run.py) sets the module-level state before each
-run: which checks the gate will apply, and the size limit for a plan.
+run: which checks the gate will apply, and the size limit for a plan. It
+also clears what run_checks recorded for the gate (`last_checks`).
 """
 
 import time

@@ -5,6 +5,7 @@ import asyncio
 import json
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -1340,6 +1341,17 @@ def test_the_fingerprint_names_the_files_that_would_be_published_and_leaves_the_
     assert workspace.fingerprint() == edited                               # one it does ignore
     (repo / "calc.py").chmod(0o755)
     assert workspace.fingerprint() != edited                               # what git records of a file's mode
+
+    # An edit that keeps a file's size, made in the same second as the agent's `git add`, and looked at later:
+    # only the index's own age tells git to read the file instead of trusting its size and time.
+    while time.time() % 1 > 0.05:
+        time.sleep(0.005)
+    (repo / "calc.py").write_text(RIGHT)
+    _git(repo, "add", "calc.py")
+    with open(repo / "calc.py", "r+") as same_file:
+        same_file.write(WRONG)
+    time.sleep(1.1)
+    assert _git(repo, "cat-file", "-p", f"{workspace._worktree_tree(repo)}:calc.py") == WRONG
 
     related = tmp_path / "related" / "api"                                 # a related repository counts the same way
     _git(tmp_path, "clone", "-q", str(repo), str(related))

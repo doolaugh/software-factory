@@ -45,7 +45,8 @@ class CheckResult:
     stderr: str
     seconds: float
     timed_out: bool = False
-    reused: bool = False       # taken from an earlier run on the same code (agent/baseline.py), not run this time
+    reused: bool = False       # taken from an earlier run on the same code (agent/baseline.py), not run this time.
+                               # Only that: a gate that used the agent's own run_checks says so on its `checks` event
 
     @property
     def passed(self) -> bool:

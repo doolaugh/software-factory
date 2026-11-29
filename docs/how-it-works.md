@@ -358,9 +358,9 @@ Three threads start first: the lock heartbeat, the live view writer and the stee
 | `setup` | Clone the base branch and create `factory/<issue>-<title>-a<attempt>` (or resume the rework branch). Clone related repositories. Install dependencies. Establish the baseline (section 10). |
 | `context` | Build the code context pack for the issue (`agent/context.py`). |
 | `coding` | One agent turn: the issue, the checks, project instructions, the context pack. |
-| `verifying` | The harness runs every check. No changes at all ends the run. |
-| `fixing` | Failures, or uncommitted files, go back to the same agent. Up to `max_fix_iterations` (5) rounds, each followed by `verifying`. |
-| `reviewing` | A second agent reads the diff. Blocking findings go back to the coding agent, then `verifying` again. Up to `max_review_rounds` (2). |
+| `verifying` | The gate. The harness runs every check, unless the agent's last `run_checks` passed on exactly these files: then it uses those results (section 10). While the checks run, the reviewer reads the diff. No changes at all ends the run. |
+| `fixing` | Failures, or uncommitted files, go back to the same agent, together with any blocking findings of a review that ran beside the failing checks. Up to `max_fix_iterations` (5) rounds, each followed by `verifying`. |
+| `reviewing` | A second agent reads the diff: beside the gate's checks when they run, after them when their results were reused. The phase is shown only while the review is all the run is waiting for. Blocking findings go back to the coding agent, then `verifying` again. Up to `max_review_rounds` (2), counting only reviews of code whose checks passed. |
 | `publishing` | The agent writes the pull request description. The harness pushes and opens the pull request, or leaves it at the review gate. |
 
 Notes on each:
@@ -596,6 +596,64 @@ there and fail in a fresh sandbox. The next run on that code would then be asked
 it didn't cause. The fix it would make (declaring the dependency) is the right one, but it lands on
 the wrong issue.
 
+**The gate** is the `verifying` step of a run (`_implement` in `agent/factory_run.py`): the checks,
+run by the harness after the agent says it is done, on whatever is in the checkout. It decides
+whether the work may leave the sandbox. Two things keep it from repeating work, and neither changes
+which checks run or what counts as passing.
+
+*A passing `run_checks` is not run again.* The agents usually end on `run_checks`, which runs the
+same commands with the same time limit, and then commit. Running them once more on the same files in
+the same sandbox tells the factory nothing new, so the gate uses those results when all of this
+holds:
+
+- **The files are the same.** Each `run_checks` call records its results with a fingerprint of the
+  files (`workspace.fingerprint`). The gate takes the fingerprint again and compares. It covers the
+  contents of everything that would go into the pull request, committed or not: tracked files as
+  they are in the working copy plus untracked files git doesn't ignore, in the checkout and in every
+  related repository. It is the tree hash of `git add -A` into a copy of the index, so the agent's
+  own index is never touched. Committing doesn't change it; any edit, new file or deletion does.
+  Files git ignores are left out: test runs rewrite their own caches.
+- **It was the most recent `run_checks`, and nothing the agent is responsible for failed in it.** A
+  pass is reused, a failure is run again: the baseline's rule. A check that was already failing
+  before the change stays excused, and is still reported as failing before the change.
+- **The checks and the time limit are the gate's own.** They are fixed for a run.
+
+In every other case the gate runs the checks in full: any difference in the files, a failing
+`run_checks`, none at all, or a fingerprint that couldn't be computed. There is no setting to force
+a re-run.
+
+- **The record is not a file.** It is in the sandbox process's memory
+  (`agent/tools/factory.py`, `last_checks`), where the agent's shell can't write it. The
+  harness clears it at the start of every run.
+- **A file that changes during `run_checks` leaves no record.** The fingerprint is taken before the
+  checks start and again after they end, and nothing is kept when the two differ.
+- **Everything else at the gate happens every time:** the "no changes" test, sending uncommitted
+  files back, `checks.json`, the `checks` event, and remembering a clean pass for the next run's
+  baseline.
+- **Visible.** The `checks` event says "results from the agent's run_checks on the same files, not
+  run again" and carries `reused: {"source": "run_checks", "at": ...}`. The pull request's
+  verification section says the same. The times shown are those of the run that produced the
+  results. A check's own `reused: true` keeps its one meaning: a baseline result taken from an
+  earlier run.
+
+*The reviewer reads the diff while the checks run.* When the gate does run the checks, review is on,
+review rounds remain and nothing is uncommitted (here or in a related repository), the review of
+`fork..HEAD` starts at the same moment as the checks, and the gate waits for both. The phase stays
+`verifying`; it becomes `reviewing` only if the checks pass and the review is still going. With
+uncommitted files no review starts: the round goes back to the agent anyway and the diff isn't
+final. When the results were reused there is nothing to run alongside, and the review follows.
+
+- **The checks pass:** the verdict is used as before. It counts toward `max_review_rounds`, and
+  blocking findings go back to the agent.
+- **The checks fail:** the gate waits for the review, then sends the agent one message with the
+  failures and any blocking findings, as one fix round. That review does not count toward
+  `max_review_rounds`, and it is never the review the pull request reports: after the fix the diff
+  is reviewed again. Its history entry is a `review` event with `counted: false`. If the reviewer
+  raises in such a round, the failures go back alone (`review_failed` in the history).
+- **Tokens.** Every review's usage is added to the run's total, counted as a review round or not.
+- **The cost, accepted:** when checks fail quickly the round waits for the review before the agent
+  is sent back, and that review's tokens are spent on a diff that is about to change.
+
 ## 11. Leaving the sandbox: publishing
 
 `factory_run._publish` is the only place work leaves the sandbox.
@@ -612,7 +670,9 @@ the wrong issue.
 5. Release the lock and report on the issue.
 
 The pull request body carries the agent's description, the closing reference, a verification table
-(each check and how it ended), how many fix rounds were needed, and the reviewer's verdict.
+(each check and how it ended, with a line saying so when the results are the ones the agent's own
+`run_checks` produced on the same files), how many fix rounds were needed, and the reviewer's
+verdict: always from the last review of code whose checks passed.
 
 Publishing clears `conflicted`: the branch just changed, so an earlier "it conflicts" no longer
 describes it.
@@ -972,8 +1032,11 @@ before it is merged: `docker build --platform linux/arm64 -t sf-sandbox-test .`,
 container with a clean export of the repo. The suite takes about 55 seconds there.
 
 **Keeping the suite fast matters more here than in most projects.** A run executes the project's
-checks for the baseline, for every `run_checks` call the agent makes, and for every verify round:
-five to ten times per item. Layout tests are where the time goes, so they follow three rules:
+checks for the baseline, for every `run_checks` call the agent makes, and for every verify round
+whose files are not the ones a passing `run_checks` just ran on (section 10): several times per
+item. It was five to ten before the gate reused those results, which saves a gate run where the
+agent ended on a passing `run_checks`. Layout tests are where the time goes, so they follow three
+rules:
 
 - One colour scheme, unless colour is what the test is about.
 - Assert what the user needs (nothing overlaps, it stays on one row, the text is inside its card),
