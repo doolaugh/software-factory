@@ -447,6 +447,36 @@
   }
 
   // ---------------------------------------------------------------- conversation -> issues
+  const ref = (id) => (/^\d+$/.test(String(id)) ? `#${id}` : String(id));   // an issue's id as factory.js writes it
+
+  /** One thing a draft waits for, as a chip that can be removed: an open issue, by number and title, or another
+      draft of this batch (`draft`: its key), by its title. What fileIssues sends is read back off these chips. */
+  function draftDepHtml({ issue, draft, title }) {
+    const name = title || "(untitled)";
+    return issue !== undefined
+      ? `<span class="f-dep" role="listitem" data-dep-issue="${esc(issue)}"><span class="f-id">${esc(ref(issue))}</span><span class="t">${esc(name)}</span>`
+        + `<button type="button" data-dep-remove aria-label="Remove ${esc(ref(issue))}" title="Remove">${ICONS.x}</button></span>`
+      : `<span class="f-dep" role="listitem" data-dep-draft="${esc(draft)}"><span class="t">${esc(name)}</span>`
+        + `<button type="button" data-dep-remove aria-label="Remove ${esc(name)}" title="Remove">${ICONS.x}</button></span>`;
+  }
+
+  /** Keep the chips true to the drafts they name: a draft's chip carries its title as it is now, is crossed out
+      while that draft is unticked (it is not filed, so nothing waits for it) and goes when the draft has gone.
+      A draft that waits for nothing shows no row. */
+  function syncDraftDeps() {
+    const drafts = new Map($$("#as-issues-list .as-draft").map((d) => [d.dataset.key, d]));
+    for (const chip of $$("#as-issues-list [data-dep-draft]")) {
+      const d = drafts.get(chip.dataset.depDraft);
+      if (!d) { chip.remove(); continue; }
+      const name = $(".as-draft-title", d).value.trim() || "(untitled)", kept = $("input[type=checkbox]", d).checked;
+      $(".t", chip).textContent = name;
+      $("button", chip).setAttribute("aria-label", `Remove ${name}`);
+      chip.classList.toggle("off", !kept);
+      chip.title = kept ? "Another issue in this list. It is filed first." : "Unticked, so it is not filed and this issue will not wait for it.";
+    }
+    for (const row of $$("#as-issues-list .as-draft-deps")) row.hidden = !$(".f-dep", row);
+  }
+
   /** Draft the issues this conversation adds up to and show them for checking. Nothing is filed yet. */
   async function draftIssues() {
     if (A.running) return void toast("Wait for the assistant to finish answering first.", "error");
@@ -471,8 +501,11 @@
     }
     $("#as-issues-queue-row").hidden = false;
     lede.textContent = `Drafted by ${drafted.model_id}. Untick any you don't want and edit the rest; the agents see only what's written here, not the conversation.`;
+    const titles = new Map(drafted.issues.map((d) => [d.key, d.title]));
+    const deps = (d) => [...(d.depends_on || []).map((id) => ({ issue: id, title: drafted.open_issues?.[id] })),
+                         ...(d.depends_on_drafts || []).filter((k) => titles.has(k)).map((k) => ({ draft: k, title: titles.get(k) }))];
     list.innerHTML = drafted.issues.map((d, n) => `
-      <div class="as-draft" data-draft="${n}">
+      <div class="as-draft" data-draft="${n}" data-key="${esc(d.key ?? n)}">
         <div class="as-draft-head">
           <input type="checkbox" checked aria-label="File this issue">
           <input class="as-draft-title" value="${esc(d.title)}" spellcheck="false" aria-label="Title">
@@ -481,6 +514,7 @@
           </select>
         </div>
         <textarea rows="6" aria-label="Description">${esc(d.body)}</textarea>
+        <div class="as-draft-deps"><span class="as-draft-deps-label">Waits for</span><div class="f-deps-chosen" role="list" aria-label="Waits for">${deps(d).map(draftDepHtml).join("")}</div></div>
       </div>`).join("");
     $("#as-issues-queue").checked = true;
     const count = () => {
@@ -492,15 +526,26 @@
       $("#as-issues-queue-text").textContent = queue ? "Agents start on them right away."
         : "They are only created. Hand each over from the board's Backlog column when you want it done.";
     };
-    list.onchange = $("#as-issues-queue").onchange = count;
+    list.onchange = () => { count(); syncDraftDeps(); };
+    $("#as-issues-queue").onchange = count;
+    list.oninput = (e) => { if (e.target.matches(".as-draft-title")) syncDraftDeps(); };
+    list.onclick = (e) => {
+      const chip = e.target.closest("[data-dep-remove]")?.closest(".f-dep");
+      if (chip) { chip.remove(); syncDraftDeps(); }
+    };
     count();
+    syncDraftDeps();
   }
 
   async function fileIssues(e) {
     e.preventDefault();
     const submit = $("#as-issues-submit");
+    // What each kept draft waits for is what its chips still say. One on an unticked draft is left out here as
+    // it is left out there (assistant_file_issues drops a key that is no draft's among the ones it is sent).
     const issues = $$("#as-issues-list .as-draft").filter((d) => $("input[type=checkbox]", d).checked).map((d) => ({
-      title: $(".as-draft-title", d).value, body: $("textarea", d).value, kind: $("select", d).value }));
+      key: d.dataset.key, title: $(".as-draft-title", d).value, body: $("textarea", d).value, kind: $("select", d).value,
+      depends_on: $$("[data-dep-issue]", d).map((c) => c.dataset.depIssue),
+      depends_on_drafts: $$("[data-dep-draft]:not(.off)", d).map((c) => c.dataset.depDraft) }));
     if (!issues.length || submit.disabled) return;
     submit.disabled = true;
     submit.innerHTML = '<span class="spinner"></span>Filing…';
@@ -508,19 +553,32 @@
     const queue = $("#as-issues-queue").checked;
     try { result = await call("assistant_file_issues", A.project, issues, A.item, queue); } catch { submit.disabled = false; submit.textContent = "Try again"; return; }
     const n = result.filed.length;
+    // Filed, asked to be handed over and was not: a dependency link could not be set. The chat's note says which and why.
+    const held = queue ? result.filed.filter((f) => f.queued === false).length : 0;
+    const heldText = `${held} ${held === 1 ? "was" : "were"} filed but not handed to the agents: the chat says why`;
     if (result.failed.length) {
       // Keep the ones that didn't go through on screen, with the reason.
-      const failed = new Map(result.failed.map((f) => [f.title.trim(), f.error]));
+      const failed = new Map(result.failed.map((f) => [f.key, f.error]));
+      // A draft that waited for one filed just now waits for the issue it became, so trying again keeps the dependency.
+      for (const f of result.filed) {
+        for (const chip of $$("#as-issues-list [data-dep-draft]").filter((c) => c.dataset.depDraft === f.key)) {
+          chip.outerHTML = draftDepHtml({ issue: f.item_id, title: f.title });
+        }
+      }
       for (const d of $$("#as-issues-list .as-draft")) {
-        const why = failed.get($(".as-draft-title", d).value.trim().replace(/\s+/g, " "));
+        const why = failed.get(d.dataset.key);
+        $(".dr-note", d)?.remove();
         if (why && $("input[type=checkbox]", d).checked) d.insertAdjacentHTML("beforeend", `<div class="dr-note bad">${esc(why)}</div>`); else d.remove();
       }
+      syncDraftDeps();
       submit.disabled = false;
       submit.textContent = "Try the rest again";
-      toast(n ? `Filed ${n}; ${result.failed.length} couldn't be filed` : "None could be filed", "error");
+      toast(n ? `Filed ${n}; ${result.failed.length} couldn't be filed${held ? `; ${heldText}` : ""}` : "None could be filed", "error");
     } else {
       closeModals();
-      toast(queue ? `Handed ${n} issue${n === 1 ? "" : "s"} to the agents` : `Filed ${n} issue${n === 1 ? "" : "s"} to the backlog`, "success");
+      if (held) toast(held === n ? `Filed ${n} issue${n === 1 ? "" : "s"}, but ${held === 1 ? "it was" : "they were"} not handed to the agents: the chat says why`
+        : `Handed ${n - held} issue${n - held === 1 ? "" : "s"} to the agents; ${heldText}`, "error");
+      else toast(queue ? `Handed ${n} issue${n === 1 ? "" : "s"} to the agents` : `Filed ${n} issue${n === 1 ? "" : "s"} to the backlog`, "success");
     }
     poll();
     window.Factory?.refresh?.();

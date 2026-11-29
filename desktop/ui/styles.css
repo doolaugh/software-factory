@@ -1407,7 +1407,14 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 .as-draft-head input[type=checkbox] { accent-color: var(--accent); width: 16px; height: 16px; }
 .as-draft textarea { width: 100%; font-size: 12.5px; line-height: 1.5; resize: vertical; }
 .as-draft:has(.as-draft-head input[type=checkbox]:not(:checked)) > textarea,
+.as-draft:has(.as-draft-head input[type=checkbox]:not(:checked)) > .as-draft-deps,
 .as-draft:has(.as-draft-head input[type=checkbox]:not(:checked)) .as-draft-title { opacity: 0.45; }
+/* What a draft waits for: the issue form's chips (.f-dep), after a label. One on a draft that is unticked is crossed out. */
+.as-draft-deps { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.as-draft-deps-label { flex: none; color: var(--muted); font-size: 12.5px; }
+.as-draft-deps .f-deps-chosen { flex: 1; min-width: 0; }
+.as-draft-deps .f-dep.off { border-style: dashed; }
+.as-draft-deps .f-dep.off .t { color: var(--muted); text-decoration: line-through; }
 /* The Settings dialog's command to copy: one block as wide as its field. The command scrolls sideways in the room
    left of the icon, which stays at the right end; the button is drawn over the block's padding and adds no height. */
 .set-copy { display: flex; align-items: center; gap: 8px; padding: 7px 10px; border-radius: var(--radius); background: var(--bg-subtle); }

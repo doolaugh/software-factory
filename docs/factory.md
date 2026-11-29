@@ -557,6 +557,18 @@ either hand them to the agents together or, with **Hand to agents now** off,
 only add them to the backlog. The chat notes what was filed, so the
 assistant doesn't file the same work again.
 
+On a tracker whose dependency links the factory can set, a draft can wait for
+other work: for open issues of the project, and for other drafts in the same
+list. Each draft shows what it waits for as chips under its description, an
+open issue by number and title and another draft by its title, and each chip
+can be removed. The drafts are filed in the order that needs, a draft after
+the ones it waits for, and each is linked in the tracker to the issues they
+became. A dependency on a draft you unticked is dropped. If a draft can't be
+filed, the ones that wait for it are not filed either and stay in the list
+with the reason, so **Try the rest again** files them in order. If an issue is
+filed but one of its links can't be set, it is not handed to the agents, and
+the chat's note says which link is missing and why.
+
 ### From Claude Code
 
 If you work in Claude Code, it can hand work to the factory from your own
