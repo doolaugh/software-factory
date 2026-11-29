@@ -170,6 +170,22 @@ def test_paused_projects_and_the_global_pause_start_nothing(project, tracker, mo
     assert result["synced"] == 1 and result["started"] == 1
 
 
+def test_the_monthly_budget_counts_cached_tokens_once(project, tracker):
+    """A month's input tokens are all input, cached or not. The cache counts say how much of it was cached:
+    they are not more tokens."""
+    sandboxes = Sandboxes()
+    store.update_project("demo", monthly_token_budget=20_000)
+    tracker.add(1)
+    sync.sync_project(project)
+    store.add_usage("demo", 14928, 4, cache_read_tokens=14887, cache_write_tokens=37)      # 14,932 tokens, not 29,856
+    assert dispatch.dispatch(_projects(), start=sandboxes) == 1
+
+    tracker.add(2)
+    sync.sync_project(project)
+    store.add_usage("demo", 5064, 4, cache_read_tokens=5000)                               # nearly all read from the cache: 20,000 now
+    assert dispatch.dispatch(_projects(), start=sandboxes) == 0                            # they count toward the budget all the same
+
+
 def test_a_project_with_no_token_limit_is_never_held_back_by_the_tokens_it_used(project, tracker):
     from factory.config import DEFAULTS, token_budget
     assert DEFAULTS["monthly_token_budget"] is None and token_budget(project) is None      # no limit unless one is set

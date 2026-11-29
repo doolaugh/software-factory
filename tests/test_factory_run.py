@@ -2,6 +2,7 @@
 scripted stand-in for the model."""
 
 import asyncio
+import json
 import subprocess
 import sys
 
@@ -942,6 +943,136 @@ def test_an_agent_low_on_budget_lands_what_works_and_hands_on_the_rest(sandbox):
     assert any("The rest is #101" in text for _, text in sandbox.tracker.comments)
     kinds = [e["kind"] for e in store.list_events("demo", "1")]
     assert kinds.count("wind_down") == 1 and "follow_up" in kinds
+
+
+# What Bedrock reports for one model call with prompt caching on (measured): `inputTokens` leaves the cached
+# tokens out, and `totalTokens` has them.
+CACHED_CALL = {"inputTokens": 4, "cacheReadInputTokens": 14887, "cacheWriteInputTokens": 37, "outputTokens": 4}
+
+
+def test_cached_tokens_count_as_input_once_and_are_also_recorded_apart():
+    from agent.events import client_events, count_usage, new_usage, total_tokens
+
+    def counted(*reports):
+        usage = new_usage()
+        for report in reports:
+            assert list(client_events({"event": {"metadata": {"usage": report}}}, usage)) == []
+        return usage
+
+    cached = counted(CACHED_CALL)
+    assert cached == {"input_tokens": 14928, "output_tokens": 4, "cache_read_tokens": 14887, "cache_write_tokens": 37}
+    assert total_tokens(cached) == 14932 == sum(CACHED_CALL.values())            # each token once
+    assert counted({**CACHED_CALL, "totalTokens": 14932}) == cached              # as Bedrock sends it, with its own total
+    # With caching off there are no cache fields, and the counts are what they always were.
+    plain = counted({"inputTokens": 1000, "outputTokens": 200}, {"inputTokens": 14900, "outputTokens": 4, "totalTokens": 14904})
+    assert plain == {"input_tokens": 15900, "output_tokens": 204, "cache_read_tokens": 0, "cache_write_tokens": 0}
+    assert total_tokens(plain) == 16104
+    # A provider that counts cached tokens inside inputTokens says so with its total: they are not added again.
+    inside = counted({"inputTokens": 14928, "outputTokens": 4, "totalTokens": 14932, "cacheReadInputTokens": 14887, "cacheWriteInputTokens": 37})
+    assert inside == cached
+    # The three measured calls on one growing conversation: 44,796 tokens, of which 29,811 were read from the cache.
+    calls = counted({"inputTokens": 4, "cacheWriteInputTokens": 14887, "cacheReadInputTokens": 0, "outputTokens": 29, "totalTokens": 14920},
+                    {"inputTokens": 4, "cacheWriteInputTokens": 37, "cacheReadInputTokens": 14887, "outputTokens": 4, "totalTokens": 14932},
+                    {"inputTokens": 4, "cacheWriteInputTokens": 12, "cacheReadInputTokens": 14924, "outputTokens": 4, "totalTokens": 14944})
+    assert total_tokens(calls) == 14920 + 14932 + 14944 and (calls["cache_read_tokens"], calls["cache_write_tokens"]) == (29811, 14936)
+    # A count made before the cache fields existed (a stand-in reviewer, an older caller) still adds up.
+    old = {"input_tokens": 50, "output_tokens": 5}
+    count_usage(old, CACHED_CALL)
+    assert total_tokens(old) == 14987 and old["cache_read_tokens"] == 14887
+
+
+def test_a_run_counts_cached_tokens_toward_its_budget_and_records_them_apart(project, monkeypatch):
+    import threading
+    import time
+
+    import boto3
+
+    from factory import config
+
+    def run_with(max_tokens):
+        store.update_project("demo", max_tokens=max_tokens)
+        return factory_run.Run({"project": store.get_project("demo"), "item": {"item_id": "1"}, "lock": {"owner": "o", "fence": 1}})
+
+    monkeypatch.setattr(ScriptedAgent, "usage", CACHED_CALL)
+    run = run_with(14932)
+    assert asyncio.run(run.ask(ScriptedAgent([]), "go")) == "done"                # exactly the budget: not over it
+    assert run.tokens == {"input_tokens": 14928, "output_tokens": 4, "cache_read_tokens": 14887, "cache_write_tokens": 37}
+    assert list(run.calls) == [14932]                                             # the size the wind-down reserve is worked out from
+    tight = run_with(14931)
+    with pytest.raises(factory_run.GaveUp, match="more than its budget of 14,931 tokens"):
+        asyncio.run(tight.ask(ScriptedAgent([]), "go"))
+
+    # The reviewer's tokens are added by the same rule, and a count without cache fields adds none.
+    run = run_with(100_000)
+    run.spend({"input_tokens": 14928, "output_tokens": 4, "cache_read_tokens": 14887, "cache_write_tokens": 37})
+    run.spend({"input_tokens": 50, "output_tokens": 5})
+    assert run.tokens == {"input_tokens": 14978, "output_tokens": 9, "cache_read_tokens": 14887, "cache_write_tokens": 37}
+
+    # The live view shows the same total, the turn in progress included, and the cache counts next to it.
+    s3 = boto3.client("s3", region_name=config.REGION)
+    s3.create_bucket(Bucket="artifacts", CreateBucketConfiguration={"LocationConstraint": config.REGION})
+    monkeypatch.setattr(config, "BUCKET_NAME", "artifacts")
+    monkeypatch.setattr(factory_run, "LIVE_SECONDS", 0.01)
+    run.turn_usage = {"input_tokens": 1000, "output_tokens": 200, "cache_read_tokens": 900, "cache_write_tokens": 60}
+    watcher = threading.Thread(target=run.live, daemon=True)
+    watcher.start()
+    live, deadline = None, time.time() + 10
+    while live is None and time.time() < deadline:
+        try:
+            live = json.loads(s3.get_object(Bucket="artifacts", Key="runs/demo/1/attempt-1/live.json")["Body"].read())
+        except s3.exceptions.NoSuchKey:
+            time.sleep(0.01)
+    run._stop.set()
+    watcher.join(5)
+    assert (live["tokens"], live["budget"]) == (14987 + 1200, 100_000)
+    assert (live["cache_read_tokens"], live["cache_write_tokens"]) == (14887 + 900, 37 + 60)
+
+
+def test_the_reviewers_tokens_are_counted_by_the_same_rule(monkeypatch):
+    from types import SimpleNamespace
+
+    from strands.models.model import CacheConfig
+
+    reviewers = []
+
+    async def answer(reviewer, prompt):
+        reviewers.append(reviewer)
+        return SimpleNamespace(metrics=SimpleNamespace(accumulated_usage=answer.usage))
+
+    monkeypatch.setattr(review, "invoke", answer)
+    # What the library adds up over a review of two model calls, with caching on...
+    answer.usage = {"inputTokens": 8, "outputTokens": 33, "totalTokens": 29852, "cacheReadInputTokens": 14887, "cacheWriteInputTokens": 14924}
+    _verdict, usage = asyncio.run(review.review("us.anthropic.claude-fable-5-2", "title", "body", "diff"))
+    assert usage == {"input_tokens": 29819, "output_tokens": 33, "cache_read_tokens": 14887, "cache_write_tokens": 14924}
+    assert reviewers[0].model.get_config()["cache_config"] == CacheConfig(strategy="auto")
+    # ...and with it off, when the counts are what they were.
+    answer.usage = {"inputTokens": 29800, "outputTokens": 33, "totalTokens": 29833}
+    _verdict, usage = asyncio.run(review.review("us.anthropic.claude-fable-5-2", "title", "body", "diff"))
+    assert usage == {"input_tokens": 29800, "output_tokens": 33, "cache_read_tokens": 0, "cache_write_tokens": 0}
+
+
+def test_a_run_that_reads_nearly_everything_from_the_cache_still_winds_down_and_still_runs_out(sandbox, monkeypatch):
+    """With caching on, `inputTokens` is a handful of tokens per call. Counted alone, a run would never reach its
+    budget: here each call is 1,200 tokens of which 1,000 were read from the cache and 4 were uncached input."""
+    monkeypatch.setattr(ScriptedAgent, "usage", {"inputTokens": 4, "outputTokens": 186, "cacheReadInputTokens": 1000,
+                                                 "cacheWriteInputTokens": 10, "totalTokens": 1200})
+    item, _created = hands_on_the_rest(sandbox, monkeypatch)                     # a budget of 7,200 with 3 calls' worth kept back
+    prompts = sandbox.agent.prompts
+    assert [("Budget notice from the factory" in p) for p in prompts] == [False, False, False, True, False]
+    assert "3,600 of its 7,200 tokens" in prompts[3]
+    assert item["status"] == store.IN_REVIEW and item["follow_up"] == "101"
+    # 5 model calls and the stand-in reviewer's 55 tokens. Each token is in the total once.
+    assert item["tokens"] == {"input_tokens": 5 * 1014 + 50, "output_tokens": 5 * 186 + 5, "cache_read_tokens": 5000, "cache_write_tokens": 50}
+    # The month's record has the same counts.
+    assert store.get_usage("demo") == {"month": store.get_usage("demo")["month"], "runs": 1, **item["tokens"]}
+
+    # Without a wind-down, the same calls end the attempt once they pass the budget.
+    sandbox.tracker.add(2, "add() is slow", "Make it faster.")
+    store.update_project("demo", max_tokens=3000, wind_down_turns=0)
+    failed = sandbox.start([lambda: sandbox.write(WRONG), lambda: "still looking", lambda: "nearly there", lambda: "never asked"], item_id="2")
+    assert failed["status"] == store.FAILED and "more than its budget of 3,000 tokens" in failed["error"]
+    assert len(sandbox.agent.prompts) == 3 and failed["tokens"]["cache_read_tokens"] == 3000
+    assert store.get_usage("demo")["runs"] == 2 and store.get_usage("demo")["cache_read_tokens"] == 8000
 
 
 def test_a_follow_up_starts_by_itself_when_plans_do_and_a_run_with_budget_is_never_told(sandbox):
