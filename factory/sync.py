@@ -16,11 +16,17 @@ from .trackers.github import GitHub, repo_from_url
 
 def issue_fields(project: dict, issue: trackers.Issue, tracker) -> dict:
     """What an item takes from its issue. `deps` are the ids of the issues the tracker's own
-    dependency links say it waits for, and nothing else: the description is not read for them. A
-    tracker without such links (`can_depend` is False) gives none. Whatever the tracker raises
-    while its links are read is raised from here: see `_store_issue`."""
+    dependency links say it waits for, and nothing else: the description is not read for them.
+    `deps_info` is what the tracker said about each of them when this was read ({id: {title, url,
+    open}}), so that one the factory has no item for can still be named, linked to and seen to
+    be open or closed (`store.unfinished_deps`). A tracker without such links (`can_depend` is
+    False) gives none. Whatever the tracker raises while its links are read is raised from here:
+    see `_store_issue`."""
+    blockers = [blocker for blocker in tracker.blocked_by(issue) if blocker] if tracker.can_depend else []
     return {**_own_fields(project, issue),
-            "deps": [str(blocker.id) for blocker in tracker.blocked_by(issue) if blocker] if tracker.can_depend else []}
+            "deps": [str(blocker.id) for blocker in blockers],
+            "deps_info": {str(blocker.id): {"title": blocker.title or "", "url": blocker.url or "", "open": bool(blocker.open)}
+                          for blocker in blockers}}
 
 
 def _own_fields(project: dict, issue: trackers.Issue) -> dict:
@@ -43,8 +49,8 @@ def _store_issue(project: dict, issue: trackers.Issue, tracker) -> dict | None:
 
     When the issue's dependency links can't be read, nothing is known about what it waits for,
     and an empty list is never stored in place of an answer. An item that exists keeps the
-    `deps` it has and gets the rest refreshed. An issue that isn't an item yet is left out
-    (LinksUnread): queued without its dependencies it could start early."""
+    `deps` and `deps_info` it has and gets the rest refreshed. An issue that isn't an item yet
+    is left out (LinksUnread): queued without its dependencies it could start early."""
     pid = project["id"]
     try:
         fields = issue_fields(project, issue, tracker)

@@ -87,6 +87,49 @@ def test_board_shows_queue_state_and_what_blocks_it(api, tracker):
         api.factory_item("demo", "404")
 
 
+def test_the_board_and_the_panel_show_every_unfinished_dependency_item_or_not_until_its_issue_is_closed(api, tracker):
+    tracker.add(1, "Add login")
+    tracker.add(2, "Add users table")
+    tracker.add(3, "Pick a session store", labels=[])             # an issue nobody handed to the agents
+    tracker.add_outside("acme/other#9", "Ship the auth service")  # outside what this tracker lists: another repository
+    for blocking in (2, 3, "acme/other#9"):
+        tracker.block(1, by=blocking)
+    sync.sync_project(store.get_project("demo"))
+
+    def waiting():
+        return next(i for i in api.factory_board("demo")["items"] if i["item_id"] == "1")["blocked_by"]
+
+    assert waiting() == ["2", "3", "acme/other#9"]
+    item = api.factory_item("demo", "1")
+    assert item["blocked_by"] == ["2", "3", "acme/other#9"]
+    assert item["deps_detail"] == [
+        {"item_id": "2", "title": "Add users table", "status": "READY", "url": "https://t/2", "open": None},
+        {"item_id": "3", "title": "Pick a session store", "status": None, "url": "https://t/3", "open": True},
+        {"item_id": "acme/other#9", "title": "Ship the auth service", "status": None,
+         "url": "https://elsewhere/acme/other#9", "open": True}]
+
+    # Closed in the tracker: the board shows what the last sync read, so they go once one has run.
+    tracker.issues["3"].open = False
+    assert waiting() == ["2", "3", "acme/other#9"]
+    sync.sync_project(store.get_project("demo"))
+    assert waiting() == ["2", "acme/other#9"]
+    tracker.outside["acme/other#9"].open = False
+    sync.sync_project(store.get_project("demo"))
+    assert waiting() == ["2"]
+    rows = {d["item_id"]: d for d in api.factory_item("demo", "1")["deps_detail"]}
+    assert [(rows[d]["title"], rows[d]["url"], rows[d]["open"]) for d in ("3", "acme/other#9")] == [
+        ("Pick a session store", "https://t/3", False), ("Ship the auth service", "https://elsewhere/acme/other#9", False)]
+
+    # Reopened: it holds the item again. And one whose state was never read is not taken to be closed.
+    tracker.outside["acme/other#9"].open = True
+    sync.sync_project(store.get_project("demo"))
+    assert waiting() == ["2", "acme/other#9"]
+    store.upsert_item("demo", "7", {"title": "Stored before states were kept", "deps": ["8"]})
+    old = api.factory_item("demo", "7")
+    assert old["blocked_by"] == ["8"]
+    assert old["deps_detail"] == [{"item_id": "8", "title": "", "status": None, "url": "", "open": None}]
+
+
 def test_an_issue_handed_over_waits_for_what_the_tracker_links_it_to_from_the_start(api, tracker, monkeypatch):
     tracker.add(1, "Add users table")
     tracker.add(2, "Add login", labels=[])

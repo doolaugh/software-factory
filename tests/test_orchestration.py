@@ -119,6 +119,10 @@ def test_a_linked_issue_waits_for_one_that_is_not_an_item_until_that_is_closed(p
     sync.sync_project(project)
     assert store.get_item("demo", "1")["deps"] == ["acme/other#9"] and store.get_item("demo", "2")["deps"] == ["3"]
     assert store.get_item("demo", "3") is None and store.get_item("demo", "acme/other#9") is None
+    # What the tracker said about each of them is kept with the item, for the board and the CLI to show.
+    assert store.get_item("demo", "1")["deps_info"] == {
+        "acme/other#9": {"title": "Somewhere else", "url": "https://elsewhere/acme/other#9", "open": True}}
+    assert store.get_item("demo", "2")["deps_info"] == {"3": {"title": "in the backlog", "url": "https://t/3", "open": True}}
     assert _started() == []
 
     tracker.outside["acme/other#9"].open = False
@@ -126,7 +130,7 @@ def test_a_linked_issue_waits_for_one_that_is_not_an_item_until_that_is_closed(p
     tracker.issues["3"].open = False
     assert _started() == ["2"]
     sync.sync_project(project)                                    # a closed blocking issue is still linked, and still finished
-    assert store.get_item("demo", "2")["deps"] == ["3"]
+    assert store.get_item("demo", "2")["deps"] == ["3"] and store.get_item("demo", "2")["deps_info"]["3"]["open"] is False
 
 
 def test_links_that_cannot_be_read_keep_what_is_stored_and_queue_nothing_new(project, tracker, monkeypatch):
@@ -150,6 +154,7 @@ def test_links_that_cannot_be_read_keep_what_is_stored_and_queue_nothing_new(pro
     assert sync.sync_project(project) == {"new": 0, "done": 0, "cancelled": 0, "requeued": 0}
     two = store.get_item("demo", "2")
     assert two["deps"] == ["1"] and two["title"] == "second, renamed" and two["status"] == store.READY
+    assert two["deps_info"] == {"1": {"title": "first", "url": "https://t/1", "open": True}}
     assert store.get_item("demo", "1")["deps"] == []
     assert store.get_item("demo", "3") is None and store.list_events("demo", "3") == []
     assert _started() == ["1"]                                    # 2 goes on waiting
@@ -163,6 +168,7 @@ def test_links_that_cannot_be_read_keep_what_is_stored_and_queue_nothing_new(pro
     down[0] = False
     assert sync.sync_project(project)["new"] == 1
     assert store.get_item("demo", "2")["deps"] == [] and store.get_item("demo", "3")["status"] == store.READY
+    assert store.get_item("demo", "2")["deps_info"] == {}
 
 
 def test_a_tracker_without_dependency_links_gives_an_item_nothing_to_wait_for(project, tracker):
@@ -170,7 +176,8 @@ def test_a_tracker_without_dependency_links_gives_an_item_nothing_to_wait_for(pr
     first = tracker.add(1, "first")
     tracker.add(2, "second").blockers = [first]                   # whatever a read carried
     sync.sync_project(project)
-    assert store.get_item("demo", "2")["deps"] == [] and _started() == ["1", "2"]
+    assert store.get_item("demo", "2")["deps"] == [] and store.get_item("demo", "2")["deps_info"] == {}
+    assert _started() == ["1", "2"]
 
 
 def test_a_sandbox_that_fails_to_start_puts_the_item_back(project, tracker):

@@ -69,8 +69,18 @@ def _ts(iso: str | None) -> float | None:
         return None
 
 
-def _blocked_by(item: dict, by_id: dict) -> list[str]:
-    return [d for d in item.get("deps") or [] if by_id.get(d, {}).get("status") not in (store.DONE, None)]
+_blocked_by = store.unfinished_deps      # (item, by_id): every dependency that isn't finished, an item of the factory's or not
+
+
+def _dep_view(dep: str, item: dict, by_id: dict) -> dict:
+    """One row of an item's dependencies. One the factory has an item for carries that item's
+    `status`. One it has none for (`status` None) is described by what the tracker said about
+    its issue at the last sync, `deps_info`: `open` is True or False, or None when the item
+    hasn't been synced since that was first stored."""
+    other, info = by_id.get(dep), (item.get("deps_info") or {}).get(dep) or {}
+    if other:
+        return {"item_id": dep, "title": other.get("title"), "status": other.get("status"), "url": other.get("url") or "", "open": None}
+    return {"item_id": dep, "title": info.get("title") or "", "status": None, "url": info.get("url") or "", "open": info.get("open")}
 
 
 def _aws_message(exc: Exception) -> str:
@@ -312,8 +322,7 @@ class FactoryApi:
         by_id = {i["item_id"]: i for i in self._refresh_conflicts(self._factory_project(project_id), store.list_items(project_id))}
         item = by_id.get(str(item_id)) or store.get_item(project_id, item_id)
         view = self._item_view(item, by_id, full=True)
-        view["deps_detail"] = [{"item_id": d, "title": by_id.get(d, {}).get("title"), "status": by_id.get(d, {}).get("status")}
-                               for d in view["deps"]]
+        view["deps_detail"] = [_dep_view(d, item, by_id) for d in view["deps"]]
         view["plan_detail"] = [{"item_id": d, "title": by_id.get(d, {}).get("title"), "status": by_id.get(d, {}).get("status")}
                                for d in view["plan_issues"]]
         # The plan as the planner wrote it, each task with the issue it became, in an order that respects dependencies.

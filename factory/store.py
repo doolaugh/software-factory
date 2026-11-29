@@ -75,6 +75,22 @@ def item_state(item: dict) -> str:
         detail = ""
     return f"{status}/{detail}" if detail else status
 
+
+def unfinished_deps(item: dict, by_id: dict) -> list[str]:
+    """The ids of the issues `item` still waits for, in the order of its `deps`. `by_id` is the
+    project's items by id. A dependency the factory has an item for is finished when that item
+    is DONE. One it has no item for (an issue nobody handed over, or one in another repository)
+    is finished once its issue is closed, which is read from the item's `deps_info`: what the
+    tracker said when the item was last synced. Nothing known about it counts as unfinished."""
+    info = item.get("deps_info") or {}
+    waiting = []
+    for dep in item.get("deps") or []:
+        other = by_id.get(dep)
+        if (other.get("status") != DONE) if other else ((info.get(dep) or {}).get("open") is not False):
+            waiting.append(dep)
+    return waiting
+
+
 _table = None
 
 

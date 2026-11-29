@@ -159,8 +159,7 @@ def cmd_project_remove(args) -> None:
 
 # ---- watching --------------------------------------------------------------
 
-def _blocked_by(item: dict, by_id: dict) -> list[str]:
-    return [d for d in item.get("deps") or [] if by_id.get(d, {}).get("status") not in (store.DONE, None)]
+_blocked_by = store.unfinished_deps      # (item, by_id): every dependency that isn't finished, an item of the factory's or not
 
 
 def cmd_status(args) -> None:
@@ -217,7 +216,7 @@ def cmd_show(args) -> None:
     print(f"{item.get('kind', 'task')} {item['item_id']}: {item.get('title')}\n  {item.get('url', '')}")
     # The status line carries the phase for a working item and how the item stands otherwise (store.item_state).
     shown = {**item, "status": store.item_state(item)}
-    for label, key in (("status", "status"), ("attempts", "attempts"), ("depends on", "deps"),
+    for label, key in (("status", "status"), ("attempts", "attempts"), ("waits for", "deps"),
                        ("branch", "branch"), ("pull request", "pr_url"), ("error", "error"), ("tokens", "tokens"),
                        ("locked by", "lock_owner"), ("sub-tasks", "plan_issues")):
         if shown.get(key) not in (None, "", [], {}):

@@ -44,6 +44,19 @@ def test_connecting_a_project_and_watching_it(cli, tracker):
     shown = cli("show", "web", "2")
     assert "locked by:" in shown and "picked up from the tracker" in shown
 
+    # Every unfinished dependency is listed, whether or not the factory has an item for it.
+    tracker.add(3, "Pick a session store", labels=[])             # an issue nobody handed to the agents
+    tracker.add_outside("acme/other#9")                           # one in another repository
+    tracker.block(1, by=3)
+    tracker.block(1, by="acme/other#9")
+    sync.sync_project(web)
+    assert "READY (waiting on 2, 3, acme/other#9)" in cli("items", "web")
+    shown = cli("show", "web", "1")
+    assert 'waits for:    ["2", "3", "acme/other#9"]' in shown and "depends on" not in shown
+    tracker.issues["3"].open = False
+    sync.sync_project(web)
+    assert "READY (waiting on 2, acme/other#9)" in cli("items", "web")
+
 
 def test_steering_commands(cli, tracker):
     tracker.add(5, "Checkout PRD")

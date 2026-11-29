@@ -91,6 +91,10 @@
 
   // ---------------------------------------------------------------- helpers
   const ref = (id) => (/^\d+$/.test(String(id)) ? `#${id}` : String(id));
+  // What an item that waits is waiting for. A dependency is either work of the factory's or an issue it was never
+  // handed (one in another repository, say), and the two finish differently.
+  const WAITS_UNTIL = "merged if the factory is working on them, closed otherwise";
+  const WAITS_TIP = `Starts when these are finished: ${WAITS_UNTIL}`;
   const project = (id = F.project) => F.overview?.projects?.find((p) => p.id === id) || null;
   const firstLine = (t) => (t || "").split("\n").find((l) => l.trim())?.trim() || "";
   const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
@@ -528,7 +532,7 @@
       if (i.attempts > 1) chips.push(`<span class="f-chip warn">${text(`attempt ${i.attempts}`)}</span>`);
     }
     if (i.status === "READY") {
-      if (i.blocked_by.length) chips.push(`<span class="f-chip warn" title="Starts when these merge">${IC.lock}${text(`waiting on ${i.blocked_by.map(ref).map(esc).join(", ")}`)}</span>`);
+      if (i.blocked_by.length) chips.push(`<span class="f-chip warn" title="${WAITS_TIP}">${IC.lock}${text(`waiting on ${i.blocked_by.map(ref).map(esc).join(", ")}`)}</span>`);
       else if (i.rework_count && !i.conflicted) chips.push(`<span class="f-chip">${text(`rework ${i.rework_count}`)}</span>`);
       else if (i.attempts) chips.push(`<span class="f-chip warn">${text("retrying")}</span>`);
     }
@@ -743,7 +747,7 @@
     if (i.status === "FAILED") return '<span class="f-chip bad">failed</span>';
     if (i.status === "PLANNED") return `<span class="f-chip">${plural(i.plan_issues.length, "sub-task")}</span>`;
     if (i.status === "CLAIMED" || i.status === "RUNNING") return `<span class="f-chip live"><span class="dot running"></span>${esc(PHASE_LABEL[i.phase] || "Starting sandbox")}</span>`;
-    if (i.status === "READY" && i.blocked_by.length) return `<span class="f-chip warn" title="Starts when these merge">${IC.lock}waiting on ${i.blocked_by.map(ref).map(esc).join(", ")}</span>`;
+    if (i.status === "READY" && i.blocked_by.length) return `<span class="f-chip warn" title="${WAITS_TIP}">${IC.lock}waiting on ${i.blocked_by.map(ref).map(esc).join(", ")}</span>`;
     if (i.awaiting_approval) return `<span class="f-chip todo" title="Read the diff, then open the pull request">${IC.eye}review the diff</span>`;
     if (i.conflicted) return `<span class="f-chip warn" title="Its pull request no longer merges cleanly">${i.status === "READY" ? "resolving conflict" : "merge conflict"}</span>`;
     return `<span class="f-chip">${esc((STATUS_LABEL[i.status] || i.status).toLowerCase())}</span>`;
@@ -1573,6 +1577,14 @@
       </button>${open ? planMoreHtml(task) : ""}`;
     };
 
+    // A dependency the factory has no item for (an issue nobody handed over, or one in another repository): what the
+    // tracker said about it at the last sync, and a link to it there. `open` is null until a sync has read it.
+    const depRow = (s) => `
+      <button class="dr-link" ${s.url ? `data-href="${esc(s.url)}" title="Open the issue in the tracker"` : "disabled"}>
+        <span class="f-id">${esc(ref(s.item_id))}</span><span class="t">${esc(s.title || "")}</span>
+        ${s.open === false ? '<span class="status-pill s-DONE">closed</span>' : `<span class="tag-chip">${s.open ? "open" : "state unknown"}</span>`}${s.url ? IC.link : ""}
+      </button>`;
+
     const events = i.events.filter((e) => e.kind !== "artifacts").reverse();   // newest first, like the Live steps above it
     const timeline = events.map((e) => {
       const [cls, icon] = eventIcon(e, i.events);
@@ -1612,7 +1624,7 @@
       <div class="dr-body">
         ${i.status !== "CANCELLED" ? stepperHtml(i) : ""}
         ${i.status === "FAILED" && i.error ? `<div class="dr-note bad">${esc(i.error)}</div>` : ""}
-        ${i.status === "READY" && i.blocked_by.length ? `<div class="dr-note warn">Waiting on ${i.blocked_by.map(ref).map(esc).join(", ")} to merge before an agent starts.</div>` : ""}
+        ${i.status === "READY" && i.blocked_by.length ? `<div class="dr-note warn">Waiting on ${i.blocked_by.map(ref).map(esc).join(", ")} to be finished before an agent starts: ${WAITS_UNTIL}.</div>` : ""}
         ${i.status === "READY" && i.rework?.feedback ? `<div class="dr-note"><b>Queued for rework</b> (${esc(i.rework.source || "")}):<br>${esc(i.rework.feedback).slice(0, 600)}</div>` : ""}
         ${i.awaiting_approval ? `<div class="dr-note todo"><b>Ready for your review.</b> The agent finished and its checks passed. The changes are on the <span class="branch">${esc(i.branch || "")}</span> branch; no pull request exists yet. View the diff, then open the pull request or request changes.</div>` : ""}
         ${i.conflicted ? `<div class="dr-note warn">${conflictNote(i, project(pid))}</div>` : ""}
@@ -1622,7 +1634,7 @@
         ${i.body ? `<section class="dr-section"><h5>Description</h5><div class="dr-desc md">${window.renderMarkdown(i.body)}</div></section>` : ""}
         ${liveHtml(i)}
         ${i.plan?.length ? planHtml(i) : i.plan_detail.length ? `<section class="dr-section"><h5>Sub-tasks</h5><div class="dr-links">${i.plan_detail.map((s) => linkRow(s, true)).join("")}</div></section>` : ""}
-        ${i.deps_detail.length ? `<section class="dr-section"><h5>Depends on</h5><div class="dr-links">${i.deps_detail.map((s) => linkRow({ ...s, status: s.status || "" })).join("")}</div></section>` : ""}
+        ${i.deps_detail.length ? `<section class="dr-section"><h5>Depends on</h5><div class="dr-links">${i.deps_detail.map((s) => (s.status ? linkRow(s) : depRow(s))).join("")}</div></section>` : ""}
         ${shotCount ? `<section class="dr-section"><h5>Screenshots</h5><button class="chip" data-item-action="review">${ICONS.file}${plural(shotCount, "screenshot")} from the agent’s last run</button></section>` : ""}
         <section class="dr-section"><h5>History</h5><div class="timeline">${timeline || '<div class="muted">Nothing yet.</div>'}</div></section>
         ${artifacts ? `<section class="dr-section"><h5>Run artifacts</h5>${artifacts}</section>` : ""}
