@@ -850,18 +850,195 @@ def test_the_drafting_model_is_told_that_dependencies_are_a_field_and_not_body_t
     assert "Never write a dependency into the body" in api.asked and api.asked.index("depends_on") < api.asked.index("- #1 Tetris")
 
 
-def test_the_drafts_made_from_a_conversation_propose_no_dependencies_yet(origin):
+class Batch(Drafting):
+    """Drafting's project after a short conversation, so that it can be turned into issues. Each issue filed gets
+    the next id from 21 on. A title in `refuse` cannot be filed, and `made` has what filing a title reports."""
+
+    def __init__(self, repo_url, drafts=()):
+        super().__init__(repo_url, {"issues": list(drafts)})
+        self.refuse, self.made = set(), {}
+        self.script = [[{"text": "Both make sense."}]]
+        self.assistant_send("demo", "add a pause button, and pause when the window loses focus")
+        finish(self)
+
+    def factory_create_issue(self, project_id, title, body, prd, queue, depends_on=None):
+        if title in self.refuse:
+            raise RuntimeError("GitHub said no")
+        self.filed.append((title, depends_on))
+        return {"item_id": str(20 + len(self.filed)), "url": "", "queued": queue, "linked": list(depends_on or []), "unlinked": [],
+                "refused": "", **self.made.get(title, {})}
+
+    def note(self):
+        """What filing left in the chat: the note the person sees, and what the assistant is told."""
+        return self.assistant_poll("demo")["events"][-1]["text"], self._assistant_chat("demo").messages[-1]["content"][-1]["text"]
+
+
+def draft(key, title, *depends_on, **more):
+    return {"key": key, "title": title, "body": f"{title}.", "kind": "task", "depends_on": list(depends_on), **more}
+
+
+def waits(drafted):
+    """What each draft waits for, by its key: the open issues, then the other drafts."""
+    return {d["key"]: (d["depends_on"], d["depends_on_drafts"]) for d in drafted["issues"]}
+
+
+def test_the_model_that_drafts_from_a_conversation_is_told_about_keys_and_dependencies(origin):
     items = assistant_api.DRAFTS_TOOL["toolSpec"]["inputSchema"]["json"]["properties"]["issues"]["items"]
-    assert sorted(items["properties"]) == ["body", "kind", "title"] and items["required"] == ["title", "body", "kind"]
-    assert "depends_on" not in assistant_api.DRAFTS_SYSTEM
-    api = Drafting(origin, {"issues": [{"title": "Pause on blur", "body": "Pause.", "kind": "task", "depends_on": ["2"]}]})
-    api.script = [[{"text": "Pausing on blur makes sense."}]]
-    api.assistant_send("demo", "pause when the window loses focus")
-    finish(api)
+    assert sorted(items["properties"]) == ["body", "depends_on", "key", "kind", "title"]
+    assert items["required"] == ["key", "title", "body", "kind"] and items["properties"]["key"]["type"] == "string"
+    assert items["properties"]["depends_on"]["type"] == "array" and items["properties"]["depends_on"]["items"] == {"type": "string"}
+    assert "keys of other issues in this answer" in items["properties"]["depends_on"]["description"]
+    assert "Usually empty" in items["properties"]["depends_on"]["description"]
+    # The single draft's tool is as it was: it has no batch to name.
+    assert "key" not in assistant_api.DRAFT_TOOL["toolSpec"]["inputSchema"]["json"]["properties"]
+
+    api = Batch(origin, [draft("pause", "Add a pause button")])
+    api.assistant_draft_issues("demo")
+    assert "Give each issue a key" in api.asked and "is a field, depends_on, and not part of the body" in api.asked
+    assert "Never write a dependency into a body" in api.asked
+    assert "either an id from the list of this project's open issues below, or the key of another issue in your answer" in api.asked
+    assert api.asked.index("depends_on") < api.asked.index("- #2 Add a pause button") and "- #8 Write a changelog" in api.asked
+
+
+def test_drafts_from_a_conversation_say_which_open_issues_and_which_other_drafts_they_wait_for(origin):
+    api = Batch(origin, [
+        draft("blur", "Pause on blur", "button", "#8", 2, " 2 ", "999", "3", "4", "nothing", "blur", "", None),
+        draft("button", "Add a pause button", "2"),
+        draft("sound", "Mute while paused", "blur", "button", "blur"),
+        draft("gone", " ", "2"),                                            # no title: not a draft
+        draft("docs", "Describe pausing", "gone", body="How to pause.", kind="prd"),
+    ])
     drafted = api.assistant_draft_issues("demo")
-    assert drafted == {"issues": [{"title": "Pause on blur", "body": "Pause.", "kind": "task"}], "model_id": "us.anthropic.claude-sonnet-5"}
-    # Its prompt lists the same open issues, now with their ids, and says nothing of dependencies.
-    assert "- #2 Add a pause button" in api.asked and "- #8 Write a changelog" in api.asked and "depends_on" not in api.asked
+    assert drafted["model_id"] == "us.anthropic.claude-sonnet-5" and api.filed == []
+    assert [d["key"] for d in drafted["issues"]] == ["blur", "button", "sound", "docs"]      # in the order drafted
+    assert drafted["issues"][3] == {"key": "docs", "title": "Describe pausing", "body": "How to pause.", "kind": "prd",
+                                    "depends_on": [], "depends_on_drafts": []}
+    # A key of the batch is that draft. Any other entry is an id, read as people and models write one and kept once,
+    # if it is an open issue of the project: not one that does not exist (999), is done (3) or was cancelled (4).
+    # A draft does not wait for itself, for a key no draft has, or for one that was not kept.
+    assert waits(drafted) == {"blur": (["8", "2"], ["button"]), "button": (["2"], []), "sound": ([], ["blur", "button"]), "docs": ([], [])}
+    # The titles of the open issues waited for, for the person to read.
+    assert drafted["open_issues"] == {"8": "Write a changelog", "2": "Add a pause button"}
+
+    # A cycle is cut where it would close, so every draft can still start.
+    api.answer = {"issues": [draft("a", "A", "c"), draft("b", "B", "a"), draft("c", "C", "b", "2")]}
+    assert waits(api.assistant_draft_issues("demo")) == {"a": ([], ["c"]), "b": ([], ["a"]), "c": (["2"], [])}
+    # A draft without a key, or with one another draft has, gets its own. The key names the draft that had it first.
+    api.answer = {"issues": [draft("", "A"), draft("x", "B"), draft("x", "C", "x"), {"title": "D", "depends_on": "x"}, "E"]}
+    drafted = api.assistant_draft_issues("demo")
+    keys = [d["key"] for d in drafted["issues"]]
+    assert len(set(keys)) == 4 and keys[1] == "x" and all(keys)
+    assert [d["depends_on_drafts"] for d in drafted["issues"]] == [[], [], ["x"], []] and drafted["open_issues"] == {}
+
+
+def test_drafts_from_a_conversation_carry_no_dependencies_where_the_tracker_cannot_record_them(origin, monkeypatch):
+    api = Batch(origin, [draft("button", "Add a pause button", "2"), draft("blur", "Pause on blur", "button", "8")])
+    assert waits(api.assistant_draft_issues("demo")) == {"button": (["2"], []), "blur": (["8"], ["button"])}
+    with monkeypatch.context() as patch:
+        patch.setattr(assistant_api.trackers.TRACKERS["github"], "can_depend", False)
+        drafted = api.assistant_draft_issues("demo")
+        assert waits(drafted) == {"button": ([], []), "blur": ([], [])} and drafted["open_issues"] == {}
+        assert "- #2 Add a pause button" in api.asked            # still listed, so that it is not filed twice
+        api.assistant_file_issues("demo", drafted["issues"])
+        assert api.filed == [("Add a pause button", []), ("Pause on blur", [])]
+    api.project["tracker"] = {"type": "trello"}
+    assert waits(api.assistant_draft_issues("demo")) == {"button": ([], []), "blur": ([], [])}
+
+
+def test_drafts_are_filed_dependencies_first_and_linked_to_the_issues_just_created(origin):
+    # The model listed the dependent first; it also waits for an open issue, and names one that is not open.
+    api = Batch(origin, [draft("blur", "Pause on blur", "button", "2", "999"), draft("sound", "Mute while paused", "blur"),
+                         draft("button", "Add a pause button"), draft("docs", "Describe pausing")])
+    drafted = api.assistant_draft_issues("demo")
+    assert waits(drafted)["blur"] == (["2"], ["button"])
+    result = api.assistant_file_issues("demo", drafted["issues"])
+    assert api.filed == [("Add a pause button", []), ("Pause on blur", ["2", "21"]), ("Mute while paused", ["22"]), ("Describe pausing", [])]
+    assert result["failed"] == []
+    assert [(f["key"], f["item_id"], f["queued"], f["linked"]) for f in result["filed"]] == [
+        ("button", "21", True, []), ("blur", "22", True, ["2", "21"]), ("sound", "23", True, ["22"]), ("docs", "24", True, [])]
+    note, told = api.note()
+    listed = "#21 Add a pause button; #22 Pause on blur; #23 Mute while paused; #24 Describe pausing"
+    assert note == f"Filed from this conversation and handed to the agents: {listed}"
+    assert told == f"(I filed these issues from our conversation; they are with the agents now, so don't file them again: {listed})"
+
+
+def test_a_dependency_the_person_removed_or_on_a_draft_they_unticked_is_not_set(origin):
+    api = Batch(origin, [draft("button", "Add a pause button", "8"), draft("blur", "Pause on blur", "button", "2"),
+                         draft("sound", "Mute while paused", "blur", "button")])
+    button, blur, sound = api.assistant_draft_issues("demo")["issues"]
+    # The pause button is unticked: what waited for it is filed without that dependency, and keeps its others.
+    result = api.assistant_file_issues("demo", [blur, sound], "", False)
+    assert api.filed == [("Pause on blur", ["2"]), ("Mute while paused", ["21"])] and result["failed"] == []
+    assert api.note()[0] == "Filed from this conversation and added to the backlog: #21 Pause on blur; #22 Mute while paused"
+    # A dependency removed in the modal is not sent, so it is not set.
+    api.filed.clear()
+    api.assistant_file_issues("demo", [{**button, "depends_on": []}, {**blur, "depends_on_drafts": []}])
+    assert api.filed == [("Add a pause button", []), ("Pause on blur", ["2"])]
+    # What is sent is read as leniently as a draft is: ids as people write them, and nothing where there is no list.
+    api.filed.clear()
+    api.assistant_file_issues("demo", [{"title": "Pause on blur", "depends_on": ["#2", 8, " 2 ", ""], "depends_on_drafts": "button"},
+                                       {"title": "Add a pause button", "body": "x", "kind": "task", "depends_on": None}])
+    assert api.filed == [("Pause on blur", ["2", "8"]), ("Add a pause button", [])]
+
+
+def test_a_draft_that_waits_for_one_that_could_not_be_filed_is_not_filed_and_both_can_be_tried_again(origin):
+    api = Batch(origin, [draft("sound", "Mute while paused", "blur"), draft("blur", "Pause on blur", "button"),
+                         draft("button", "Add a pause button", "2"), draft("docs", "Describe pausing")])
+    drafted = api.assistant_draft_issues("demo")
+    api.refuse = {"Add a pause button"}
+    result = api.assistant_file_issues("demo", drafted["issues"])
+    assert api.filed == [("Describe pausing", [])] and [f["key"] for f in result["filed"]] == ["docs"]
+    assert result["failed"] == [
+        {"key": "button", "title": "Add a pause button", "error": "GitHub said no"},
+        {"key": "blur", "title": "Pause on blur", "error": 'Not filed, because it waits for "Add a pause button", which could not be filed.'},
+        {"key": "sound", "title": "Mute while paused", "error": 'Not filed, because it waits for "Pause on blur", which could not be filed.'}]
+    assert api.note()[0] == "Filed from this conversation and handed to the agents: #21 Describe pausing"
+
+    # "Try the rest again" sends what failed, as it was: now they are filed in order.
+    api.refuse = set()
+    again = [d for d in drafted["issues"] if d["key"] in {f["key"] for f in result["failed"]}]
+    result = api.assistant_file_issues("demo", again)
+    assert api.filed[1:] == [("Add a pause button", ["2"]), ("Pause on blur", ["22"]), ("Mute while paused", ["23"])]
+    assert result["failed"] == []
+
+    # When nothing could be filed, nothing is noted in the chat.
+    api.refuse, before = {"Add a pause button"}, api.note()
+    result = api.assistant_file_issues("demo", again[1:])
+    assert result["filed"] == [] and [f["key"] for f in result["failed"]] == ["button", "blur"] and api.note() == before
+
+
+def test_a_filed_draft_whose_link_could_not_be_set_is_reported_as_not_handed_over(origin):
+    api = Batch(origin, [draft("button", "Add a pause button"), draft("blur", "Pause on blur", "button", "2"),
+                         draft("sound", "Mute while paused", "blur")])
+    drafted = api.assistant_draft_issues("demo")
+    api.made = {"Pause on blur": {"queued": False, "linked": ["2"], "unlinked": [{"id": "21", "reason": "GitHub said no"}]}}
+    result = api.assistant_file_issues("demo", drafted["issues"])
+    # It is filed, so what waits for it is filed too and linked to it.
+    assert api.filed == [("Add a pause button", []), ("Pause on blur", ["2", "21"]), ("Mute while paused", ["22"])]
+    assert result["failed"] == [] and [(f["item_id"], f["queued"]) for f in result["filed"]] == [("21", True), ("22", False), ("23", True)]
+    assert result["filed"][1] == {"key": "blur", "item_id": "22", "title": "Pause on blur", "url": "", "queued": False, "linked": ["2"],
+                                  "unlinked": [{"id": "21", "reason": "GitHub said no"}], "refused": ""}
+    why = "#22 Pause on blur, because it could not be linked in the tracker to wait for #21 (GitHub said no)"
+    note, told = api.note()
+    assert note == ("Filed from this conversation and handed to the agents: #21 Add a pause button; #23 Mute while paused. "
+                    f"Filed but not handed to the agents: {why}. "
+                    "Each can be handed over from the board's Backlog column, once what it waits for is linked in the tracker.")
+    assert "so don't file them again: #21 Add a pause button; #23 Mute while paused. " in told
+    assert f"they were not handed to the agents and no agent is working on them, so don't file them again: {why})" in told
+
+    # The same when the links were set and the tracker refused the label that hands it over.
+    api.made = {"Add a pause button": {"queued": False, "refused": "the label does not exist"}}
+    api.assistant_file_issues("demo", drafted["issues"][:1])
+    assert api.note()[0] == ("Filed from this conversation, but not handed to the agents: #24 Add a pause button, because the tracker "
+                             "refused the label that hands it over (the label does not exist). Each can be handed over from the "
+                             "board's Backlog column, once what it waits for is linked in the tracker.")
+
+    # Filed to the backlog only, nothing was to be handed over: the note still says which link is missing.
+    api.made = {"Pause on blur": {"linked": [], "unlinked": [{"id": "2", "reason": ""}]}}
+    api.assistant_file_issues("demo", [{**drafted["issues"][1], "depends_on_drafts": []}], "", False)
+    assert api.note()[0] == ("Filed from this conversation and added to the backlog: #25 Pause on blur. #25 could not be linked in the "
+                             "tracker to wait for #2 (the tracker gave no reason). Link the issues in the tracker before you hand it "
+                             "over, or it will not wait.")
 
 
 class SlowBedrock:
@@ -941,10 +1118,10 @@ def test_a_conversation_is_turned_into_issues_the_person_checks_before_filing(or
                            {"title": " ", "body": "no title"}]}
     api._assistant_complete = complete
 
-    def create(project_id, title, body, prd, queue):
+    def create(project_id, title, body, prd, queue, depends_on=None):
         if "score" in title:
             raise RuntimeError("GitHub said no")
-        filed.append((project_id, title, body, prd, queue))
+        filed.append((project_id, title, body, prd, queue, depends_on))
         return {"item_id": "12", "url": "https://github.com/acme/demo/issues/12"}
     api.factory_create_issue = create
 
@@ -963,8 +1140,9 @@ def test_a_conversation_is_turned_into_issues_the_person_checks_before_filing(or
     with pytest.raises(ValueError, match="at least one"):
         api.assistant_file_issues("demo", [])
     result = api.assistant_file_issues("demo", drafted["issues"])
-    assert filed == [("demo", "Add a dark theme", "Follow the system setting.", False, True)]
-    assert [f["item_id"] for f in result["filed"]] == ["12"] and result["failed"] == [{"title": "Persist the score", "error": "GitHub said no"}]
+    assert filed == [("demo", "Add a dark theme", "Follow the system setting.", False, True, [])]     # it waits for nothing
+    assert [f["item_id"] for f in result["filed"]] == ["12"]
+    assert result["failed"] == [{"key": drafted["issues"][1]["key"], "title": "Persist the score", "error": "GitHub said no"}]
     # The chat records it, and the assistant is told, so it doesn't file the same work again.
     events = api.assistant_poll("demo")["events"]
     assert events[-1]["type"] == "note" and "#12 Add a dark theme" in events[-1]["text"]
@@ -973,7 +1151,7 @@ def test_a_conversation_is_turned_into_issues_the_person_checks_before_filing(or
 
     # They can also be filed without handing them to the agents.
     api.assistant_file_issues("demo", drafted["issues"][:1], "", False)
-    assert filed[-1] == ("demo", "Add a dark theme", "Follow the system setting.", False, False)
+    assert filed[-1] == ("demo", "Add a dark theme", "Follow the system setting.", False, False, [])
     assert "added to the backlog" in api.assistant_poll("demo")["events"][-1]["text"]
     assert "in the backlog, not yet with the agents" in chat.messages[-1]["content"][-1]["text"]
 

@@ -35,7 +35,7 @@ from cli import sessions
 from desktop import browser
 from desktop.factory_api import _LIMITS
 from desktop.setup_api import _aws_message, list_claude_models, model_for_region, tool_path
-from factory import secrets, store, trackers
+from factory import planner, secrets, store, trackers
 from factory.config import project_setting
 
 WORKSPACES = sessions.STATE_DIR / "workspaces"
@@ -186,7 +186,8 @@ TOOLS = [
                                                           "The person can choose otherwise when they confirm."}}),
 ]
 
-# What every drafted issue has. A single draft adds depends_on; the drafts made from a conversation do not yet.
+# What every drafted issue has. A single draft adds depends_on, ids of open issues; each of the drafts made from
+# a conversation adds a key and a depends_on that takes those ids and the keys of the other drafts (DRAFTS_TOOL).
 _DRAFT_FIELDS = {
     "title": {"type": "string", "description": "Short and imperative, at most 80 characters."},
     "body": {"type": "string", "description": "Markdown: what should change and why, then acceptance criteria as a short list."},
@@ -218,9 +219,18 @@ MAX_DRAFTS = 8                 # issues one conversation is turned into at a tim
 MAX_TRANSCRIPT_CHARS = 80_000  # how much of the conversation the drafting call reads (the most recent part)
 MAX_FILED = 40                 # open issues a drafting call is shown, the board's before the backlog's
 
+# A draft's key and depends_on follow the planner's plan (factory/planner.py), where a task names the tasks it
+# waits for by their keys. Here an entry of depends_on may also be the id of an issue that is already open.
 DRAFTS_TOOL = _tool("draft_issues", "The issues to file from this conversation.", {
-    "issues": {"type": "array", "maxItems": MAX_DRAFTS, "items": {
-        "type": "object", "properties": dict(_DRAFT_FIELDS), "required": ["title", "body", "kind"]}},
+    "issues": {"type": "array", "maxItems": MAX_DRAFTS, "items": {"type": "object", "properties": {
+        "key": {"type": "string",
+                "description": "A short name for this issue, unique among the issues of this answer, for example "
+                               "\"dark-theme\". Never a number. The other issues name it in their depends_on."},
+        **_DRAFT_FIELDS,
+        "depends_on": {"type": "array", "items": {"type": "string"},
+                       "description": "What must be done before work on this issue starts: ids taken from the list of "
+                                      "this project's open issues, and keys of other issues in this answer. Usually empty."},
+    }, "required": ["key", "title", "body", "kind"]}},
 }, ["issues"])
 
 DRAFTS_SYSTEM = """You read a conversation between a person and their assistant about the project "{project}" \
@@ -235,6 +245,14 @@ self-contained: a short imperative title, then a body saying what should change,
 (acceptance criteria as a short list). Keep the concrete details from the conversation: file names, behavior, numbers.
 - Do not invent requirements. Where something was left open, leave the choice to the agent.
 - Choose "task" unless the work clearly needs several pull requests ("prd").
+- Give each issue a key: a short name of its own, unique in your answer. It only names the issue to the other \
+issues of your answer, and nothing else shows it.
+- What an issue must wait for is a field, depends_on, and not part of the body. Never write a dependency into a \
+body: leave lines such as "Depends on #12" out of it, where nothing reads them. An entry of depends_on is either \
+an id from the list of this project's open issues below, or the key of another issue in your answer. Name only \
+what must be done before work on the issue can start. Most issues wait for nothing, and then depends_on is empty. \
+The issues are filed in the order their dependencies need, whatever order you list them in, and the person sees \
+what you propose and can remove it before anything is filed.
 - If the conversation holds no such work, return an empty list.
 {context}"""
 
@@ -248,6 +266,45 @@ def _clip(text: str, limit: int = MAX_TOOL_CHARS, tail: bool = False) -> str:
 def _ref(issue_id: str) -> str:
     """An issue's id as people write it: #12 on GitHub, the key as it is elsewhere."""
     return f"#{issue_id}" if issue_id.isdigit() else issue_id
+
+
+def _named(wanted) -> list[str]:
+    """What a depends_on names, as written: each entry once, in order. Anything that is not a list names nothing."""
+    entries = (str(d).strip() for d in (wanted if isinstance(wanted, (list, tuple)) else []) if d is not None)
+    return [e for e in dict.fromkeys(entries) if e]
+
+
+def _draft_key(wanted, taken) -> str:
+    """The key of a draft in its batch: the one it was given, or a new one when it has none or another draft has it."""
+    key = " ".join(str(wanted or "").split())[:60]
+    n = len(taken) + 1
+    while not key or key in taken:
+        key, n = f"draft-{n}", n + 1
+    return key
+
+
+def _batch_deps(wanted: dict[str, list[str]]) -> dict[str, list[str]]:
+    """For each draft of a batch, by key, the keys of the other drafts it waits for. Of the keys it names, one that
+    is no draft of the batch is dropped, as is its own, and one that would close a cycle: a draft in a cycle could
+    never start. What is left is a shape `planner.ordered` can always put in order."""
+    kept: dict[str, list[str]] = {key: [] for key in wanted}
+
+    def waits_for(key: str, other: str) -> bool:
+        seen, todo = set(), [key]
+        while todo:
+            at = todo.pop()
+            if at == other:
+                return True
+            if at not in seen:
+                seen.add(at)
+                todo.extend(kept[at])
+        return False
+
+    for key, deps in wanted.items():
+        for dep in dict.fromkeys(deps):
+            if dep in kept and dep != key and not waits_for(dep, key):
+                kept[key].append(dep)
+    return kept
 
 
 def _image_format(data: bytes) -> str | None:
@@ -711,11 +768,11 @@ class AssistantApi:
         kind = (project.get("tracker") or {}).get("type", "github")
         return bool(getattr(trackers.TRACKERS.get(kind), "can_depend", False))
 
-    def _assistant_filed(self, project_id: str) -> tuple[list[str], set[str]]:
+    def _assistant_filed(self, project_id: str) -> tuple[list[str], dict[str, str]]:
         """Context for a drafting call: the project's open issues with their ids, so that none is filed twice and
         a draft can name the ones it waits for. Open is an item on the board that is not finished or cancelled,
         or a backlog issue, where the backlog can be listed. Best effort: what cannot be read is left out.
-        Returns the context (at most MAX_FILED issues are shown) and the ids of every open issue found."""
+        Returns the context (at most MAX_FILED issues are shown) and every open issue found, its title by its id."""
         found: dict[str, str] = {}
         try:
             for item in self.factory_board(project_id)["items"]:
@@ -729,7 +786,7 @@ class AssistantApi:
         except Exception:  # noqa: BLE001 - no backlog to list here, or the tracker did not answer
             pass
         shown = [f"- {_ref(issue_id)} {' '.join(title.split())[:120] or '(untitled)'}" for issue_id, title in list(found.items())[:MAX_FILED]]
-        return (["Open issues of this project, each with its id (do not duplicate them):\n" + "\n".join(shown)] if shown else []), set(found)
+        return (["Open issues of this project, each with its id (do not duplicate them):\n" + "\n".join(shown)] if shown else []), found
 
     @staticmethod
     def _assistant_transcript(chat: Chat) -> str:
@@ -750,7 +807,11 @@ class AssistantApi:
         return "\n\n".join(lines)
 
     def assistant_draft_issues(self, project_id: str, item_id: str = "") -> dict:
-        """Read the chat and draft the issues it adds up to, for the person to check before any is filed."""
+        """Read the chat and draft the issues it adds up to, for the person to check before any is filed.
+
+        Each draft has a `key` of its own in the batch and what it waits for: `depends_on`, ids of the project's
+        open issues, and `depends_on_drafts`, keys of other drafts of the batch. Both are empty on a tracker that
+        cannot record dependencies. `open_issues` has the title of each open issue a draft waits for, by its id."""
         project = self._assistant_project(project_id)
         chat = self._assistant_chat(project_id, item_id)
         with chat.lock:
@@ -759,46 +820,117 @@ class AssistantApi:
             transcript = self._assistant_transcript(chat)
         if "Person: " not in transcript:
             raise ValueError("There's no conversation to draw on yet. Talk through what you want first.")
-        system = DRAFTS_SYSTEM.format(project=project_id, repo=project.get("repo_url", ""), limit=MAX_DRAFTS,
-                                      context="\n\n".join(self._assistant_filed(project_id)[0]))
+        context, open_issues = self._assistant_filed(project_id)
+        system = DRAFTS_SYSTEM.format(project=project_id, repo=project.get("repo_url", ""), limit=MAX_DRAFTS, context="\n\n".join(context))
         ask = "The conversation:\n\n" + _clip(transcript, MAX_TRANSCRIPT_CHARS, tail=True) + "\n\nDraft the issues."
         try:
             drafted = self._assistant_complete(self._assistant_model(), system, [{"role": "user", "content": [{"text": ask}]}],
                                                [DRAFTS_TOOL], "draft_issues", max_tokens=8000)
         except (ClientError, BotoCoreError) as exc:
             raise RuntimeError(self._assistant_error(exc)) from None
-        issues = []
+        issues, named = [], {}
         for draft in (drafted.get("issues") or [])[:MAX_DRAFTS]:
-            title = " ".join(str((draft or {}).get("title", "")).split())[:120]
+            draft = draft if isinstance(draft, dict) else {}
+            title = " ".join(str(draft.get("title", "")).split())[:120]
             if title:
-                issues.append({"title": title, "body": str(draft.get("body", "")).strip(), "kind": "prd" if draft.get("kind") == "prd" else "task"})
-        return {"issues": issues, "model_id": self._assistant_model()}
+                key = _draft_key(draft.get("key"), named)
+                named[key] = _named(draft.get("depends_on"))
+                issues.append({"key": key, "title": title, "body": str(draft.get("body", "")).strip(),
+                               "kind": "prd" if draft.get("kind") == "prd" else "task", "depends_on": [], "depends_on_drafts": []})
+        # An entry of depends_on that is the key of a draft kept here means that draft. Any other is read as the id of
+        # an open issue, as people and models write one, and discarded when the project has no open issue with that id.
+        if self._assistant_can_depend(project):
+            among = _batch_deps({key: [d for d in deps if d in named] for key, deps in named.items()})
+            for issue in issues:
+                ids = (d.lstrip("#").strip() for d in named[issue["key"]] if d not in named)
+                issue["depends_on"] = [d for d in dict.fromkeys(ids) if d in open_issues]
+                issue["depends_on_drafts"] = among[issue["key"]]
+        waited_for = dict.fromkeys(d for issue in issues for d in issue["depends_on"])
+        return {"issues": issues, "open_issues": {d: " ".join(open_issues[d].split())[:120] for d in waited_for},
+                "model_id": self._assistant_model()}
 
     def assistant_file_issues(self, project_id: str, issues: list[dict], item_id: str = "", queue: bool = True) -> dict:
         """File the drafts the person kept, handing them to the agents (`queue`) or only adding them
-        to the backlog, and note it in the chat so the assistant knows they exist."""
+        to the backlog, and note it in the chat so the assistant knows they exist.
+
+        A draft may say what it waits for, as `assistant_draft_issues` returns it: `depends_on`, ids of open issues,
+        and `depends_on_drafts`, the `key` of other drafts sent here. A draft is filed after the drafts it waits for
+        and is linked in the tracker to the issues they became. A key that is no draft's here is dropped: the
+        person did not keep that draft. A draft that waits for one that could not be filed is not filed either.
+
+        Returns `filed` and `failed`, each entry with its draft's `key` and `title`. A filed one has what
+        `factory_create_issue` reported: `item_id`, `url`, `queued`, `linked`, `unlinked` and `refused`. One whose
+        link could not be set is filed and not handed to the agents. A failed one has the reason as `error`."""
         chat = self._assistant_chat(project_id, item_id)
-        wanted = [(" ".join(str(i.get("title", "")).split()), str(i.get("body", "")).strip(), i.get("kind") == "prd") for i in issues or []]
-        wanted = [w for w in wanted if w[0]][:MAX_DRAFTS]
+        wanted: dict[str, dict] = {}
+        for issue in issues or []:
+            title = " ".join(str(issue.get("title", "")).split())
+            if title and len(wanted) < MAX_DRAFTS:
+                key = _draft_key(issue.get("key"), wanted)
+                wanted[key] = {"title": title, "body": str(issue.get("body", "")).strip(), "prd": issue.get("kind") == "prd",
+                               "open": list(dict.fromkeys(d.lstrip("#").strip() for d in _named(issue.get("depends_on")))),
+                               "drafts": _named(issue.get("depends_on_drafts"))}
         if not wanted:
             raise ValueError("Choose at least one issue to file.")
         with chat.lock:
             if chat.running:
                 raise RuntimeError("The assistant is still answering. Wait for it to finish, then try again.")
+        among = _batch_deps({key: draft["drafts"] for key, draft in wanted.items()})
         filed, failed = [], []
-        for title, body, prd in wanted:
+        created: dict[str, str] = {}    # draft key -> the id of the issue it became
+        missing: dict[str, str] = {}    # draft key -> the title of a draft that was not filed
+        for task in planner.ordered([{"key": key, "depends_on": deps} for key, deps in among.items()]):
+            key, draft = task["key"], wanted[task["key"]]
+            title = draft["title"]
+            lost = [f'"{missing[d]}"' for d in task["depends_on"] if d in missing]
+            if lost:
+                missing[key] = title
+                failed.append({"key": key, "title": title,
+                               "error": f"Not filed, because it waits for {' and '.join(lost)}, which could not be filed."[:300]})
+                continue
+            deps = list(dict.fromkeys([d for d in draft["open"] if d] + [created[d] for d in task["depends_on"]]))
             try:
-                made = self.factory_create_issue(project_id, title, body, prd, bool(queue))
-                filed.append({"item_id": made.get("item_id"), "title": title, "url": made.get("url") or ""})
+                made = self.factory_create_issue(project_id, title, draft["body"], draft["prd"], bool(queue), depends_on=deps)
             except Exception as exc:  # noqa: BLE001 - the rest are still worth filing
-                failed.append({"title": title, "error": str(exc)[:300]})
+                missing[key] = title
+                failed.append({"key": key, "title": title, "error": str(exc)[:300]})
+                continue
+            created[key] = str(made.get("item_id"))
+            filed.append({"key": key, "item_id": made.get("item_id"), "title": title, "url": made.get("url") or "",
+                          "queued": bool(made.get("queued", queue)), "linked": list(made.get("linked") or []),
+                          "unlinked": list(made.get("unlinked") or []), "refused": made.get("refused") or ""})
         if filed:
-            listed = "; ".join(f"#{f['item_id']} {f['title']}" for f in filed)
+            def listed(group) -> str:
+                return "; ".join(f"#{f['item_id']} {f['title']}" for f in group)
+
+            def unlinked(f) -> str:
+                return "; ".join(f"{_ref(str(u.get('id')))} ({u.get('reason') or 'the tracker gave no reason'})" for u in f["unlinked"])
+
+            # Asked to be handed over and was not: a link could not be set, or the tracker refused the label once they were.
+            held = [f for f in filed if queue and not f["queued"]]
+            went = [f for f in filed if f not in held]
+            why = "; ".join(
+                f"#{f['item_id']} {f['title']}, because "
+                + (f"it could not be linked in the tracker to wait for {unlinked(f)}" if f["unlinked"]
+                   else f"the tracker refused the label that hands it over ({f['refused'] or 'it gave no reason'})") for f in held)
+            unset = " ".join(f"#{f['item_id']} could not be linked in the tracker to wait for {unlinked(f)}."
+                             for f in went if f["unlinked"])
+            where = "handed to the agents" if queue else "added to the backlog"
+            note = f"Filed from this conversation and {where}: {listed(went)}" if went else ""
+            told = (f"I filed these issues from our conversation; they are "
+                    f"{'with the agents now' if queue else 'in the backlog, not yet with the agents'}, so don't file them again: "
+                    f"{listed(went)}") if went else ""
+            if held:
+                note += (f"{'. Filed but' if went else 'Filed from this conversation, but'} not handed to the agents: {why}. Each "
+                         "can be handed over from the board's Backlog column, once what it waits for is linked in the tracker.")
+                told += (f"{'. I filed these too' if went else 'I filed these issues from our conversation'}, but they were not handed "
+                         f"to the agents and no agent is working on them, so don't file them again: {why}")
+            if unset:
+                note += f". {unset} Link the issues in the tracker before you hand it over, or it will not wait."
+                told += f". {unset.rstrip('.')}"
             with chat.lock:
-                where = "handed to the agents" if queue else "added to the backlog"
-                chat.emit("note", text=f"Filed from this conversation and {where}: {listed}")
-                chat.add_user_text(f"(I filed these issues from our conversation; they are "
-                                   f"{'with the agents now' if queue else 'in the backlog, not yet with the agents'}, so don't file them again: {listed})")
+                chat.emit("note", text=note)
+                chat.add_user_text(f"({told})")
             chat.save()
         return {"filed": filed, "failed": failed}
 
