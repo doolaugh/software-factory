@@ -49,7 +49,7 @@ from . import checks, context, review, steer, workspace
 from . import secrets as agent_secrets
 from .coding_agent import build_agent
 from .coding_agent import stream as model_stream
-from .events import client_events
+from .events import client_events, new_usage, total_tokens
 from .tools import factory as factory_tools
 from .tools.files import edit_file, list_dir, read_file, write_file
 from .tools.preview import screenshot_preview, start_preview_server, stop_preview_server
@@ -186,7 +186,7 @@ class Run:
         self.pid, self.item_id = self.project["id"], str(self.item["item_id"])
         self.owner, self.fence, self.slot = lock["owner"], int(lock["fence"]), lock.get("slot")
         self.model_id = self.project.get("model_id") or store.default_model()
-        self.tokens = {"input_tokens": 0, "output_tokens": 0}
+        self.tokens = new_usage()             # input_tokens is all input; the cache counts are a part of it, kept to show the saving
         self.transcript: list[dict] = []
         self.artifacts: dict[str, str] = {}
         self.screenshots: list[tuple[dict, bytes]] = []      # the last few pages the agent looked at
@@ -245,7 +245,9 @@ class Run:
                 body = json.dumps({
                     "at": time.time(),                       # the sandbox is alive
                     "active_at": self.active_at,             # the model is producing output
-                    "tokens": sum(self.tokens.values()) + sum(self.turn_usage.values()), "budget": self.setting("max_tokens"),
+                    "tokens": total_tokens(self.tokens) + total_tokens(self.turn_usage), "budget": self.setting("max_tokens"),
+                    # of those tokens, how many the prompt cache served and how many were written to it
+                    **{key: self.tokens[key] + self.turn_usage.get(key, 0) for key in ("cache_read_tokens", "cache_write_tokens")},
                     "calls": sum(1 for entry in list(self.transcript) if entry.get("type") == "tool_call"),
                     "steps": self.recent_steps()}, default=str)
                 if body != last:
@@ -306,9 +308,9 @@ class Run:
     # ---- talking to the model ----------------------------------------------
 
     def spend(self, usage: dict) -> None:
-        self.tokens["input_tokens"] += usage.get("input_tokens", 0)
-        self.tokens["output_tokens"] += usage.get("output_tokens", 0)
-        if sum(self.tokens.values()) > self.setting("max_tokens"):
+        for key in self.tokens:
+            self.tokens[key] += usage.get(key, 0)
+        if total_tokens(self.tokens) > self.setting("max_tokens"):
             raise GaveUp(f"the task used more than its budget of {self.setting('max_tokens'):,} tokens")
 
     # ---- running low on budget ---------------------------------------------
@@ -326,7 +328,7 @@ class Run:
         """Start winding down once what is left of the budget is only the reserve."""
         if not self.can_wind_down or self.winding_down:
             return
-        budget, spent = self.setting("max_tokens"), sum(self.tokens.values()) + sum(self.turn_usage.values())
+        budget, spent = self.setting("max_tokens"), total_tokens(self.tokens) + total_tokens(self.turn_usage)
         reserve = self.reserve()
         if reserve and budget - spent <= reserve:
             self.winding_down = True
@@ -339,7 +341,7 @@ class Run:
         if not self.winding_down or self._wind_down_told:
             return ""
         self._wind_down_told = True
-        return WIND_DOWN_PROMPT.format(spent=sum(self.tokens.values()) + sum(self.turn_usage.values()), budget=self.setting("max_tokens"))
+        return WIND_DOWN_PROMPT.format(spent=total_tokens(self.tokens) + total_tokens(self.turn_usage), budget=self.setting("max_tokens"))
 
     # ---- work in hand, for whoever continues it ----------------------------
 
@@ -432,7 +434,7 @@ class Run:
 
     async def _ask(self, agent, prompt: str) -> str:
         self.transcript.append({"type": "prompt", "text": prompt, "at": time.time()})
-        usage = self.turn_usage = {"input_tokens": 0, "output_tokens": 0}
+        usage = self.turn_usage = new_usage()
         counted = 0
         final: list[str] = []
         stream = model_stream(agent, prompt)
@@ -456,11 +458,11 @@ class Run:
                             client_event["name"] = f"screenshot-{sum(1 for e in self.transcript if e.get('type') == 'preview') + 1:02d}.jpg"
                             self.screenshots = (self.screenshots + [(client_event, base64.b64decode(image))])[-MAX_SCREENSHOTS:]
                     self.transcript.append({**client_event, "at": time.time()})
-                if sum(usage.values()) > counted:       # a model call just reported what it used
-                    self.calls.append(sum(usage.values()) - counted)
-                    counted = sum(usage.values())
+                if total_tokens(usage) > counted:       # a model call just reported what it used
+                    self.calls.append(total_tokens(usage) - counted)
+                    counted = total_tokens(usage)
                     self.check_budget()
-                if sum(usage.values()) + sum(self.tokens.values()) > self.setting("max_tokens"):
+                if total_tokens(usage) + total_tokens(self.tokens) > self.setting("max_tokens"):
                     break
         finally:
             await stream.aclose()
@@ -703,17 +705,18 @@ def _file_follow_up(run: Run, follow_up: dict, tracker, pr_url: str = "") -> str
     it over, the trigger label or `board.PROPOSED`.
 
     It is filed through `filing.file_issue`: created without that label, linked in the tracker
-    to wait for this issue, and labelled last. If the link cannot be set the issue stays filed
-    without the label, so nothing starts it early, and the item's history says which link is
-    missing and why. Returns its reference whenever the issue exists, for the pull request
-    text, or '' when it couldn't be filed: the work that did get done is published either way."""
+    to wait for this issue, and labelled last. That link is the dependency: the description
+    ends after the 'Follow-up to ...' paragraph and has no line for it. If the link cannot be
+    set the issue stays filed without the label, so nothing starts it early, and the item's
+    history says which link is missing and why. Returns its reference whenever the issue
+    exists, for the pull request text, or '' when it couldn't be filed: the work that did get
+    done is published either way."""
     project = run.project
     hand_over = project_setting(project, "trigger_label") if run.setting("auto_approve_plans") else board.PROPOSED
     labels = [project_setting(project, "prd_label")] if follow_up["kind"] == "prd" else []
     this = tracker.ref(run.item_id)
     body = (f"{follow_up['description']}\n\n---\nFollow-up to {this}: the agent working that issue ran low on "
-            f"its token budget, landed the part that works{' in ' + pr_url if pr_url else ''}, and left this.\n\n"
-            f"Depends on {this}")
+            f"its token budget, landed the part that works{' in ' + pr_url if pr_url else ''}, and left this.")
     run.keep("follow-up.md", f"# {follow_up['title']}\n\n{body}")
     try:
         filed = filing.file_issue(tracker, follow_up["title"], body, labels, hand_over=hand_over, deps=[run.item_id])
@@ -954,7 +957,7 @@ async def run(payload: dict) -> None:
             await _plan(task)
         else:
             await _implement(task)
-        metrics.emit("TokensUsed", sum(task.tokens.values()), project=task.pid)
+        metrics.emit("TokensUsed", total_tokens(task.tokens), project=task.pid)
     except LostLock:
         print(f"[factory] {task.pid}/{task.item_id}: lost the lock; stopping without publishing")
     except GaveUp as exc:
@@ -971,7 +974,8 @@ async def run(payload: dict) -> None:
             task.keep("diff.patch", workspace.git("diff", fork) if fork else "")
         task.upload_artifacts()
         try:
-            store.add_usage(task.pid, task.tokens["input_tokens"], task.tokens["output_tokens"])
+            store.add_usage(task.pid, task.tokens["input_tokens"], task.tokens["output_tokens"],
+                            cache_read_tokens=task.tokens["cache_read_tokens"], cache_write_tokens=task.tokens["cache_write_tokens"])
         except Exception as exc:  # noqa: BLE001
             print(f"[factory] usage not recorded: {exc}")
         try:

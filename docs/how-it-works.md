@@ -215,6 +215,16 @@ In order:
    item in the same write as the claim. If the sandbox can't be started, the item goes back to
    `READY` and the slot is released.
 
+   A queued item held by a dependency carries `factory:blocked` on its issue, so people watching
+   the tracker see why it isn't moving. The dispatcher adds the label the first time it finds the
+   item waiting and notes on the item that it is there (`blocked_label`), so later ticks call the
+   tracker only when that changes. The label comes off when everything the item waits for is
+   finished, whether an agent then starts on it (it is swapped for `factory:in-progress`) or it
+   stays queued for another reason (no free slot, a spent budget), and when the item is cancelled
+   or given up on, with its other state labels. Like every label it is best effort: a call the
+   tracker refuses is made again on the next tick and never holds up the items behind it. Items of
+   a paused project are not looked at, so their labels stay as they were.
+
 Two details:
 
 - The call that starts a sandbox is **never retried** (`retries={"total_max_attempts": 1}`). A retry
@@ -246,6 +256,10 @@ Two details:
   list every dependency that isn't finished (`store.unfinished_deps`): one that is an item until
   the item is done, one that isn't until `deps_info` says its issue is closed. They show what the
   last sync read; the dispatcher asks the tracker itself.
+- An issue filed from the app goes through `factory_create_issue` (`desktop/factory_api.py`), which
+  sets the links for the issues it is told the new one waits for, in the order create, link, label.
+  An issue whose link failed stays filed and is not handed over: it gets no trigger label and no
+  item, and the result names each link that is missing and why.
 - If an issue's links can't be read, nothing is known about what it waits for, and an empty list
   is never stored in place of an answer. An item that exists keeps the `deps` and `deps_info` it
   has; an issue that isn't an item yet is not queued until a sync can read them.
@@ -380,10 +394,27 @@ tool call ends the turn.
   request. `save_progress` keeps the note a later attempt continues from (section 15);
   `file_follow_up` hands on what a run low on budget won't get to (below).
 - **Tools for a planning run:** `shell`, `read_file`, `list_dir`, `get_code_context`, `submit_plan`.
-- **Conversation length.** A sliding window drops the oldest messages. Newer Claude models sign
-  each thinking block against everything before it, and refuse a request that replays one after
-  earlier content changed. So whenever the history is cut, the thinking blocks left in it are
-  removed too (`ThinkingSafeWindow`).
+- **Conversation length.** A sliding window keeps about 40 messages and drops the oldest when a
+  prompt has been answered. The first message is pinned (`pin_first=1` in `build_agent`) and is
+  never dropped: in a coding run it is the "Resolve this issue" prompt with the issue and the
+  gathered code context, and one answer is often longer than the window, so without the pin the
+  fix rounds, the review rounds and the pull request description ran without it. After a trim the
+  issue can be followed directly by the next prompt, two user messages in a row, which Bedrock
+  accepts. Newer Claude models sign each thinking block against everything before it, and refuse a
+  request that replays one after earlier content changed. So whenever the history is cut, the
+  thinking blocks left in it are removed too (`ThinkingSafeWindow`).
+- **Prompt caching.** On for every agent, the planner and the reviewer:
+  `cache_config=CacheConfig(strategy="auto")` in `bedrock_model` (`agent/coding_agent.py`). The
+  library marks the end of the system prompt and the end of the conversation so far, and Bedrock
+  reads everything up to a mark from its cache when an earlier call sent the same thing. The tool
+  definitions come before the system prompt in a request, so they are inside the first mark and
+  get none of their own. A model that takes no cache points is sent none. A trim changes the
+  conversation, so the call after one writes the conversation to the cache again.
+- **Library version.** `strands-agents` is pinned (`requirements.txt`, `pyproject.toml`) to the
+  version in the sandbox image, because trimming and caching depend on it. A task's setup installs
+  the repo's requirements into the Python the agent itself runs in, so for this repository a pin
+  that differs from the image would replace the library under a running agent. Change the pin and
+  redeploy together.
 - **Output limit.** A model the agent library has no data on gets `max_tokens = 32000`. Without it
   Bedrock applies a small default, and a response cut off mid tool call fails the turn.
 
@@ -395,8 +426,15 @@ and when it is done. The model cannot declare success; the checks do.
 What wraps every turn (`Run._ask`):
 
 - Each streamed event checks the lock, so a revoked agent stops within a step.
-- Tokens are counted as they stream. Passing the per-attempt budget (`max_tokens`, 4,000,000) ends
-  the turn and fails the run. Before that point a coding run winds down (below).
+- Tokens are counted as they stream (`count_usage` in `agent/events.py`; the reviewer's are
+  counted the same way). With caching on, Bedrock's `inputTokens` leaves out what was read from or
+  written to the cache and reports it as `cacheReadInputTokens` and `cacheWriteInputTokens`. All
+  three are added into `input_tokens`, so it stays "all input" and a cached token counts toward
+  every budget like any other. The two cache counts are also kept apart (`cache_read_tokens`,
+  `cache_write_tokens`) on the item's `tokens`, in `live.json` and in the month's usage record, to
+  show what caching saves. They are a part of `input_tokens`, never an addition to it: a total is
+  `input_tokens + output_tokens` (`total_tokens`). Passing the per-attempt budget (`max_tokens`,
+  4,000,000) ends the turn and fails the run. Before that point a coding run winds down (below).
 - A response cut off for length doesn't fail the attempt: the agent is told why and asked to take
   smaller steps, up to three times.
 - Text before a tool call is treated as thinking aloud. Only the text after the last tool call is
@@ -471,15 +509,14 @@ is told before the budget is gone, while there is still enough left to land some
 - **Filing it** (`_file_follow_up`, once the pull request is open or the branch is waiting at the
   review gate). The new issue is linked to this issue in the tracker as waiting for it, so it
   starts only after this pull request merges and its agent sees the landed work. That link is what
-  holds it: its description still ends with a line naming this issue, which nothing reads. It is
-  filed through `filing.file_issue`, in an order that
-  cannot start it early: created without the label that hands it to the agents (a PRD follow-up
-  with the `prd` label), then linked, then labelled. That label is the trigger label with
-  `auto_approve_plans`, and it starts by itself; otherwise `factory:proposed`, and it waits in
-  the backlog. If the link cannot be set (the tracker has no dependency links, or the
-  credentials may not set them), the issue stays filed without that label and no agent picks it
-  up: the item's history names the issue it should wait for and the reason
-  (`follow_up_unlinked`), and a person links and labels it. The pull request names the
+  holds it; its description ends with the paragraph saying which issue it follows up. It is filed
+  through `filing.file_issue`, in an order that cannot start it early: created without the label
+  that hands it to the agents (a PRD follow-up with the `prd` label), then linked, then labelled.
+  That label is the trigger label with `auto_approve_plans`, and it starts by itself; otherwise
+  `factory:proposed`, and it waits in the backlog. If the link cannot be set (the tracker has no
+  dependency links, or the credentials may not set them), the issue stays filed without that
+  label and no agent picks it up: the item's history names the issue it should wait for and the
+  reason (`follow_up_unlinked`), and a person links and labels it. The pull request names the
   follow-up either way. If the tracker refuses to create the issue, the run still publishes:
   the text is in the pull request and in the `follow-up.md` artifact.
 - **If nothing can be landed**, the run fails at the budget as before, files nothing, and its
@@ -666,9 +703,9 @@ An issue with the PRD label is planned, not coded.
      on the PRD item as `plan_unlinked` (issue id -> reason), and the comment on the PRD lists it.
      Releasing the plan skips it (step 4): a person links it in the tracker and adds the trigger
      label there.
-   - **The description still carries its dependency line** (`planner.task_body`), which nothing
-     reads: the links are what hold a sub-task until the ones before it merge. `Part of #N` and
-     the sub-issue link to the PRD (`parent_id`) stay.
+   - **The description** (`planner.task_body`) is the task's text, its acceptance criteria and
+     likely files, and ends with `Part of #N` and the size. The links are what hold a sub-task
+     until the ones before it merge; the PRD is also its parent in the tracker (`parent_id`).
 3. The plan and the issues created so far are saved on the item as it goes, so a retry after a
    crash reuses them and doesn't create duplicates. An issue is saved only after it has been
    linked and labelled, together with `plan_unlinked`, so a retry never passes over one that was
@@ -700,9 +737,10 @@ An issue with the PRD label is planned, not coded.
 ## 14. Watching and steering a working agent
 
 **Live view.** Every 10 seconds the sandbox writes `live.json` under the attempt's S3 prefix: when
-it was last alive, when the model last produced anything, tokens so far, and the last 80 transcript
-entries shortened. The desktop app reads it. From the two timestamps it tells "working" from "the
-sandbox is up but the agent is quiet" from "no word from the sandbox".
+it was last alive, when the model last produced anything, tokens so far (and how many of them were
+read from and written to the prompt cache), and the last 80 transcript entries shortened. The
+desktop app reads it. From the two timestamps it tells "working" from "the sandbox is up but the
+agent is quiet" from "no word from the sandbox".
 
 **Notes to a working agent** (`agent/steer.py`). The app records a note as a `steer` event on the
 item. The sandbox polls for new ones at most every 8 seconds and attaches them to the output of the

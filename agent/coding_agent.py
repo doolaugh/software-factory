@@ -2,6 +2,7 @@ from botocore.config import Config
 from strands import Agent
 from strands.agent.conversation_manager import SlidingWindowConversationManager
 from strands.models import BedrockModel
+from strands.models.model import CacheConfig
 
 from .tools.files import edit_file, list_dir, read_file, write_file
 from .tools.github import open_pull_request
@@ -60,7 +61,10 @@ class ThinkingSafeWindow(SlidingWindowConversationManager):
     before it, and refuse a request that replays one after earlier content has changed ("Invalid
     `signature` in `thinking` block. The block is bound to a different conversation"). So whenever
     the history is cut, the thinking blocks left in it go too: the model keeps what it did and
-    said, and thinks afresh from there."""
+    said, and thinks afresh from there.
+
+    Created with `pin_first=1` (see `build_agent`), the window never drops the first message. The
+    library marks it with `metadata` on the message, which it leaves out of the request it sends."""
 
     def reduce_context(self, agent, e=None, **kwargs):
         before = len(agent.messages)
@@ -111,10 +115,18 @@ QUIET_READ_TIMEOUT_SECONDS = 900       # without one: a long response is silent,
 
 def bedrock_model(model_id: str, level: int = 0) -> BedrockModel:
     """The Bedrock model for an agent, with an output limit set even for models the library has no data on.
-    `level` indexes LIVE_STREAM_FIELDS: how much of a live stream this model is asked for."""
+    `level` indexes LIVE_STREAM_FIELDS: how much of a live stream this model is asked for.
+
+    Prompt caching is on: every call re-sends the whole conversation, and what an earlier call already sent
+    is read from Bedrock's cache instead of paid for in full. "auto" places cache points (after the system
+    prompt, and at the end of the conversation so far) only for a model that takes them. The tool definitions
+    get no point of their own (`tools_ttl`): they come before the system prompt in the request, so its point
+    covers them, and the system prompt never changes while the tools stay the same. Cached tokens are not in
+    the `inputTokens` Bedrock then reports: see `count_usage` in events.py."""
     fields = LIVE_STREAM_FIELDS[level]
     timeout = MODEL_READ_TIMEOUT_SECONDS if fields else QUIET_READ_TIMEOUT_SECONDS
     model = BedrockModel(model_id=model_id, boto_client_config=Config(read_timeout=timeout, connect_timeout=10),
+                         cache_config=CacheConfig(strategy="auto"),
                          **({"additional_request_fields": fields} if fields else {}))
     if not model.get_config().get("max_tokens"):
         model.update_config(max_tokens=FALLBACK_MAX_TOKENS)
@@ -182,8 +194,12 @@ async def invoke(agent, prompt: str):
 def build_agent(model_id: str, tools: list | None = None, system_prompt: str | None = None, quiet: bool = False) -> Agent:
     """The interactive coding agent by default. Factory runs pass their own
     tools and prompt (see factory_run.py), and quiet=True to keep the
-    model's token stream out of the sandbox's logs."""
+    model's token stream out of the sandbox's logs.
+
+    The first message is kept through every trim of the conversation. In a factory run it is the
+    issue and its code context, and one answer is often longer than the window: without the pin,
+    fix rounds, review rounds and the pull request description ran without the issue."""
     model = bedrock_model(model_id)
     extra = {"callback_handler": None} if quiet else {}
     return Agent(model=model, system_prompt=system_prompt or SYSTEM_PROMPT, tools=tools or DEFAULT_TOOLS,
-                 conversation_manager=ThinkingSafeWindow(), **extra)
+                 conversation_manager=ThinkingSafeWindow(pin_first=1), **extra)

@@ -180,6 +180,152 @@ def test_a_tracker_without_dependency_links_gives_an_item_nothing_to_wait_for(pr
     assert _started() == ["1", "2"]
 
 
+def _label_calls(tracker, monkeypatch):
+    """Every label the factory adds to or removes from an issue from here on, as (call, issue id, label)."""
+    calls = []
+    for name in ("add_label", "remove_label"):
+        def recorded(issue_id, label, name=name, real=getattr(tracker, name)):
+            calls.append((name, str(issue_id), label))
+            return real(issue_id, label)
+        monkeypatch.setattr(tracker, name, recorded)
+    return calls
+
+
+def _finish(item_id):
+    """The agent working on the item is done with it and its work has landed."""
+    item = store.get_item("demo", item_id)
+    store.update_locked("demo", item_id, item["lock_owner"], item["fence"], status=store.DONE, release=True)
+    store.release_slot("demo", item["slot"], item["lock_owner"])
+
+
+def test_a_queued_issue_held_by_a_dependency_is_labelled_once_until_it_starts(project, tracker, monkeypatch):
+    tracker.add(1, "first")
+    tracker.add(2, "needs first")
+    tracker.add(3, "third")
+    tracker.block(2, by=1)
+    sync.sync_project(project)
+    assert _started() == ["1", "3"]
+    assert board.BLOCKED in tracker.issues["2"].labels
+    assert all(board.BLOCKED not in tracker.issues[i].labels for i in "13")     # nothing to wait for, no label
+    assert store.get_item("demo", "2")[board.BLOCKED_MARK] is True and board.BLOCKED_MARK not in store.get_item("demo", "1")
+    assert tracker.log.count(("label", "2", board.BLOCKED)) == 1
+
+    # Nothing changed: the item remembers the label is there, and the tracker is not called for it.
+    calls, logged = _label_calls(tracker, monkeypatch), list(tracker.log)
+    assert _started() == [] and _started() == []
+    assert tracker.log == logged and calls == []
+    assert store.get_item("demo", "2")["status"] == store.READY
+
+    _finish("1")
+    assert _started() == ["2"]
+    labels = tracker.issues["2"].labels
+    assert board.IN_PROGRESS in labels and board.BLOCKED not in labels
+    assert not store.get_item("demo", "2").get(board.BLOCKED_MARK)
+    assert ("add_label", "2", board.BLOCKED) not in calls
+
+
+def test_the_blocked_label_comes_off_when_the_dependency_is_done_and_no_agent_is_free(project, tracker, monkeypatch):
+    store.update_project("demo", max_agents=1)
+    for n in (1, 2, 3, 4):
+        tracker.add(n, f"issue {n}")
+    tracker.block(2, by=1)
+    tracker.block(4, by=1)
+    sync.sync_project(project)
+    assert _started() == ["1"]                                    # 3 finds the only slot taken
+    assert all(board.BLOCKED in tracker.issues[i].labels for i in "24")   # 4 too, queued behind the item that found it taken
+    assert board.BLOCKED not in tracker.issues["3"].labels        # held by the agent limit, not by a dependency
+
+    # 1 opens its pull request and frees the slot: 3 takes it, and 2 and 4 still wait for the merge.
+    one = store.get_item("demo", "1")
+    store.update_locked("demo", "1", one["lock_owner"], one["fence"], status=store.IN_REVIEW, release=True)
+    store.release_slot("demo", one["slot"], one["lock_owner"])
+    assert _started() == ["3"]
+    assert all(board.BLOCKED in tracker.issues[i].labels for i in "24")
+
+    # It merges while 3 still has the slot: nothing 2 and 4 wait for is left, but no agent is free.
+    assert store.update_unlocked("demo", "1", (store.IN_REVIEW,), status=store.DONE)
+    assert _started() == []
+    for item_id in "24":
+        item = store.get_item("demo", item_id)
+        assert item["status"] == store.READY and board.BLOCKED_MARK not in item
+        assert board.BLOCKED not in tracker.issues[item_id].labels
+    calls = _label_calls(tracker, monkeypatch)
+    assert _started() == [] and calls == []                       # and that is remembered too
+
+    _finish("3")
+    assert _started() == ["2"] and board.IN_PROGRESS in tracker.issues["2"].labels
+
+
+def test_cancelling_a_waiting_item_removes_the_blocked_label_and_queueing_it_again_shows_it_again(project, tracker):
+    tracker.add(1, "first")
+    tracker.add(2, "needs first")
+    tracker.block(2, by=1)
+    sync.sync_project(project)
+    assert _started() == ["1"] and board.BLOCKED in tracker.issues["2"].labels
+
+    assert sync.cancel(project, "2", "moved back to the backlog")
+    assert board.BLOCKED not in tracker.issues["2"].labels and "factory" not in tracker.issues["2"].labels
+    assert board.BLOCKED_MARK not in store.get_item("demo", "2")
+
+    assert sync.requeue(project, "2", "handed to the agents again")
+    assert _started() == [] and board.BLOCKED in tracker.issues["2"].labels
+
+
+def test_a_waiting_item_that_is_given_up_on_swaps_the_blocked_label_and_shows_it_again_on_a_retry(project, tracker):
+    from factory.config import project_setting
+    tracker.add(1, "first")
+    tracker.add(2, "needs first")
+    tracker.block(2, by=1)
+    sync.sync_project(project)
+    assert _started() == ["1"] and board.BLOCKED in tracker.issues["2"].labels
+
+    store.update_unlocked("demo", "2", (store.READY,), attempts=project_setting(project, "max_attempts"))
+    assert _started() == []
+    two, labels = store.get_item("demo", "2"), tracker.issues["2"].labels
+    assert two["status"] == store.FAILED and board.BLOCKED_MARK not in two
+    assert board.FAILED in labels and board.BLOCKED not in labels
+
+    assert sync.requeue(project, "2", "retry requested")
+    assert _started() == [] and board.BLOCKED in tracker.issues["2"].labels
+
+
+def test_a_tracker_that_refuses_the_blocked_label_does_not_stop_the_dispatcher(project, tracker, monkeypatch):
+    tracker.add(1, "needs third")
+    tracker.add(2, "second")
+    tracker.add(3, "third")
+    tracker.block(1, by=3)
+    sync.sync_project(project)
+    add_label, down = tracker.add_label, [True]
+
+    def refusing(issue_id, label):
+        if down[0] and label == board.BLOCKED:
+            raise RuntimeError("tracker down")
+        return add_label(issue_id, label)
+
+    monkeypatch.setattr(tracker, "add_label", refusing)
+    assert _started() == ["2", "3"]                               # the items queued after the one that waits still start
+    one = store.get_item("demo", "1")
+    assert one["status"] == store.READY and board.BLOCKED_MARK not in one       # nothing is remembered that isn't there
+    assert board.BLOCKED not in tracker.issues["1"].labels
+
+    down[0] = False                                               # the next tick tries again
+    assert _started() == [] and board.BLOCKED in tracker.issues["1"].labels
+    assert store.get_item("demo", "1")[board.BLOCKED_MARK] is True
+
+
+def test_a_sandbox_that_fails_to_start_leaves_no_blocked_label_on_the_item_it_puts_back(project, tracker):
+    tracker.add(1, "first")
+    tracker.add(2, "needs first")
+    tracker.block(2, by=1)
+    sync.sync_project(project)
+    assert _started() == ["1"] and board.BLOCKED in tracker.issues["2"].labels
+    _finish("1")
+    assert dispatch.dispatch(_projects(), start=Sandboxes(fail=True)) == 0
+    two = store.get_item("demo", "2")
+    assert two["status"] == store.READY and board.BLOCKED_MARK not in two
+    assert board.BLOCKED not in tracker.issues["2"].labels
+
+
 def test_a_sandbox_that_fails_to_start_puts_the_item_back(project, tracker):
     tracker.add(1)
     sync.sync_project(project)
@@ -275,6 +421,22 @@ def test_paused_projects_and_the_global_pause_start_nothing(project, tracker, mo
     store.update_project("demo", paused=False)
     result = dispatch.tick()
     assert result["synced"] == 1 and result["started"] == 1
+
+
+def test_the_monthly_budget_counts_cached_tokens_once(project, tracker):
+    """A month's input tokens are all input, cached or not. The cache counts say how much of it was cached:
+    they are not more tokens."""
+    sandboxes = Sandboxes()
+    store.update_project("demo", monthly_token_budget=20_000)
+    tracker.add(1)
+    sync.sync_project(project)
+    store.add_usage("demo", 14928, 4, cache_read_tokens=14887, cache_write_tokens=37)      # 14,932 tokens, not 29,856
+    assert dispatch.dispatch(_projects(), start=sandboxes) == 1
+
+    tracker.add(2)
+    sync.sync_project(project)
+    store.add_usage("demo", 5064, 4, cache_read_tokens=5000)                               # nearly all read from the cache: 20,000 now
+    assert dispatch.dispatch(_projects(), start=sandboxes) == 0                            # they count toward the budget all the same
 
 
 def test_a_project_with_no_token_limit_is_never_held_back_by_the_tokens_it_used(project, tracker):
@@ -383,8 +545,9 @@ def test_plan_validation_and_issue_creation(project, tracker):
     final = saves[-1]
     assert len(tracker.issues) == 3 and set(final) == {"db", "api"}
     api = tracker.issues[final["api"]]
-    assert f"Depends on #{final['db']}" in api.body and "Part of #50" in api.body and api.labels == [board.PROPOSED]
-    # The dependency is a link in the tracker, set before the label that leads to the agents goes on.
+    assert api.body.endswith("\nPart of #50") and api.labels == [board.PROPOSED]
+    # The dependency is a link in the tracker and no line of the description, set before the label that leads to the agents goes on.
+    assert 'depends on' not in api.body.lower()
     assert tracker.links[final["api"]] == [final["db"]]
     assert tracker.log == [("create", final["db"]), ("create", final["api"]), ("link", final["api"], final["db"]),
                            ("label", final["api"], board.PROPOSED)]

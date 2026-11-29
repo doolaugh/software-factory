@@ -2,6 +2,7 @@
 scripted stand-in for the model."""
 
 import asyncio
+import json
 import subprocess
 import sys
 
@@ -25,6 +26,8 @@ class ScriptedAgent:
     """Plays the model: each turn runs the next scripted step (which edits
     and commits like the real agent would), then 'says' something."""
 
+    usage = {"inputTokens": 1000, "outputTokens": 200}        # what each model call reports
+
     def __init__(self, steps):
         self.steps, self.prompts = list(steps), []
 
@@ -33,7 +36,7 @@ class ScriptedAgent:
         step = self.steps.pop(0) if self.steps else None
         reply = (step() if step else None) or "done"
         yield {"event": {"contentBlockDelta": {"delta": {"text": reply}}}}
-        yield {"event": {"metadata": {"usage": {"inputTokens": 1000, "outputTokens": 200}}}}
+        yield {"event": {"metadata": {"usage": dict(self.usage)}}}
 
 
 @pytest.fixture
@@ -201,9 +204,9 @@ def test_a_prd_is_planned_into_dependent_sub_issues(sandbox):
     assert item["status"] == store.PLANNED and item["plan"] == plan and "lock_owner" not in item
     created = item["plan_issues"]
     docs = sandbox.tracker.issues[created["docs"]]
-    assert docs.title == "Document subtract()" and f"Depends on #{created['impl']}" in docs.body and "Part of #9" in docs.body
-    assert docs.labels == [board.PROPOSED]
-    # The dependency is a link in the tracker, set before the label that leads to the agents.
+    assert docs.title == "Document subtract()" and docs.body.endswith("Part of #9") and docs.labels == [board.PROPOSED]
+    # The dependency is a link in the tracker and no line of the description, set before the label that leads to the agents.
+    assert 'depends on' not in docs.body.lower()
     assert sandbox.tracker.links == {created["docs"]: [created["impl"]]}
     assert [entry for entry in sandbox.tracker.log if entry[1] == created["docs"]] == [
         ("create", created["docs"]), ("link", created["docs"], created["impl"]), ("label", created["docs"], board.PROPOSED)]
@@ -527,6 +530,173 @@ def test_trimming_the_conversation_also_drops_the_thinking_bound_to_it():
 
     assert isinstance(build_agent("us.anthropic.claude-sonnet-5", quiet=True).conversation_manager, ThinkingSafeWindow)
 
+    # With the first message pinned it is kept, and the thinking left behind the cut still goes.
+    pinned = SimpleNamespace(messages=conversation(5))
+    window = ThinkingSafeWindow(window_size=6, pin_first=1)
+    window.apply_management(pinned)
+    assert [m["content"] for m in pinned.messages if m["role"] == "user"] == [[{"text": f"step {n}"}] for n in (0, 2, 3, 4)]
+    assert [m["content"] for m in pinned.messages if m["role"] == "assistant"] == [[{"text": f"did {n}"}] for n in (2, 3, 4)]
+    assert not has_thinking(pinned.messages)
+    # Nothing cut, nothing stripped: a conversation that fits replays its thinking as it was.
+    fits = SimpleNamespace(messages=conversation(3))
+    window.apply_management(fits)
+    assert len(fits.messages) == 6 and has_thinking(fits.messages)
+    # An overflow shortens old tool results in place, which changes what the thinking was signed against.
+    overflow = SimpleNamespace(messages=conversation(2))
+    overflow.messages[2]["content"] = [{"toolResult": {"toolUseId": "t", "status": "success", "content": [{"text": "x" * 5000}]}}]
+    ThinkingSafeWindow(pin_first=1).reduce_context(overflow, RuntimeError("the context is too long"))
+    assert overflow.messages[0]["content"] == [{"text": "step 0"}] and not has_thinking(overflow.messages)
+
+
+def _answer(messages, prompt, calls):
+    """Append one prompt and the agent's answer to it, shaped like a coding run: `calls` tool calls, each
+    with its thinking and its result, then the reply."""
+    def thinking(n):
+        return {"reasoningContent": {"reasoningText": {"text": f"plan {n}", "signature": f"sig{n}"}}}
+
+    turn = sum(1 for m in messages if "text" in m["content"][0] and m["role"] == "user")
+    messages.append({"role": "user", "content": [{"text": prompt}]})
+    for n in range(calls):
+        call = f"tool-{turn}-{n}"
+        messages.append({"role": "assistant", "content": [thinking(n), {"toolUse": {"toolUseId": call, "name": "shell", "input": {"command": "ls"}}}]})
+        messages.append({"role": "user", "content": [{"toolResult": {"toolUseId": call, "status": "success", "content": [{"text": "calc.py"}]}}]})
+    messages.append({"role": "assistant", "content": [thinking(calls), {"text": f"answered: {prompt}"}]})
+
+
+def test_the_issue_stays_in_the_conversation_through_every_trim():
+    """A coding run's first answer is longer than the window, so the first message (the issue and its code
+    context) was cut before the fix rounds, the review rounds and the pull request description."""
+    from agent.coding_agent import build_agent
+
+    agent = build_agent("us.anthropic.claude-fable-5-2", quiet=True)
+    window = agent.conversation_manager.window_size
+    issue = [{"text": "Resolve this issue.\n<issue>add() returns the wrong result</issue>"}]
+    starts = []
+    for prompt, calls in ((issue[0]["text"], 30), ("The checks failed. Fix round 1 of 5.", 12), ("The reviewer found a problem.", 25)):
+        _answer(agent.messages, prompt, calls)
+        assert len(agent.messages) > window                             # 62 messages, then 66 and 79
+        agent.conversation_manager.apply_management(agent)             # what the library does when a prompt is answered
+        assert agent.messages[0]["role"] == "user" and agent.messages[0]["content"] == issue
+        assert len(agent.messages) <= window + 1 and agent.messages[-1]["content"] == [{"text": f"answered: {prompt}"}]
+        assert not any("reasoningContent" in block for m in agent.messages for block in m["content"])
+        # What is left is still a conversation the model takes: every tool result follows its call.
+        for index, message in enumerate(agent.messages):
+            for block in message["content"]:
+                if "toolResult" in block:
+                    asked = [b["toolUse"]["toolUseId"] for b in agent.messages[index - 1]["content"] if "toolUse" in b]
+                    assert block["toolResult"]["toolUseId"] in asked
+        starts.append((agent.messages[1]["role"], next(iter(agent.messages[1]["content"][0]))))
+    # When the cut falls inside an answer, the issue is followed by a tool call. When the whole answer fits, it
+    # is followed by that answer's prompt: two user messages in a row, which Bedrock takes.
+    assert starts == [("assistant", "toolUse"), ("user", "text"), ("assistant", "toolUse")]
+
+
+def test_a_pinned_message_is_sent_to_bedrock_without_the_mark_that_pins_it():
+    """The library pins a message by writing `metadata` on it. Bedrock rejects a message with any key but
+    `role` and `content`, so the mark must not reach the request."""
+    from botocore.validate import ParamValidator
+
+    from agent.coding_agent import build_agent
+
+    agent = build_agent("us.anthropic.claude-fable-5-2", quiet=True)
+    _answer(agent.messages, "Resolve this issue.", 30)
+    agent.conversation_manager.apply_management(agent)
+    _answer(agent.messages, "The checks failed.", 2)
+    assert agent.messages[0]["metadata"] == {"custom": {"pinned": True}}       # how the library keeps it through later trims
+
+    request = agent.model.format_request(agent.messages, agent.tool_registry.get_all_tool_specs(), [{"text": agent.system_prompt}])
+    assert len(request["messages"]) == len(agent.messages) and request["messages"][0]["content"][0] == {"text": "Resolve this issue."}
+    assert all(set(message) == {"role", "content"} for message in request["messages"])
+    # The whole request against the API's own definition of it, which is what refuses an unknown key.
+    converse_stream = agent.model.client.meta.service_model.operation_model("ConverseStream").input_shape
+    assert ParamValidator().validate(request, converse_stream).generate_report() == ""
+    unformatted = {**request, "messages": agent.messages}
+    assert 'Unknown parameter in messages[0]: "metadata"' in ParamValidator().validate(unformatted, converse_stream).generate_report()
+
+
+def test_three_prompts_through_the_agent_library_keep_the_issue_and_count_every_call_once():
+    """The real agent loop, with Bedrock's answers scripted: 24 tool calls and a reply to each prompt, every
+    model call reporting what a call with caching on does."""
+    from strands import tool
+
+    from agent import coding_agent
+    from agent.events import client_events, new_usage, total_tokens
+
+    @tool
+    def look() -> str:
+        """Look at the code."""
+        return "calc.py"
+
+    agent, requests = coding_agent.build_agent("us.anthropic.claude-fable-5-2", tools=[look], quiet=True), []
+
+    def converse_stream(**request):
+        requests.append(request)
+        call = len(requests)
+        last = call % 25 == 0
+        block = [{"contentBlockDelta": {"delta": {"text": "done"}, "contentBlockIndex": 0}}] if last else [
+            {"contentBlockStart": {"start": {"toolUse": {"toolUseId": f"call-{call}", "name": "look"}}, "contentBlockIndex": 0}},
+            {"contentBlockDelta": {"delta": {"toolUse": {"input": "{}"}}, "contentBlockIndex": 0}}]
+        return {"stream": iter([{"messageStart": {"role": "assistant"}}, *block, {"contentBlockStop": {"contentBlockIndex": 0}},
+                                {"messageStop": {"stopReason": "end_turn" if last else "tool_use"}},
+                                {"metadata": {"usage": {**CACHED_CALL, "totalTokens": 14932}, "metrics": {"latencyMs": 1}}}])}
+
+    agent.model.client.converse_stream = converse_stream
+
+    async def ask(prompt):
+        usage = new_usage()
+        async for event in coding_agent.stream(agent, prompt):
+            list(client_events(event, usage))
+        return usage
+
+    for asked, prompt in enumerate(("Resolve this issue.", "The checks failed.", "Write the pull request description."), 1):
+        usage = asyncio.run(ask(prompt))
+        assert len(requests) == 25 * asked
+        assert total_tokens(usage) == 25 * 14932 and usage["cache_read_tokens"] == 25 * 14887 and usage["cache_write_tokens"] == 25 * 37
+        assert len(agent.messages) <= 41 and agent.messages[0]["content"] == [{"text": "Resolve this issue."}]     # 51 before the trim
+    # The issue led every request after the first trim too, and none carried the mark that pins it.
+    assert all(request["messages"][0]["content"][0] == {"text": "Resolve this issue."} for request in requests)
+    assert all(set(message) == {"role", "content"} for request in requests for message in request["messages"])
+    assert agent.messages[0]["metadata"]["custom"]["pinned"] is True
+
+
+def test_every_agent_caches_its_prompt_and_keeps_doing_so_when_asked_to_stream_less(monkeypatch):
+    """Without caching every model call paid full price for the whole conversation."""
+    from types import SimpleNamespace
+
+    from strands.models.model import CacheConfig
+
+    from agent import coding_agent
+
+    def cached(model):
+        return model.get_config().get("cache_config") == CacheConfig(strategy="auto")
+
+    assert cached(coding_agent.bedrock_model("us.anthropic.claude-fable-5-2"))
+    assert cached(coding_agent.bedrock_model("some.other-model", 2))
+    agent = coding_agent.build_agent("us.anthropic.claude-fable-5-2", quiet=True)
+    assert cached(agent.model)
+
+    # The request marks where the cached prefix ends: after the system prompt (which the tool definitions
+    # come before) and at the end of the conversation so far.
+    agent.messages.append({"role": "user", "content": [{"text": "Resolve this issue."}]})
+    request = agent.model.format_request(agent.messages, agent.tool_registry.get_all_tool_specs(), [{"text": agent.system_prompt}])
+    point = {"cachePoint": {"type": "default"}}
+    assert request["system"][-1] == point and request["messages"][-1]["content"][-1] == point
+    assert request["additionalModelRequestFields"] == coding_agent.LIVE_STREAM_FIELDS[0]
+    # A model that takes no cache points is sent none.
+    other = coding_agent.bedrock_model("meta.llama3-70b-instruct-v1:0", 2)
+    plain = other.format_request(agent.messages, None, [{"text": "Be brief."}])
+    assert "cachePoint" not in str(plain)
+
+    # A model that refused what it was asked to stream is replaced: the new one caches too.
+    refusal = RuntimeError("An error occurred (ValidationException) when calling the ConverseStream operation: "
+                           "thinking.type: adaptive thinking is not supported on this model")
+    picky = SimpleNamespace(model=coding_agent.bedrock_model("anthropic.claude-old"), messages=[])
+    for level in (1, 2):
+        before = picky.model
+        assert coding_agent._ask_for_less(picky, refusal, [])
+        assert picky.model is not before and cached(picky.model)
+        assert picky.model.get_config().get("additional_request_fields") == coding_agent.LIVE_STREAM_FIELDS[level]
+
 
 def test_every_model_gets_an_output_limit_and_a_cut_off_response_does_not_fail_the_run(monkeypatch):
     """A model the agent library has no data on was sent without an output limit, so Bedrock
@@ -811,13 +981,145 @@ def test_an_agent_low_on_budget_lands_what_works_and_hands_on_the_rest(sandbox):
     # ...and the rest is an issue that waits for this one, to be planned, and for a person since plans aren't auto-approved.
     follow_up = sandbox.tracker.issues["101"]
     assert follow_up.title == "Make add() accept any number of arguments" and follow_up.labels == ["prd", board.PROPOSED]
-    assert "Follow-up to #1" in follow_up.body and follow_up.body.rstrip().endswith("Depends on #1")
-    # It waits through a link in the tracker, set before the label that hands it over went on.
+    assert follow_up.body.endswith("\n\n---\nFollow-up to #1: the agent working that issue ran low on its token budget, landed "
+                                   "the part that works in https://github.com/acme/demo/pull/7, and left this.")
+    # It waits through a link in the tracker and no line of the description, set before the label that hands it over went on.
+    assert 'depends on' not in follow_up.body.lower()
     assert sandbox.tracker.links["101"] == ["1"]
     assert follow_up_log(sandbox) == [("create", "101"), ("link", "101", "1"), ("label", "101", board.PROPOSED)]
     assert any("The rest is #101" in text for _, text in sandbox.tracker.comments)
     kinds = [e["kind"] for e in store.list_events("demo", "1")]
     assert kinds.count("wind_down") == 1 and "follow_up" in kinds
+
+
+# What Bedrock reports for one model call with prompt caching on (measured): `inputTokens` leaves the cached
+# tokens out, and `totalTokens` has them.
+CACHED_CALL = {"inputTokens": 4, "cacheReadInputTokens": 14887, "cacheWriteInputTokens": 37, "outputTokens": 4}
+
+
+def test_cached_tokens_count_as_input_once_and_are_also_recorded_apart():
+    from agent.events import client_events, count_usage, new_usage, total_tokens
+
+    def counted(*reports):
+        usage = new_usage()
+        for report in reports:
+            assert list(client_events({"event": {"metadata": {"usage": report}}}, usage)) == []
+        return usage
+
+    cached = counted(CACHED_CALL)
+    assert cached == {"input_tokens": 14928, "output_tokens": 4, "cache_read_tokens": 14887, "cache_write_tokens": 37}
+    assert total_tokens(cached) == 14932 == sum(CACHED_CALL.values())            # each token once
+    assert counted({**CACHED_CALL, "totalTokens": 14932}) == cached              # as Bedrock sends it, with its own total
+    # With caching off there are no cache fields, and the counts are what they always were.
+    plain = counted({"inputTokens": 1000, "outputTokens": 200}, {"inputTokens": 14900, "outputTokens": 4, "totalTokens": 14904})
+    assert plain == {"input_tokens": 15900, "output_tokens": 204, "cache_read_tokens": 0, "cache_write_tokens": 0}
+    assert total_tokens(plain) == 16104
+    # A provider that counts cached tokens inside inputTokens says so with its total: they are not added again.
+    inside = counted({"inputTokens": 14928, "outputTokens": 4, "totalTokens": 14932, "cacheReadInputTokens": 14887, "cacheWriteInputTokens": 37})
+    assert inside == cached
+    # The three measured calls on one growing conversation: 44,796 tokens, of which 29,811 were read from the cache.
+    calls = counted({"inputTokens": 4, "cacheWriteInputTokens": 14887, "cacheReadInputTokens": 0, "outputTokens": 29, "totalTokens": 14920},
+                    {"inputTokens": 4, "cacheWriteInputTokens": 37, "cacheReadInputTokens": 14887, "outputTokens": 4, "totalTokens": 14932},
+                    {"inputTokens": 4, "cacheWriteInputTokens": 12, "cacheReadInputTokens": 14924, "outputTokens": 4, "totalTokens": 14944})
+    assert total_tokens(calls) == 14920 + 14932 + 14944 and (calls["cache_read_tokens"], calls["cache_write_tokens"]) == (29811, 14936)
+    # A count made before the cache fields existed (a stand-in reviewer, an older caller) still adds up.
+    old = {"input_tokens": 50, "output_tokens": 5}
+    count_usage(old, CACHED_CALL)
+    assert total_tokens(old) == 14987 and old["cache_read_tokens"] == 14887
+
+
+def test_a_run_counts_cached_tokens_toward_its_budget_and_records_them_apart(project, monkeypatch):
+    import threading
+    import time
+
+    import boto3
+
+    from factory import config
+
+    def run_with(max_tokens):
+        store.update_project("demo", max_tokens=max_tokens)
+        return factory_run.Run({"project": store.get_project("demo"), "item": {"item_id": "1"}, "lock": {"owner": "o", "fence": 1}})
+
+    monkeypatch.setattr(ScriptedAgent, "usage", CACHED_CALL)
+    run = run_with(14932)
+    assert asyncio.run(run.ask(ScriptedAgent([]), "go")) == "done"                # exactly the budget: not over it
+    assert run.tokens == {"input_tokens": 14928, "output_tokens": 4, "cache_read_tokens": 14887, "cache_write_tokens": 37}
+    assert list(run.calls) == [14932]                                             # the size the wind-down reserve is worked out from
+    tight = run_with(14931)
+    with pytest.raises(factory_run.GaveUp, match="more than its budget of 14,931 tokens"):
+        asyncio.run(tight.ask(ScriptedAgent([]), "go"))
+
+    # The reviewer's tokens are added by the same rule, and a count without cache fields adds none.
+    run = run_with(100_000)
+    run.spend({"input_tokens": 14928, "output_tokens": 4, "cache_read_tokens": 14887, "cache_write_tokens": 37})
+    run.spend({"input_tokens": 50, "output_tokens": 5})
+    assert run.tokens == {"input_tokens": 14978, "output_tokens": 9, "cache_read_tokens": 14887, "cache_write_tokens": 37}
+
+    # The live view shows the same total, the turn in progress included, and the cache counts next to it.
+    s3 = boto3.client("s3", region_name=config.REGION)
+    s3.create_bucket(Bucket="artifacts", CreateBucketConfiguration={"LocationConstraint": config.REGION})
+    monkeypatch.setattr(config, "BUCKET_NAME", "artifacts")
+    monkeypatch.setattr(factory_run, "LIVE_SECONDS", 0.01)
+    run.turn_usage = {"input_tokens": 1000, "output_tokens": 200, "cache_read_tokens": 900, "cache_write_tokens": 60}
+    watcher = threading.Thread(target=run.live, daemon=True)
+    watcher.start()
+    live, deadline = None, time.time() + 10
+    while live is None and time.time() < deadline:
+        try:
+            live = json.loads(s3.get_object(Bucket="artifacts", Key="runs/demo/1/attempt-1/live.json")["Body"].read())
+        except s3.exceptions.NoSuchKey:
+            time.sleep(0.01)
+    run._stop.set()
+    watcher.join(5)
+    assert (live["tokens"], live["budget"]) == (14987 + 1200, 100_000)
+    assert (live["cache_read_tokens"], live["cache_write_tokens"]) == (14887 + 900, 37 + 60)
+
+
+def test_the_reviewers_tokens_are_counted_by_the_same_rule(monkeypatch):
+    from types import SimpleNamespace
+
+    from strands.models.model import CacheConfig
+
+    reviewers = []
+
+    async def answer(reviewer, prompt):
+        reviewers.append(reviewer)
+        return SimpleNamespace(metrics=SimpleNamespace(accumulated_usage=answer.usage))
+
+    monkeypatch.setattr(review, "invoke", answer)
+    # What the library adds up over a review of two model calls, with caching on...
+    answer.usage = {"inputTokens": 8, "outputTokens": 33, "totalTokens": 29852, "cacheReadInputTokens": 14887, "cacheWriteInputTokens": 14924}
+    _verdict, usage = asyncio.run(review.review("us.anthropic.claude-fable-5-2", "title", "body", "diff"))
+    assert usage == {"input_tokens": 29819, "output_tokens": 33, "cache_read_tokens": 14887, "cache_write_tokens": 14924}
+    assert reviewers[0].model.get_config()["cache_config"] == CacheConfig(strategy="auto")
+    # ...and with it off, when the counts are what they were.
+    answer.usage = {"inputTokens": 29800, "outputTokens": 33, "totalTokens": 29833}
+    _verdict, usage = asyncio.run(review.review("us.anthropic.claude-fable-5-2", "title", "body", "diff"))
+    assert usage == {"input_tokens": 29800, "output_tokens": 33, "cache_read_tokens": 0, "cache_write_tokens": 0}
+
+
+def test_a_run_that_reads_nearly_everything_from_the_cache_still_winds_down_and_still_runs_out(sandbox, monkeypatch):
+    """With caching on, `inputTokens` is a handful of tokens per call. Counted alone, a run would never reach its
+    budget: here each call is 1,200 tokens of which 1,000 were read from the cache and 4 were uncached input."""
+    monkeypatch.setattr(ScriptedAgent, "usage", {"inputTokens": 4, "outputTokens": 186, "cacheReadInputTokens": 1000,
+                                                 "cacheWriteInputTokens": 10, "totalTokens": 1200})
+    item, _created = hands_on_the_rest(sandbox, monkeypatch)                     # a budget of 7,200 with 3 calls' worth kept back
+    prompts = sandbox.agent.prompts
+    assert [("Budget notice from the factory" in p) for p in prompts] == [False, False, False, True, False]
+    assert "3,600 of its 7,200 tokens" in prompts[3]
+    assert item["status"] == store.IN_REVIEW and item["follow_up"] == "101"
+    # 5 model calls and the stand-in reviewer's 55 tokens. Each token is in the total once.
+    assert item["tokens"] == {"input_tokens": 5 * 1014 + 50, "output_tokens": 5 * 186 + 5, "cache_read_tokens": 5000, "cache_write_tokens": 50}
+    # The month's record has the same counts.
+    assert store.get_usage("demo") == {"month": store.get_usage("demo")["month"], "runs": 1, **item["tokens"]}
+
+    # Without a wind-down, the same calls end the attempt once they pass the budget.
+    sandbox.tracker.add(2, "add() is slow", "Make it faster.")
+    store.update_project("demo", max_tokens=3000, wind_down_turns=0)
+    failed = sandbox.start([lambda: sandbox.write(WRONG), lambda: "still looking", lambda: "nearly there", lambda: "never asked"], item_id="2")
+    assert failed["status"] == store.FAILED and "more than its budget of 3,000 tokens" in failed["error"]
+    assert len(sandbox.agent.prompts) == 3 and failed["tokens"]["cache_read_tokens"] == 3000
+    assert store.get_usage("demo")["runs"] == 2 and store.get_usage("demo")["cache_read_tokens"] == 8000
 
 
 def test_a_follow_up_starts_by_itself_when_plans_do_and_a_run_with_budget_is_never_told(sandbox):
@@ -830,6 +1132,9 @@ def test_a_follow_up_starts_by_itself_when_plans_do_and_a_run_with_budget_is_nev
     run.save = lambda **attrs: None
     ref = factory_run._file_follow_up(run, {"title": "The rest", "description": "what is left", "kind": "task"}, sandbox.tracker)
     assert ref == "#101" and sandbox.tracker.issues["101"].labels == ["factory"]
+    body = sandbox.tracker.issues["101"].body          # ends with where it came from; the run's follow-up.md has the same text
+    assert body == ("what is left\n\n---\nFollow-up to #1: the agent working that issue ran low on its token budget, landed "
+                    "the part that works, and left this.") and run.artifacts["follow-up.md"] == f"# The rest\n\n{body}"
     assert follow_up_log(sandbox) == [("create", "101"), ("link", "101", "1"), ("label", "101", "factory")]
     said = [e["message"] for e in store.list_events("demo", "1") if e["kind"] == "follow_up"]
     assert len(said) == 1 and "#101 (a task), linked in the tracker to wait for #1; it starts once this is merged" in said[0]

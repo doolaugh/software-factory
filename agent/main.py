@@ -21,7 +21,9 @@ leave the runtime, so upgrading Strands can't break clients):
     {"type": "tool_result", "status": "success"|"error", "output": "..."}
     {"type": "diff", "branch": ..., "base": ..., "commits": [...], "stat": ...,
      "diff": ..., "truncated": bool, "untracked": [...]}
-    {"type": "done", "input_tokens": N, "output_tokens": N, "branch": "..."}
+    {"type": "done", "input_tokens": N, "output_tokens": N, "cache_read_tokens": N, "cache_write_tokens": N,
+     "branch": "..."}                          input_tokens is all input; the cache counts are the part of it
+                                               read from and written to the prompt cache
     {"type": "exec_start", "id": "...", "command": "...", "timeout": N}
     {"type": "exec_output", "id": "...", "stream": "stdout"|"stderr"|"system", "text": "..."}
     {"type": "exec_exit", "id": "...", "code": N, "duration": S, "timed_out": bool,
@@ -73,6 +75,7 @@ from . import factory_run, preview, terminal, workspace
 from .coding_agent import build_agent
 from .coding_agent import stream as model_stream
 from .events import client_events as _client_events
+from .events import new_usage as _new_usage
 from .events import preview_event as _preview_event
 from .tools import github
 from .workspace import ensure_repo
@@ -270,7 +273,7 @@ async def _invoke(payload: dict):
         yield {"type": "error", "message": "a command you started is still running in the terminal - stop it or wait for it to finish first"}
         return
 
-    usage = {"input_tokens": 0, "output_tokens": 0}
+    usage = _new_usage()
     github.pr_requested = action == "open_pr"
     _agent_busy = True
     try:

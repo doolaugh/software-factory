@@ -107,7 +107,8 @@ def cancel(project: dict, item_id: str, message: str) -> bool:
     sync doesn't read the label as "wanted again" and queue it straight back.
     False when an agent holds the item or it is finished."""
     if not store.update_unlocked(project["id"], item_id, (store.READY, store.FAILED, store.IN_REVIEW), status=store.CANCELLED,
-                                 unlabelling=UNLABEL_PENDING, resume_attempt=None, resume_reason=None):
+                                 unlabelling=UNLABEL_PENDING, resume_attempt=None, resume_reason=None,
+                                 removes=(board.BLOCKED_MARK,)):
         return False
     store.add_event(project["id"], item_id, "cancelled", message)
     unlabel(project, item_id)
@@ -738,7 +739,7 @@ def process_event(project: dict, event: dict) -> dict | None:
             if store.update_unlocked(pid, item["item_id"], (store.IN_REVIEW, store.READY, store.FAILED, store.CANCELLED),
                                      status=store.DONE, merged=True,
                                      removes=("rework", "pending_pr", "conflicted", "conflict_key", "conflict_sent", "automerge", "issue_closed",
-                                              *_UNLABEL)):
+                                              board.BLOCKED_MARK, *_UNLABEL)):
                 store.add_event(pid, item["item_id"], "done", f"pull request #{event['pr_number']} merged")
                 metrics.emit("ItemsDone", project=pid)
                 board.reflect(project, item["item_id"], None)

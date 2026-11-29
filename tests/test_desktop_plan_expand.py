@@ -35,7 +35,7 @@ const details = {
 };
 const issue = (id, title, body) => ({ title, body, url: `https://github.com/acme/demo/issues/${id}`, labels: ["factory:proposed"], open: true });
 window.tracker = {
-  11: issue("11", "Add the endpoint", "Serve **/things** from the API.\\n\\n### Acceptance criteria\\n- [ ] It answers with the things\\n\\n### Likely files\\n- `src/api.py`\\n\\nSee https://example.com/spec\\n\\nDepends on #10\\nPart of #1 · size S"),
+  11: issue("11", "Add the endpoint", "Serve **/things** from the API.\\n\\n### Acceptance criteria\\n- [ ] It answers with the things\\n\\n### Likely files\\n- `src/api.py`\\n\\nSee https://example.com/spec\\n\\nPart of #1 · size S"),
   12: issue("12", "Add the page", "Show the things.\\n\\n### Acceptance criteria\\n- [ ] The page lists them\\n\\n### Likely files\\n- `web/things.js`"),
 };
 window.asked = []; window.loads = 0; window.down = ""; window.opened = []; window.releases = [];

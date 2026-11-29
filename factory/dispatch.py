@@ -123,6 +123,22 @@ def _deps_done(project: dict, item: dict, cache: dict) -> bool:
     return True
 
 
+def _show_waiting(project: dict, item: dict, waiting: bool) -> None:
+    """Keep `factory:blocked` on a queued item's issue in step with whether a dependency holds it.
+    The item remembers that the label is there (`board.BLOCKED_MARK`), so a tick that finds nothing
+    changed makes no tracker call. The marker follows the tracker: a label call that failed leaves
+    it as it was and is made again on the next tick."""
+    if waiting == bool(item.get(board.BLOCKED_MARK)):
+        return
+    pid, item_id = item["project_id"], item["item_id"]
+    if not board.set_label(project, item_id, board.BLOCKED, waiting):
+        return
+    if waiting:
+        store.update_unlocked(pid, item_id, (store.READY,), **{board.BLOCKED_MARK: True})
+    else:
+        store.update_unlocked(pid, item_id, (store.READY,), removes=(board.BLOCKED_MARK,))
+
+
 RESUME_LINK_SECONDS = 3600
 
 
@@ -166,16 +182,20 @@ def dispatch(projects: dict, start=None, deadline: float | None = None) -> int:
             break
         pid, item_id = item["project_id"], item["item_id"]
         project = projects.get(pid)
-        if not project or project_setting(project, "paused") or pid in full:
+        if not project or project_setting(project, "paused"):
+            continue
+        if pid in full:     # nothing more starts here this tick; its label still says whether a dependency holds it
+            _show_waiting(project, item, not _deps_done(project, item, deps_cache))
             continue
         if item.get("attempts", 0) >= project_setting(project, "max_attempts"):
-            if store.update_unlocked(pid, item_id, (store.READY,), status=store.FAILED):
+            if store.update_unlocked(pid, item_id, (store.READY,), status=store.FAILED, removes=(board.BLOCKED_MARK,)):
                 metrics.emit("ItemsFailed", project=pid)
                 board.reflect(project, item_id, board.FAILED, comment=(
                     f"The factory gave up on this after {item.get('attempts')} attempts"
                     + (f": {item['error']}" if item.get("error") else "") + ". Comment `/factory retry` to try again."))
             continue
         if not _deps_done(project, item, deps_cache):
+            _show_waiting(project, item, True)
             continue
         budget = token_budget(project)
         if budget is not None:        # None is "no limit": the tokens a project has used never hold its work back
@@ -183,12 +203,14 @@ def dispatch(projects: dict, start=None, deadline: float | None = None) -> int:
                 usage = store.get_usage(pid)
                 spent[pid] = usage["input_tokens"] + usage["output_tokens"]
             if spent[pid] >= budget:      # the month's budget is used up: queued work waits for next month or a higher cap
+                _show_waiting(project, item, False)
                 continue
 
         session_id = new_session_id()
         slot = store.acquire_slot(pid, project_setting(project, "max_agents"), session_id)
         if slot is None:
             full.add(pid)
+            _show_waiting(project, item, False)
             continue
         claimed = store.claim_item(pid, item_id, session_id, slot=slot)
         if claimed is None:  # another dispatcher locked it between our query and now
@@ -203,6 +225,7 @@ def dispatch(projects: dict, start=None, deadline: float | None = None) -> int:
             store.release_slot(pid, slot, session_id)
             store.session_finished(session_id)
             store.add_event(pid, item_id, "start_failed", str(exc))
+            _show_waiting(project, claimed, False)
             continue
 
         started += 1
@@ -210,7 +233,9 @@ def dispatch(projects: dict, start=None, deadline: float | None = None) -> int:
         store.add_event(pid, item_id, "claimed", f"agent {session_id[:16]} started {what} (attempt {claimed['attempts']})",
                         session_id=session_id, fence=claimed["fence"], slot=slot)
         metrics.emit("ItemsStarted", project=pid)
-        board.reflect(project, item_id, board.IN_PROGRESS)
+        board.reflect(project, item_id, board.IN_PROGRESS)       # takes `factory:blocked` off with the other state labels
+        if claimed.get(board.BLOCKED_MARK):                      # the agent holds the item: a write to it goes through its lock
+            store.update_locked(pid, item_id, session_id, claimed["fence"], **{board.BLOCKED_MARK: False})
     return started
 
 

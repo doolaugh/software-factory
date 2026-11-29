@@ -246,9 +246,12 @@ Everything above is also in the desktop app (`cloudagent-desktop`, or
   Checks and limits) and queued work waits once it is spent; agents
   already running finish. Tick **No limit** (the default, stored as no
   `monthly_token_budget` at all) and work never waits because of the tokens
-  used; they are still counted and shown. Enter your model's input and output prices there
+  used; they are still counted and shown. Prompt caching is on, and tokens
+  the model read from its cache count toward the month and the budget like
+  any others. Enter your model's input and output prices there
   and token counts also show an estimated cost. The estimate uses the prices
-  you typed, not your AWS bill.
+  you typed, not your AWS bill, and prices every input token at the input
+  price: cached tokens are billed for less, so it reads high.
 
 ### Reviewing the diff before a pull request opens
 
@@ -369,8 +372,9 @@ their project was synced, so they go on waiting.
 
 ### A task too big for its budget
 
-Each attempt has a token budget (`max_tokens`). A task that needs more than
-that doesn't have to end as a failure:
+Each attempt has a token budget (`max_tokens`). Every token the model reads
+or writes counts toward it, including the ones served from the prompt cache.
+A task that needs more than that doesn't have to end as a failure:
 
 - **The agent is told before the budget runs out**, while there is enough
   left to finish cleanly. It stops adding to the change, gets what works
@@ -641,9 +645,9 @@ Per project, all adjustable in its config (`factory/config.py:DEFAULTS`):
 | `max_fix_iterations` | 5 | check-and-fix rounds inside one sandbox |
 | `max_review_rounds` | 2 | reviewer-and-fix rounds |
 | `max_rework_rounds` | 3 | times a PR is automatically reworked after review or CI |
-| `max_tokens` | 4,000,000 | model tokens per attempt |
+| `max_tokens` | 4,000,000 | model tokens per attempt, cached ones included |
 | `wind_down_turns` | 30 | model calls' worth of budget kept back so a task that is too big can still land a smaller change; 0 turns this off |
-| `monthly_token_budget` | no limit | model tokens per calendar month, across all of the project's agents |
+| `monthly_token_budget` | no limit | model tokens per calendar month, across all of the project's agents, cached ones included |
 
 - **Who can start an agent.** Only issues carrying the trigger label are
   picked up, and only people with triage rights can label. Treat the label

@@ -237,18 +237,23 @@ def _month(ts: float | None = None) -> str:
     return time.strftime("%Y-%m", time.gmtime(ts))
 
 
-def add_usage(project_id: str, input_tokens: int, output_tokens: int, month: str | None = None) -> None:
-    """Add one run's tokens to the project's total for the month."""
+def add_usage(project_id: str, input_tokens: int, output_tokens: int, month: str | None = None, *,
+              cache_read_tokens: int = 0, cache_write_tokens: int = 0) -> None:
+    """Add one run's tokens to the project's total for the month. `input_tokens` is all input, cached
+    or not; the cache counts say how much of it was read from the prompt cache and written to it."""
     if input_tokens or output_tokens:
         _update({"pk": f"USAGE#{project_id}", "sk": month or _month()}, {"updated_at": _iso()},
-                adds={"input_tokens": int(input_tokens), "output_tokens": int(output_tokens), "runs": 1})
+                adds={"input_tokens": int(input_tokens), "output_tokens": int(output_tokens), "runs": 1,
+                      "cache_read_tokens": int(cache_read_tokens), "cache_write_tokens": int(cache_write_tokens)})
 
 
 def get_usage(project_id: str, month: str | None = None) -> dict:
     month = month or _month()
     found = _plain(table().get_item(Key={"pk": f"USAGE#{project_id}", "sk": month}).get("Item") or {})
     return {"month": month, "input_tokens": int(found.get("input_tokens") or 0),
-            "output_tokens": int(found.get("output_tokens") or 0), "runs": int(found.get("runs") or 0)}
+            "output_tokens": int(found.get("output_tokens") or 0), "runs": int(found.get("runs") or 0),
+            "cache_read_tokens": int(found.get("cache_read_tokens") or 0),      # absent from records made before caching
+            "cache_write_tokens": int(found.get("cache_write_tokens") or 0)}
 
 
 # ---- work items ------------------------------------------------------------
