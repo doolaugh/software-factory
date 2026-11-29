@@ -246,17 +246,18 @@ Two details:
    queue with a delay (`DelaySeconds`), which is why its role may send to that queue. Only the
    "pull request may be ready" event does this (see Auto-merge in section 12).
 
-Events from GitHub: an issue changed, a pull request was merged or closed, a pull request was
-opened or pushed to or its CI passed (it may be ready to merge), a review requested changes, CI
-failed, or someone commented a command (`/factory retry`, `/factory fix <text>`,
-`/factory cancel`, `/factory approve`). For other trackers a signed webhook only means "something
-changed", which triggers a sync.
+Events from GitHub: an issue or its dependency links changed, a pull request was merged or closed,
+a pull request was opened or pushed to or its CI passed (it may be ready to merge), a review
+requested changes, CI failed, or someone commented a command (`/factory retry`,
+`/factory fix <text>`, `/factory cancel`, `/factory approve`). For other trackers a signed webhook
+only means "something changed", which triggers a sync.
 
 A tracker adapter is a small class (`trackers/base.py`): list the issues waiting, read one, comment,
 label, create, close, and, where the tracker has them, read and set the dependency links between
 issues (`blocked_by`, `add_dependency`; an adapter that can says so with `can_depend`). GitHub, Jira
-and Linear exist. The code always lives on GitHub whatever the tracker, so pull requests and CI
-always go through `trackers/github.py`.
+and Linear exist; the GitHub one has dependency links, and names a blocking issue in another
+repository `owner/repo#N`. The code always lives on GitHub whatever the tracker, so pull requests
+and CI always go through `trackers/github.py`.
 
 ## 7. The sandbox
 

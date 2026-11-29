@@ -28,7 +28,7 @@ def test_connecting_a_project_and_watching_it(cli, tracker):
     out = cli("project", "add", "web", "--repo", "https://github.com/acme/web", "--max-agents", "4",
               "--check", "test=make test", "--setup", "make deps")
     assert "added project 'web'" in out and "2 open issue(s) labelled 'factory'" in out
-    assert "Payload URL:   https://hooks.example/webhook/web" in out and "check_suite" in out
+    assert "Payload URL:   https://hooks.example/webhook/web" in out and "Events:        issues, issue_dependencies, issue_comment, " in out and "check_suite" in out
     web = store.get_project("web")
     assert web["max_agents"] == 4 and web["checks"] == [{"name": "test", "command": "make test"}] and web["setup"] == ["make deps"]
 

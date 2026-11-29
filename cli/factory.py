@@ -29,7 +29,7 @@ from factory import board, config, secrets, store, sync, trackers
 from factory.config import DEFAULTS, project_setting
 from factory.trackers.github import GitHub, repo_from_url
 
-WEBHOOK_EVENTS = ["issues", "issue_comment", "pull_request", "pull_request_review", "check_suite"]
+WEBHOOK_EVENTS = ["issues", "issue_dependencies", "issue_comment", "pull_request", "pull_request_review", "check_suite"]
 
 
 def _fail(message: str) -> None:

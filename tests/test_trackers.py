@@ -133,7 +133,10 @@ def _github(monkeypatch, responses):
 
     def fake(method, url, headers=None, body=None, timeout=20):
         calls.append((method, url.replace("https://api.github.com", ""), body))
-        return responses.pop(0)
+        response = responses.pop(0)
+        if isinstance(response, Exception):     # an answer GitHub gives as an HTTP error
+            raise response
+        return response
 
     monkeypatch.setattr(http, "request", fake)
     monkeypatch.setattr(secrets, "github_token", lambda project=None: "t0ken")
@@ -171,6 +174,167 @@ def test_github_writes_comments_labels_and_sub_issues(monkeypatch):
         ("POST", "/repos/acme/demo/issues/4/comments"), ("POST", "/repos/acme/demo/issues/4/labels"),
         ("POST", "/repos/acme/demo/issues"), ("POST", "/repos/acme/demo/issues/4/sub_issues")]
     assert calls[3][2] == {"sub_issue_id": 555}
+
+
+def _raw_issue(n, depends_on=None, repo="acme/demo", **extra):
+    """An issue as GitHub returns it. `depends_on` is (still open, open and closed): its dependencies summary."""
+    summary = {} if depends_on is None else {"issue_dependencies_summary": {
+        "blocked_by": depends_on[0], "total_blocked_by": depends_on[1], "blocking": 0, "total_blocking": 0}}
+    return {"number": n, "id": 1000 + n, "title": f"T{n}", "body": "", "html_url": f"https://github.com/{repo}/issues/{n}",
+            "repository_url": f"https://api.github.com/repos/{repo}", "state": "open", "labels": [], **summary, **extra}
+
+
+def _refusal(status, message="Not Found", **more):
+    return http.HttpError(status, json.dumps({"message": message, **more}), "https://api.github.com/x")
+
+
+def test_github_asks_for_no_dependencies_where_the_listing_says_there_are_none(monkeypatch):
+    tracker, calls = _github(monkeypatch, [([_raw_issue(1, (0, 0)), _raw_issue(2, (0, 0))], {}), (_raw_issue(3, (0, 0)), {})])
+    assert tracker.can_depend is True
+    issues = tracker.list_issues("factory") + [tracker.get_issue("3")]
+    assert [i.blockers for i in issues] == [[], [], []]
+    assert [tracker.blocked_by(i) for i in issues] == [[], [], []]
+    assert len(calls) == 2                                              # the listing and the one issue read: nothing more
+
+
+def test_github_reads_the_dependencies_of_an_issue_that_has_some(monkeypatch):
+    listed = [_raw_issue(1, (1, 2)), _raw_issue(2, (0, 1)), _raw_issue(3)]   # 2: only a closed one; 3: no summary
+    tracker, calls = _github(monkeypatch, [
+        (listed, {}),
+        ([_raw_issue(7, (0, 0))], {"Link": '<https://api.github.com/more?page=2>; rel="next"'}),
+        ([_raw_issue(8, state="closed"), _raw_issue(9, repo="Acme/Other", state="closed")], {}),
+        ([_raw_issue(8, state="closed")], {}),
+        ([], {}),
+    ])
+    one, two, three = tracker.list_issues("factory")
+    assert [i.blockers for i in (one, two, three)] == [None, None, None]     # None: ask
+    found = tracker.blocked_by(one)
+    assert [(i.id, i.title, i.url, i.open) for i in found] == [
+        ("7", "T7", "https://github.com/acme/demo/issues/7", True),
+        ("8", "T8", "https://github.com/acme/demo/issues/8", False),
+        ("Acme/Other#9", "T9", "https://github.com/Acme/Other/issues/9", False)]         # another repository's: kept, under its full name
+    assert [c[:2] for c in calls[1:]] == [("GET", "/repos/acme/demo/issues/1/dependencies/blocked_by?per_page=100"), ("GET", "/more?page=2")]
+    # A closed issue still counts: the issue it holds back is asked about, not taken to have none.
+    assert [(i.id, i.open) for i in tracker.blocked_by(two)] == [("8", False)]
+    assert tracker.blocked_by(three) == [] and calls[-1][1] == "/repos/acme/demo/issues/3/dependencies/blocked_by?per_page=100"
+    assert len(calls) == 5
+
+    # Without repository_url, the issue's web address says which repository it is in.
+    tracker, calls = _github(monkeypatch, [([{"number": 4, "html_url": "https://github.com/acme/other/issues/4", "state": "open"},
+                                             {"number": 5, "html_url": "https://github.com/ACME/demo/issues/5", "state": "open"}], {})])
+    assert [i.id for i in tracker.blocked_by(base.Issue("1", "T1", "", "u/1"))] == ["acme/other#4", "5"]
+
+
+def test_github_reads_an_issue_in_another_repository_and_raises_when_it_cannot(monkeypatch):
+    tracker, calls = _github(monkeypatch, [
+        (_raw_issue(9, (0, 0), repo="acme/other", state="closed"), {}), _refusal(404), _refusal(410, "Gone"),
+        (_raw_issue(5), {}), _refusal(404)])
+    issue = tracker.get_issue("acme/other#9")
+    assert (issue.id, issue.title, issue.url, issue.open, issue.blockers) == ("acme/other#9", "T9", "https://github.com/acme/other/issues/9", False, [])
+    # Not found may only mean the token can't see that repository: that is not "no such issue".
+    for missing in ("acme/secret#3", "acme/other#4"):
+        with pytest.raises(http.HttpError):
+            tracker.get_issue(missing)
+    assert tracker.get_issue("Acme/Demo#5").id == "5" and tracker.get_issue("6") is None     # its own repository: as before
+    assert [c[:2] for c in calls] == [
+        ("GET", "/repos/acme/other/issues/9"), ("GET", "/repos/acme/secret/issues/3"), ("GET", "/repos/acme/other/issues/4"),
+        ("GET", "/repos/acme/demo/issues/5"), ("GET", "/repos/acme/demo/issues/6")]
+    assert (tracker.ref("acme/other#9"), tracker.ref("acme/demo#5"), tracker.ref("5")) == ("acme/other#9", "#5", "#5")
+    assert tracker.closing_note("acme/other#9", "u") == "Closes acme/other#9"
+
+    # Its dependencies are read from that repository too.
+    tracker, calls = _github(monkeypatch, [([_raw_issue(2, repo="acme/other")], {})])
+    assert [i.id for i in tracker.blocked_by(base.Issue("acme/other#9", "T9", "", "u/9"))] == ["acme/other#2"]
+    assert calls[0][1] == "/repos/acme/other/issues/9/dependencies/blocked_by?per_page=100"
+
+
+def test_an_item_keeps_waiting_for_an_issue_in_another_repository_that_cannot_be_read(project, monkeypatch, capsys):
+    from factory import dispatch
+    waiting = {"deps": ["acme/other#9"]}
+    _github(monkeypatch, [_refusal(404)])
+    assert dispatch._deps_done(project, waiting, {}) is False and "could not check dependency acme/other#9" in capsys.readouterr().out
+    _github(monkeypatch, [(_raw_issue(9, repo="acme/other"), {})])
+    assert dispatch._deps_done(project, waiting, {}) is False            # read, and still open
+    _github(monkeypatch, [(_raw_issue(9, repo="acme/other", state="closed"), {})])
+    assert dispatch._deps_done(project, waiting, {}) is True
+
+
+def test_github_links_an_issue_to_the_one_it_waits_for(monkeypatch):
+    tracker, calls = _github(monkeypatch, [(_raw_issue(2), {}), (_raw_issue(1, (1, 1)), {"Location": "x"})])
+    tracker.add_dependency("1", "2")
+    assert calls == [("GET", "/repos/acme/demo/issues/2", None),
+                     ("POST", "/repos/acme/demo/issues/1/dependencies/blocked_by", {"issue_id": 1002})]   # its database id, not its number
+
+    # The blocking issue is in another repository.
+    tracker, calls = _github(monkeypatch, [(_raw_issue(9, repo="acme/other"), {}), (_raw_issue(1, (1, 1)), {})])
+    tracker.add_dependency("1", "acme/other#9")
+    assert calls == [("GET", "/repos/acme/other/issues/9", None),
+                     ("POST", "/repos/acme/demo/issues/1/dependencies/blocked_by", {"issue_id": 1009})]
+
+    # Already linked: GitHub refuses the second link, and the link it has is the one asked for.
+    tracker, calls = _github(monkeypatch, [(_raw_issue(2), {}), _refusal(422, "Validation Failed"), ([_raw_issue(7), _raw_issue(2)], {})])
+    tracker.add_dependency("1", "2")
+    assert [c[:2] for c in calls] == [("GET", "/repos/acme/demo/issues/2"), ("POST", "/repos/acme/demo/issues/1/dependencies/blocked_by"),
+                                      ("GET", "/repos/acme/demo/issues/1/dependencies/blocked_by?per_page=100")]
+
+
+def test_github_says_why_it_could_not_link_two_issues(monkeypatch):
+    def refused(responses, blocking="2"):
+        tracker, calls = _github(monkeypatch, responses)
+        with pytest.raises(DependencyError) as raised:
+            tracker.add_dependency("1", blocking)
+        assert not responses
+        return str(raised.value), calls
+
+    reason, calls = refused([_refusal(404)])
+    assert reason == "#2 doesn't exist" and len(calls) == 1                           # nothing is sent for an issue that isn't there
+    reason, _ = refused([_refusal(404)], blocking="acme/other#9")
+    assert reason == "acme/other#9 doesn't exist, or the factory's GitHub token can't read acme/other"
+    reason, _ = refused([_refusal(403, "Resource not accessible by personal access token")], blocking="acme/other#9")
+    assert reason == "the factory's GitHub token isn't allowed to read acme/other#9: it needs read access to Issues on acme/other"
+
+    # The token may read issues but not write them.
+    reason, calls = refused([(_raw_issue(2), {}), _refusal(403, "Resource not accessible by personal access token")])
+    assert reason == ("the factory's GitHub token isn't allowed to set dependencies on acme/demo: it needs read and write access "
+                      "to Issues there (a fine-grained token's \"Issues\" permission, a classic token's 'repo' scope)")
+    assert calls[-1] == ("POST", "/repos/acme/demo/issues/1/dependencies/blocked_by", {"issue_id": 1002})
+    # No such endpoint for this issue.
+    for status in (404, 410):
+        reason, _ = refused([(_raw_issue(2), {}), _refusal(status)])
+        assert reason.startswith(f"GitHub has no dependencies to set for #1 (HTTP {status}): the issue doesn't exist, acme/demo doesn't have "
+                                 "issue dependencies, or the factory's GitHub token lacks read and write access to Issues")
+    # GitHub refuses the link itself, and it isn't there: its own words are the reason.
+    reason, calls = refused([(_raw_issue(2), {}), _refusal(422, "Validation Failed", errors=[{"message": "That would be a cycle"}, "and more"]),
+                             ([_raw_issue(7)], {})])
+    assert reason == "GitHub wouldn't make #1 wait for #2: Validation Failed; That would be a cycle; and more" and len(calls) == 3
+    reason, _ = refused([(_raw_issue(2), {}), http.HttpError(422, "<html>no</html>", "u"), ([], {})])
+    assert reason == "GitHub wouldn't make #1 wait for #2: HTTP 422"
+
+    # Anything else is not a reason a link can't be made: a rate limit passes, a server error is retried.
+    for failure in (_refusal(403, "You have exceeded a secondary rate limit"), _refusal(502, "Bad Gateway")):
+        for responses in ([failure], [(_raw_issue(2), {}), failure]):
+            tracker, _ = _github(monkeypatch, list(responses))
+            with pytest.raises(http.HttpError):
+                tracker.add_dependency("1", "2")
+
+
+def test_a_changed_github_dependency_is_an_event_of_its_own_and_webhooks_ask_for_it():
+    from cli import factory as factory_cli
+    from desktop import factory_api
+    n = github.normalize_webhook
+    repository = {"full_name": "acme/demo", "url": "https://api.github.com/repos/acme/demo"}
+    waiting, blocking = _raw_issue(3, (1, 1)), _raw_issue(9, repo="acme/other")
+    for action in ("blocked_by_added", "blocked_by_removed", "blocking_added", "blocking_removed"):
+        payload = {"action": action, "blocked_issue_id": 1003, "blocked_issue": waiting, "blocking_issue_id": 1009,
+                   "blocking_issue": blocking, "repository": repository}
+        assert n("issue_dependencies", payload) == {"kind": "issue_changed", "issue_id": "3"}
+    # Sent to the blocking issue's repository: the issue that waits is somewhere else, so no issue of this one is named.
+    elsewhere = {"action": "blocking_added", "blocked_issue": _raw_issue(3, repo="acme/other"), "blocking_issue": _raw_issue(9),
+                 "repository": repository}
+    assert n("issue_dependencies", elsewhere) == {"kind": "issue_changed"}
+    assert n("issue_dependencies", {"action": "blocked_by_added", "repository": repository}) == {"kind": "issue_changed"}
+    for events in (factory_api.WEBHOOK_EVENTS, factory_cli.WEBHOOK_EVENTS):
+        assert events == ["issues", "issue_dependencies", "issue_comment", "pull_request", "pull_request_review", "check_suite"]
 
 
 def test_only_actionable_github_events_from_trusted_people_get_through():

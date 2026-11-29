@@ -29,7 +29,7 @@ from factory.config import DEFAULTS, project_setting, token_budget
 from factory.trackers.github import API as GITHUB_API
 from factory.trackers.github import GitHub, repo_from_url
 
-WEBHOOK_EVENTS = ["issues", "issue_comment", "pull_request", "pull_request_review", "check_suite"]
+WEBHOOK_EVENTS = ["issues", "issue_dependencies", "issue_comment", "pull_request", "pull_request_review", "check_suite"]
 STACK_CACHE_SECONDS = 300
 MAX_ARTIFACT_BYTES = 600_000
 ACTIVITY_ITEMS = 12        # items whose history feeds a project's Activity tab
