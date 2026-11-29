@@ -1290,3 +1290,267 @@ def test_a_retry_continues_from_the_work_a_failed_attempt_left(sandbox, monkeypa
     store.claim_item("demo", "9", "session-9")
     sync.stop(store.get_project("demo"), "9", "stopped")
     assert not store.get_item("demo", "9").get("resume_attempt")
+
+
+# ---- the gate reuses a passing run_checks on the same files (issue 128) ----
+
+REUSED = "results from the agent's run_checks on the same files, not run again"
+IN_THE_PR = "These results are from the agent's own `run_checks`"
+TWICE = ["compile", "test", "compile", "test"]            # once by the agent's run_checks, once by the gate
+
+
+def _work(counted, *turns, item_id="1"):
+    """Work an item with these agent turns. Returns (the item, the checks that ran from the agent's first turn on:
+    by its run_checks and by the gate)."""
+    def begin():
+        del counted.ran[:]
+        return turns[0]()
+
+    return counted.start([begin, *turns[1:]], item_id=item_id), counted.ran
+
+
+def _checks(item_id="1"):
+    """The item's `checks` events, in the order of the fix rounds they closed."""
+    return sorted((e for e in store.list_events("demo", item_id) if e["kind"] == "checks"), key=lambda e: e["data"]["round"])
+
+
+def test_the_fingerprint_names_the_files_that_would_be_published_and_leaves_the_index_alone(tmp_path, monkeypatch):
+    repo = tmp_path / "workspace"
+    _git(tmp_path, "init", "-q", "-b", "main", str(repo))
+    (repo / "calc.py").write_text(RIGHT)
+    (repo / ".gitignore").write_text("__pycache__/\n")
+    for args in (["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]):
+        _git(repo, *args)
+    monkeypatch.setattr(workspace, "WORKSPACE_ROOT", repo)
+    committed = workspace.fingerprint()
+    assert committed and workspace.fingerprint() == committed
+
+    (repo / "calc.py").write_text(WRONG)                                   # an edit, uncommitted...
+    edited = workspace.fingerprint()
+    assert edited != committed
+    assert _git(repo, "status", "--porcelain") == " M calc.py\n"           # ...which it did not stage in the agent's index
+    _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "edit")
+    assert workspace.fingerprint() == edited                               # committing it changes nothing
+
+    (repo / "notes.txt").write_text("new\n")                               # a new file git doesn't ignore
+    assert workspace.fingerprint() != edited
+    (repo / "notes.txt").unlink()
+    (repo / "__pycache__").mkdir()
+    (repo / "__pycache__" / "calc.pyc").write_text("a cache the tests rewrite")
+    assert workspace.fingerprint() == edited                               # one it does ignore
+    (repo / "calc.py").chmod(0o755)
+    assert workspace.fingerprint() != edited                               # what git records of a file's mode
+
+    related = tmp_path / "related" / "api"                                 # a related repository counts the same way
+    _git(tmp_path, "clone", "-q", str(repo), str(related))
+    beside = workspace.fingerprint()
+    (related / "calc.py").write_text(RIGHT)
+    assert workspace.fingerprint() != beside
+    monkeypatch.setattr(workspace, "WORKSPACE_ROOT", tmp_path / "nowhere")
+    assert workspace.fingerprint() is None                                 # it can't be computed: equal to nothing
+
+
+def test_a_passing_run_checks_on_the_same_files_is_not_run_again_at_the_gate(counted):
+    def fix():
+        counted.write(RIGHT)
+        assert "Nothing you're responsible for is failing." in factory_tools.run_checks()
+
+    item, ran = _work(counted, fix, lambda: "Fixed add().")
+    assert ran == ["compile", "test"]                                       # the agent's run_checks; the gate ran nothing
+    assert item["status"] == store.IN_REVIEW and item["pr_number"] == 7
+    (event,) = _checks()
+    assert event["message"] == f"all checks passed; {REUSED}"
+    assert event["data"]["reused"]["source"] == "run_checks" and [c["passed"] for c in event["data"]["checks"]] == [True, True]
+    # The pull request says where the results are from; the review of the diff came after, as it always did.
+    body = counted.opened[0]["body"]
+    assert IN_THE_PR in body and body.count("| passed |") == 2 and "approve - looks right" in body
+    assert "**Verification** (run by the factory in the sandbox before this left it)" in body
+    phases = [e["message"] for e in store.list_events("demo", "1") if e["kind"] == "phase"]
+    assert "the agent's run_checks passed on these same files: using its results" in phases
+    assert "independent review of the diff" in phases and not any("running compiler" in p for p in phases)
+
+
+def test_committing_after_run_checks_changes_nothing_and_what_is_uncommitted_still_goes_back(counted):
+    def fix_without_committing():
+        (counted.work / "calc.py").write_text(RIGHT)
+        factory_tools.run_checks()
+
+    def commit():
+        _git(counted.work, "commit", "-qam", "fix add")
+
+    item, ran = _work(counted, fix_without_committing, commit, lambda: "Fixed add().")
+    assert ran == ["compile", "test"]                                       # neither gate run ran a check
+    first, second = _checks()
+    assert first["message"] == f"failing: uncommitted changes; {REUSED}" and second["message"] == f"all checks passed; {REUSED}"
+    assert "## uncommitted changes" in counted.agent.prompts[1] and "calc.py" in counted.agent.prompts[1]
+    assert item["status"] == store.IN_REVIEW and IN_THE_PR in counted.opened[0]["body"]
+
+
+@pytest.mark.parametrize("change", ["a tracked file", "a new file", "a new file, uncommitted"])
+def test_any_change_to_the_files_after_run_checks_runs_every_check_at_the_gate(counted, change):
+    def fix():
+        counted.write(WRONG)
+        factory_tools.run_checks()                                          # it fails: the agent goes on working
+        counted.write(RIGHT)
+        factory_tools.run_checks()
+        if change == "a tracked file":
+            counted.write(RIGHT + "# tidied\n", "tidy")
+        else:
+            (counted.work / "notes.txt").write_text("notes\n")
+            if change == "a new file":
+                _git(counted.work, "add", "notes.txt")
+                _git(counted.work, "commit", "-qm", "notes")
+
+    def commit():
+        _git(counted.work, "add", "notes.txt")
+        _git(counted.work, "commit", "-qm", "notes")
+
+    turns = [fix, commit, lambda: "Fixed add()."] if "uncommitted" in change else [fix, lambda: "Fixed add()."]
+    item, ran = _work(counted, *turns)
+    # Two calls of run_checks, then the gate ran both checks itself (twice when it had to send the new file back).
+    assert ran == TWICE + ["compile", "test"] * (len(turns) - 1)
+    assert not any("run_checks" in e["message"] or e["data"].get("reused") for e in _checks())
+    assert item["status"] == store.IN_REVIEW and IN_THE_PR not in counted.opened[0]["body"]
+
+
+def test_files_git_ignores_do_not_count_as_a_change(counted):
+    def fix():
+        counted.write(RIGHT)
+        factory_tools.run_checks()
+        (counted.work / "__pycache__").mkdir(exist_ok=True)
+        (counted.work / "__pycache__" / "calc.cpython-0.pyc").write_text("what a test run leaves behind")
+
+    item, ran = _work(counted, fix, lambda: "Fixed add().")
+    assert ran == ["compile", "test"] and _checks()[0]["message"] == f"all checks passed; {REUSED}"
+    assert item["status"] == store.IN_REVIEW
+
+
+def test_a_failing_run_checks_is_run_again_even_on_the_same_files(counted):
+    seen = {}
+
+    def wrong():
+        counted.write(WRONG)
+        assert "## test failed" in factory_tools.run_checks()
+
+    def right():
+        seen["first gate"] = list(counted.ran)
+        counted.write(RIGHT)
+
+    item, ran = _work(counted, wrong, right, lambda: "Fixed add().")
+    assert seen["first gate"] == TWICE and ran == TWICE + ["compile", "test"]   # a failure is never taken on trust
+    assert "## test failed" in counted.agent.prompts[1]
+    assert [e["message"] for e in _checks()] == ["failing: test", "all checks passed"] and item["status"] == store.IN_REVIEW
+
+
+def test_a_check_that_was_already_failing_is_reused_and_still_marked_in_the_pull_request(counted):
+    seed = counted.work.parent / "seed"
+    (seed / "test_calc.py").write_text("raise SystemExit('main is broken')\n")
+    for args in (["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "break the test"], ["push", "-q", str(counted.remote), "main"]):
+        _git(seed, *args)
+
+    def fix():
+        counted.write(RIGHT)
+        assert "Nothing you're responsible for is failing." in factory_tools.run_checks()
+
+    item, ran = _work(counted, fix, lambda: "Fixed add().")
+    assert ran == ["compile", "test"] and item["status"] == store.IN_REVIEW
+    (event,) = _checks()
+    assert event["message"] == f"passed, except test: already failing before the change, so not held against it; {REUSED}"
+    assert [c["already_failing"] for c in event["data"]["checks"]] == [False, True]
+    body = counted.opened[0]["body"]
+    assert "| failing before this change (not caused by it) |" in body and "| passed |" in body and IN_THE_PR in body
+
+
+def test_nothing_is_recorded_when_a_file_changes_while_run_checks_is_running(counted, monkeypatch):
+    from agent import checks
+
+    def fix():
+        counted.write(RIGHT)
+        factory_tools.run_checks()
+        assert factory_tools.last_checks                                    # a record that the next call must not leave standing
+        run = checks.run
+
+        def edited_meanwhile(command, cwd, timeout, name=""):
+            (counted.work / "calc.py").write_text(RIGHT + "# written by another tool call\n")
+            return run(command, cwd, timeout, name)
+
+        monkeypatch.setattr(checks, "run", edited_meanwhile)
+        factory_tools.run_checks()
+        monkeypatch.setattr(checks, "run", run)
+        assert factory_tools.last_checks is None
+        (counted.work / "calc.py").write_text(RIGHT)                        # back to what the first call ran on
+
+    item, ran = _work(counted, fix, lambda: "Fixed add().")
+    assert ran == TWICE + ["compile", "test"] and _checks()[0]["message"] == "all checks passed"
+    assert item["status"] == store.IN_REVIEW and IN_THE_PR not in counted.opened[0]["body"]
+
+
+@pytest.mark.parametrize("touched_after", [False, True])
+def test_a_related_repository_changed_after_run_checks_runs_every_check_at_the_gate(counted, tmp_path, touched_after):
+    from agent.tools import files
+    api, docs = _related_remote(tmp_path), _related_remote(tmp_path, "docs")
+    store.update_project("demo", related_repos=[{"url": str(api), "writable": True}, {"url": str(docs)}])
+
+    def route(path):
+        files.write_file("../related/api/routes.py", f"ADD_ROUTE = '{path}'\n")
+        _git(tmp_path / "related" / "api", "commit", "-qam", f"Route {path}")
+
+    def fix():
+        counted.write(RIGHT)
+        route("/sum")
+        factory_tools.run_checks()
+        if touched_after:
+            route("/total")
+
+    item, ran = _work(counted, fix, lambda: "Fixed add().")
+    assert ran == (TWICE if touched_after else ["compile", "test"])        # the read-only one beside it is no obstacle
+    assert _checks()[0]["message"] == ("all checks passed" if touched_after else f"all checks passed; {REUSED}")
+    assert item["status"] == store.IN_REVIEW and (IN_THE_PR in counted.opened[-1]["body"]) is not touched_after
+
+
+def test_a_record_is_never_used_by_the_next_run_nor_after_an_edit_in_a_fix_round(counted, tmp_path, monkeypatch):
+    seen = {}
+
+    def fix_without_committing():
+        (counted.work / "calc.py").write_text(RIGHT)
+        factory_tools.run_checks()
+
+    def edit_and_commit():
+        seen["first gate"] = list(counted.ran)
+        counted.write(RIGHT + "# tidied\n")
+
+    def back():
+        counted.write(RIGHT)
+        factory_tools.run_checks()
+
+    # The first gate run reuses what run_checks found and sends the uncommitted file back. The fix round edits
+    # it: the record is of other files now. The reviewer then asks for a change, which gets the record this ends on.
+    verdicts = [{"verdict": "request_changes", "summary": "untidy", "findings": [{"severity": "blocking", "comment": "drop the comment"}]},
+                *[{"verdict": "approve", "summary": "good", "findings": []}] * 2]         # the second is for the next run
+
+    async def reviewer(*_args):
+        return verdicts.pop(0), {}
+
+    monkeypatch.setattr(review, "review", reviewer)
+    item, ran = _work(counted, fix_without_committing, edit_and_commit, back, lambda: "Fixed add().")
+    assert seen["first gate"] == ["compile", "test"] and ran == TWICE + ["compile", "test"]
+    assert item["status"] == store.IN_REVIEW and IN_THE_PR in counted.opened[0]["body"]
+    left = factory_tools.last_checks
+    assert left and len(verdicts) == 1
+
+    # The next run in this process ends on the very same files (a fresh clone, the same fix) without calling
+    # run_checks. What the first run left would match in every way, and is gone before the agent starts.
+    monkeypatch.setattr(workspace, "WORKSPACE_ROOT", tmp_path / "workspace-2")
+    monkeypatch.setattr(factory_run, "repo_ready", False)
+    counted.tracker.add(2, "add() again", "The same fix.")
+
+    def same_fix():
+        seen["record"] = factory_tools.last_checks
+        (tmp_path / "workspace-2" / "calc.py").write_text(RIGHT)
+        _git(tmp_path / "workspace-2", "commit", "-qam", "fix add")
+        seen["same files"] = workspace.fingerprint() == left["fingerprint"]
+
+    second, ran = _work(counted, same_fix, lambda: "Fixed add().", item_id="2")
+    assert seen["record"] is None and seen["same files"] is True
+    assert ran == ["compile", "test"] and _checks("2")[0]["message"] == "all checks passed"
+    assert second["status"] == store.IN_REVIEW and IN_THE_PR not in counted.opened[-1]["body"]
