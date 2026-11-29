@@ -40,7 +40,7 @@ import urllib.request
 import boto3
 from strands.types.exceptions import MaxTokensReachedException
 
-from factory import board, config, metrics, planner, secrets, store, sync, trackers
+from factory import board, config, filing, metrics, planner, secrets, store, sync, trackers
 from factory.config import project_setting
 from factory.trackers.github import GitHub, repo_from_url
 
@@ -699,18 +699,25 @@ def _partial_note(follow_up: dict | None) -> str:
 def _file_follow_up(run: Run, follow_up: dict, tracker, pr_url: str = "") -> str:
     """File what the agent left undone as a new issue that waits for this one. As a task it
     goes to one agent; as a PRD the planner breaks it down. Whether it starts by itself is the
-    project's choice for planned work (`auto_approve_plans`). Returns its reference, or ''
-    when it couldn't be filed: the work that did get done is published either way."""
+    project's choice for planned work (`auto_approve_plans`): that decides the label that hands
+    it over, the trigger label or `board.PROPOSED`.
+
+    It is filed through `filing.file_issue`: created without that label, linked in the tracker
+    to wait for this issue, and labelled last. If the link cannot be set the issue stays filed
+    without the label, so nothing starts it early, and the item's history says which link is
+    missing and why. Returns its reference whenever the issue exists, for the pull request
+    text, or '' when it couldn't be filed: the work that did get done is published either way."""
     project = run.project
-    labels = [project_setting(project, "trigger_label") if run.setting("auto_approve_plans") else board.PROPOSED]
-    if follow_up["kind"] == "prd":
-        labels.append(project_setting(project, "prd_label"))
-    body = (f"{follow_up['description']}\n\n---\nFollow-up to {tracker.ref(run.item_id)}: the agent working that issue ran low on "
+    hand_over = project_setting(project, "trigger_label") if run.setting("auto_approve_plans") else board.PROPOSED
+    labels = [project_setting(project, "prd_label")] if follow_up["kind"] == "prd" else []
+    this = tracker.ref(run.item_id)
+    body = (f"{follow_up['description']}\n\n---\nFollow-up to {this}: the agent working that issue ran low on "
             f"its token budget, landed the part that works{' in ' + pr_url if pr_url else ''}, and left this.\n\n"
-            f"Depends on {tracker.ref(run.item_id)}")
+            f"Depends on {this}")
     run.keep("follow-up.md", f"# {follow_up['title']}\n\n{body}")
     try:
-        issue = tracker.create_issue(follow_up["title"], body, labels)
+        filed = filing.file_issue(tracker, follow_up["title"], body, labels, hand_over=hand_over, deps=[run.item_id])
+        issue = filed.issue
         run.save(follow_up=issue.id)
     except LostLock:
         raise
@@ -718,9 +725,19 @@ def _file_follow_up(run: Run, follow_up: dict, tracker, pr_url: str = "") -> str
         run.note("follow_up_failed", f"the follow-up issue couldn't be filed ({type(exc).__name__}: {exc}); its text is in "
                  "the pull request and in this run's follow-up.md")
         return ""
-    waits = "starts once this is merged" if labels[0] != board.PROPOSED else "waits in the backlog to be approved"
-    run.note("follow_up", f"remaining work filed as {tracker.ref(issue.id)} ({'a PRD to be planned' if follow_up['kind'] == 'prd' else 'a task'}); "
-             f"it {waits}", follow_up=issue.id, url=issue.url)
+    what = f"remaining work filed as {tracker.ref(issue.id)} ({'a PRD to be planned' if follow_up['kind'] == 'prd' else 'a task'})"
+    if filed.failed:
+        reason = filed.failed.get(str(run.item_id)) or "; ".join(filed.failed.values())
+        run.note("follow_up_unlinked", f"{what}, but it couldn't be linked in the tracker to wait for {this} ({reason}). It was left "
+                 f"without the `{hand_over}` label, so no agent picks it up: link it to {this}, then add the label",
+                 follow_up=issue.id, url=issue.url)
+    elif not filed.handed_over:
+        run.note("follow_up_unlabelled", f"{what} and linked in the tracker to wait for {this}, but the `{hand_over}` label "
+                 f"couldn't be added ({filed.refused}), so no agent picks it up: add the label",
+                 follow_up=issue.id, url=issue.url)
+    else:
+        waits = "starts once this is merged" if hand_over != board.PROPOSED else "waits in the backlog to be approved"
+        run.note("follow_up", f"{what}, linked in the tracker to wait for {this}; it {waits}", follow_up=issue.id, url=issue.url)
     return tracker.ref(issue.id)
 
 

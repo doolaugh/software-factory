@@ -731,8 +731,11 @@ def test_an_agent_low_on_budget_lands_what_works_and_hands_on_the_rest(sandbox):
     assert "**This covers part of the issue.**" in body and "accept any number of arguments" in body
     # ...and the rest is an issue that waits for this one, to be planned, and for a person since plans aren't auto-approved.
     follow_up = sandbox.tracker.issues["101"]
-    assert follow_up.title == "Make add() accept any number of arguments" and follow_up.labels == [board.PROPOSED, "prd"]
+    assert follow_up.title == "Make add() accept any number of arguments" and follow_up.labels == ["prd", board.PROPOSED]
     assert "Follow-up to #1" in follow_up.body and follow_up.body.rstrip().endswith("Depends on #1")
+    # It waits through a link in the tracker, set before the label that hands it over went on.
+    assert sandbox.tracker.links["101"] == ["1"]
+    assert follow_up_log(sandbox) == [("create", "101"), ("link", "101", "1"), ("label", "101", board.PROPOSED)]
     assert any("The rest is #101" in text for _, text in sandbox.tracker.comments)
     kinds = [e["kind"] for e in store.list_events("demo", "1")]
     assert kinds.count("wind_down") == 1 and "follow_up" in kinds
@@ -748,6 +751,90 @@ def test_a_follow_up_starts_by_itself_when_plans_do_and_a_run_with_budget_is_nev
     run.save = lambda **attrs: None
     ref = factory_run._file_follow_up(run, {"title": "The rest", "description": "what is left", "kind": "task"}, sandbox.tracker)
     assert ref == "#101" and sandbox.tracker.issues["101"].labels == ["factory"]
+    assert follow_up_log(sandbox) == [("create", "101"), ("link", "101", "1"), ("label", "101", "factory")]
+    said = [e["message"] for e in store.list_events("demo", "1") if e["kind"] == "follow_up"]
+    assert len(said) == 1 and "#101 (a task), linked in the tracker to wait for #1; it starts once this is merged" in said[0]
+
+
+def hands_on_the_rest(sandbox, monkeypatch, creates=True):
+    """A run that is told its budget is low after its third model call, lands a fix and hands the rest on.
+    Returns the item and the labels each issue was created with."""
+    store.update_project("demo", max_tokens=7200, wind_down_turns=3, auto_approve_plans=True)
+    created, create = [], sandbox.tracker.create_issue
+
+    def create_issue(title, body, labels, parent_id=None):
+        if not creates:
+            raise RuntimeError("403 Forbidden: issues are disabled")
+        created.append(list(labels))
+        return create(title, body, labels, parent_id=parent_id)
+
+    monkeypatch.setattr(sandbox.tracker, "create_issue", create_issue)
+
+    def hand_on():
+        sandbox.write(RIGHT)
+        return factory_tools.file_follow_up(
+            "The rest", "The pull request fixes add() for two numbers. Still to do: accept any number of arguments "
+                        "in calc.py, with tests for none, one and many.")
+
+    item = sandbox.start([lambda: sandbox.write(WRONG), lambda: "still looking", lambda: "nearly there", hand_on,
+                          lambda: "Covers the two-number case only."])
+    return item, created
+
+
+def follow_up_log(sandbox):
+    """What the factory did to the follow-up issue in the tracker, in order."""
+    return [entry for entry in sandbox.tracker.log if entry[1] == "101"]
+
+
+def test_a_follow_up_that_cannot_be_linked_stays_filed_and_is_not_handed_over(sandbox, monkeypatch):
+    sandbox.tracker.link_errors["1"] = "the token may not set dependencies"
+    item, created = hands_on_the_rest(sandbox, monkeypatch)
+
+    # The issue exists and the pull request names it, but nothing hands it to an agent.
+    assert item["status"] == store.IN_REVIEW and item["pr_number"] == 7 and item["follow_up"] == "101"
+    assert created == [[]] and sandbox.tracker.issues["101"].labels == []
+    assert follow_up_log(sandbox) == [("create", "101")] and "101" not in sandbox.tracker.links
+    assert any("The rest is #101" in text for _, text in sandbox.tracker.comments)
+    events = store.list_events("demo", "1")
+    kinds = [e["kind"] for e in events]
+    assert "follow_up" not in kinds and "follow_up_failed" not in kinds
+    [told] = [e for e in events if e["kind"] == "follow_up_unlinked"]
+    assert "#101" in told["message"] and "wait for #1 (the token may not set dependencies)" in told["message"]
+    assert "`factory` label" in told["message"] and told["data"]["follow_up"] == "101"
+    assert not any("starts once this is merged" in e["message"] for e in events)
+
+
+def test_a_follow_up_on_a_tracker_without_dependency_links_is_not_handed_over(sandbox, monkeypatch):
+    sandbox.tracker.can_depend = False
+    item, created = hands_on_the_rest(sandbox, monkeypatch)
+    assert item["follow_up"] == "101" and created == [[]] and sandbox.tracker.issues["101"].labels == []
+    [told] = [e for e in store.list_events("demo", "1") if e["kind"] == "follow_up_unlinked"]
+    assert "wait for #1 (fake doesn't support dependencies)" in told["message"]
+
+
+def test_a_follow_up_whose_label_is_refused_is_linked_and_says_it_was_not_handed_over(sandbox, monkeypatch):
+    def add_label(issue_id, label):
+        raise RuntimeError("422: no such label")
+
+    monkeypatch.setattr(sandbox.tracker, "add_label", add_label)
+    item, _created = hands_on_the_rest(sandbox, monkeypatch)
+    assert item["follow_up"] == "101" and sandbox.tracker.links["101"] == ["1"] and sandbox.tracker.issues["101"].labels == []
+    events = store.list_events("demo", "1")
+    [told] = [e for e in events if e["kind"] == "follow_up_unlabelled"]
+    assert "linked in the tracker to wait for #1" in told["message"] and "RuntimeError: 422: no such label" in told["message"]
+    assert not any("starts once this is merged" in e["message"] for e in events)
+
+
+def test_a_tracker_that_refuses_the_follow_up_issue_does_not_stop_the_pull_request(sandbox, monkeypatch):
+    item, created = hands_on_the_rest(sandbox, monkeypatch, creates=False)
+    assert item["status"] == store.IN_REVIEW and item["pr_number"] == 7 and "follow_up" not in item
+    assert created == [] and list(sandbox.tracker.issues) == ["1"] and follow_up_log(sandbox) == []
+    assert "**This covers part of the issue.**" in sandbox.opened[0]["body"]
+    events = store.list_events("demo", "1")
+    [told] = [e for e in events if e["kind"] == "follow_up_failed"]
+    assert "couldn't be filed (RuntimeError: 403 Forbidden: issues are disabled)" in told["message"]
+    assert "follow-up.md" in told["message"] and not any(e["kind"] == "follow_up" for e in events)
+    assert not any("The rest is" in text for _, text in sandbox.tracker.comments)
 
 
 def test_a_retry_continues_from_the_work_a_failed_attempt_left(sandbox, monkeypatch):
