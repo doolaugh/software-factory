@@ -215,6 +215,16 @@ In order:
    item in the same write as the claim. If the sandbox can't be started, the item goes back to
    `READY` and the slot is released.
 
+   A queued item held by a dependency carries `factory:blocked` on its issue, so people watching
+   the tracker see why it isn't moving. The dispatcher adds the label the first time it finds the
+   item waiting and notes on the item that it is there (`blocked_label`), so later ticks call the
+   tracker only when that changes. The label comes off when everything the item waits for is
+   finished, whether an agent then starts on it (it is swapped for `factory:in-progress`) or it
+   stays queued for another reason (no free slot, a spent budget), and when the item is cancelled
+   or given up on, with its other state labels. Like every label it is best effort: a call the
+   tracker refuses is made again on the next tick and never holds up the items behind it. Items of
+   a paused project are not looked at, so their labels stay as they were.
+
 Two details:
 
 - The call that starts a sandbox is **never retried** (`retries={"total_max_attempts": 1}`). A retry
