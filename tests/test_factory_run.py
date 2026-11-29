@@ -1554,3 +1554,139 @@ def test_a_record_is_never_used_by_the_next_run_nor_after_an_edit_in_a_fix_round
     assert seen["record"] is None and seen["same files"] is True
     assert ran == ["compile", "test"] and _checks("2")[0]["message"] == "all checks passed"
     assert second["status"] == store.IN_REVIEW and IN_THE_PR not in counted.opened[-1]["body"]
+
+
+# ---- the reviewer reads the diff while the gate's checks run (issue 128) ----
+
+BLOCKING = {"verdict": "request_changes", "summary": "misses negatives",
+            "findings": [{"severity": "blocking", "file": "calc.py", "line": 2, "comment": "add a test for negative numbers"}]}
+APPROVE = {"verdict": "approve", "summary": "good", "findings": []}
+
+
+def _reviews(monkeypatch, *verdicts):
+    """Stand in for the reviewer: each review gives the next of `verdicts` (an exception is raised) and costs
+    55 tokens. Returns the diffs that were reviewed, in order."""
+    left, read = list(verdicts), []
+
+    async def reviewer(_model, _title, _body, diff):
+        read.append(diff)
+        verdict = left.pop(0)
+        if isinstance(verdict, Exception):
+            raise verdict
+        return verdict, {"input_tokens": 50, "output_tokens": 5}
+
+    monkeypatch.setattr(review, "review", reviewer)
+    return read
+
+
+def _events(kind, item_id="1"):
+    return [e for e in store.list_events("demo", item_id) if e["kind"] == kind]
+
+
+def test_the_reviewer_starts_reading_while_the_gates_checks_are_still_running(sandbox, monkeypatch):
+    import threading
+
+    from agent import checks
+
+    order, reading, at_the_gate, run = [], threading.Event(), [], checks.run
+
+    def check(command, cwd, timeout, name=""):
+        result = run(command, cwd, timeout, name)
+        if at_the_gate:
+            reading.wait(5)             # a review that waits for the checks would leave this to time out
+            order.append(f"{name} finished")
+        return result
+
+    async def reviewer(*_args):
+        order.append("review started")
+        reading.set()
+        return APPROVE, {}
+
+    monkeypatch.setattr(checks, "run", check)
+    monkeypatch.setattr(review, "review", reviewer)
+    item = sandbox.start([lambda: at_the_gate.append(True) or sandbox.write(RIGHT), lambda: "Fixed add()."])
+    assert order == ["review started", "compile finished", "test finished"]
+    assert item["status"] == store.IN_REVIEW and "**Automated review:** approve - good" in sandbox.opened[0]["body"]
+    assert "running compiler, linter and tests; a reviewer is reading the diff at the same time" in [e["message"] for e in _events("phase")]
+
+
+def test_a_review_that_outlasts_passing_checks_shows_as_reviewing_and_no_phase_is_new(sandbox, monkeypatch):
+    phases, phase, reviews = [], factory_run.Run.phase, []
+    monkeypatch.setattr(factory_run.Run, "phase", lambda self, name, message="": phases.append((name, message)) or phase(self, name, message))
+
+    async def reviewer(*_args):
+        reviews.append(phases[-1][0])
+        for _ in range(500 if len(reviews) == 2 else 0):    # the second: not done until the run is waiting for it alone
+            if phases[-1][0] != "verifying":
+                break
+            await asyncio.sleep(0.01)
+        return APPROVE, {}
+
+    monkeypatch.setattr(review, "review", reviewer)
+    item = sandbox.start([lambda: sandbox.write(WRONG), lambda: sandbox.write(RIGHT), lambda: "Fixed add()."])
+    assert item["status"] == store.IN_REVIEW and reviews == ["verifying", "verifying"]        # both began beside the checks
+    assert [name for name, _ in phases] == ["setup", "context", "coding", "verifying", "fixing", "verifying", "reviewing", "publishing"]
+    assert dict(phases)["reviewing"] == "the checks passed; the review that started with them is still reading the diff"
+
+
+def test_failing_checks_and_review_findings_go_back_together_and_the_fixed_code_is_reviewed_again(sandbox, monkeypatch):
+    store.update_project("demo", max_review_rounds=1)
+    read = _reviews(monkeypatch, BLOCKING, APPROVE)
+    item = sandbox.start([lambda: sandbox.write(WRONG), lambda: sandbox.write(RIGHT), lambda: "Fixed add()."])
+    _task, fix, _describe = sandbox.agent.prompts                           # one message, one fix round
+    assert "fix round 1 of 5" in fix and "## test failed" in fix and "add(2, 3) should be 5" in fix
+    assert "## review findings" in fix and "[blocking] calc.py:2: add a test for negative numbers" in fix
+    # The review beside the failing checks did not use up the run's one review round: the code that is published was reviewed.
+    assert len(read) == 2 and "+    return a - b" in read[0] and "+    return a + b" in read[1]
+    body = sandbox.opened[0]["body"]
+    assert item["status"] == store.IN_REVIEW and "needed 1 fix round(s)" in body
+    assert "**Automated review:** approve - good" in body and "misses negatives" not in body
+    uncounted = [e for e in _events("review") if e["data"].get("counted") is False]
+    assert len(_events("review")) == 2 and len(uncounted) == 1 and uncounted[0]["message"].startswith("request_changes: misses negatives (")
+    # Three turns of the agent and both reviews, counted as a review round or not.
+    assert (item["tokens"]["input_tokens"], item["tokens"]["output_tokens"]) == (3 * 1000 + 2 * 50, 3 * 200 + 2 * 5)
+
+
+@pytest.mark.parametrize("beside", [APPROVE, RuntimeError("the model is throttled")])
+def test_failing_checks_go_back_alone_when_the_review_beside_them_approves_or_does_not_finish(sandbox, monkeypatch, beside):
+    read = _reviews(monkeypatch, beside, APPROVE)
+    item = sandbox.start([lambda: sandbox.write(WRONG), lambda: sandbox.write(RIGHT), lambda: "Fixed add()."])
+    _task, fix, _describe = sandbox.agent.prompts
+    assert "fix round 1 of 5" in fix and "## test failed" in fix and "## review findings" not in fix and "reviewer" not in fix
+    assert item["status"] == store.IN_REVIEW and len(read) == 2 and "**Automated review:** approve - good" in sandbox.opened[0]["body"]
+    broke = isinstance(beside, Exception)
+    assert [e["message"] for e in _events("review_failed")] == (
+        ["the review beside the failing checks didn't finish (RuntimeError: the model is throttled); "
+         "the failures go back to the agent without it"] if broke else [])
+    assert item["tokens"]["input_tokens"] == 3 * 1000 + (1 if broke else 2) * 50
+
+
+@pytest.mark.parametrize("where", ["here", "in a related repository"])
+def test_no_review_is_started_in_a_round_that_has_uncommitted_files(sandbox, tmp_path, monkeypatch, where):
+    from agent.tools import files
+    store.update_project("demo", related_repos=[{"url": str(_related_remote(tmp_path)), "writable": True}])
+    read, seen = _reviews(monkeypatch, APPROVE), {}
+
+    def forgot_to_commit():
+        if where == "here":
+            (sandbox.work / "calc.py").write_text(RIGHT)
+        else:
+            sandbox.write(RIGHT)
+            files.write_file("../related/api/routes.py", "ADD_ROUTE = '/sum'\n")
+
+    def commit():
+        seen["reviews by then"] = len(read)
+        _git(sandbox.work if where == "here" else tmp_path / "related" / "api", "commit", "-qam", "commit it")
+
+    item = sandbox.start([forgot_to_commit, commit, lambda: "Fixed add()."])
+    assert "## uncommitted changes" in sandbox.agent.prompts[1] and seen == {"reviews by then": 0}
+    assert len(read) == 1 and item["status"] == store.IN_REVIEW             # the committed diff was reviewed, once
+
+
+def test_no_review_is_ever_started_with_review_turned_off(sandbox, monkeypatch):
+    store.update_project("demo", review=False)
+    read = _reviews(monkeypatch)
+    item = sandbox.start([lambda: sandbox.write(WRONG), lambda: sandbox.write(RIGHT), lambda: "Fixed add()."])
+    assert read == [] and _events("review") == [] and item["status"] == store.IN_REVIEW
+    assert "Automated review" not in sandbox.opened[-1]["body"] and item["tokens"]["input_tokens"] == 3 * 1000
+    assert [e["message"] for e in _events("phase")].count("running compiler, linter and tests") == 2
