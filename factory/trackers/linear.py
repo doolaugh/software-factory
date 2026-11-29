@@ -5,14 +5,40 @@ Secret:          {"token": "lin_api_..."}   (a personal or OAuth API key)
 
 Issues are addressed by their identifier ("ENG-42"). Linear's mutations want
 internal ids for issues, teams and labels, so those are looked up and cached.
+
+Dependencies are Linear's issue relations of type `blocks`: the relation's
+source issue blocks its target, so an issue waits for the sources of the
+`blocks` relations that point at it (`inverseRelations`). Every read of an
+issue carries them, from any team, and `add_dependency` creates one.
 """
 
+import json
+
 from .. import http
-from .base import Issue, Tracker
+from .base import DependencyError, Issue, Tracker
 
 API = "https://api.linear.app/graphql"
 _PRIORITY = {1: 0, 2: 2, 3: 5, 4: 8}  # Linear: 1 urgent .. 4 low, 0 = none
-_ISSUE = "id identifier title description url priority state { type } labels { nodes { name } }"
+_CLOSED = ("completed", "canceled")
+_RELATIONS = "nodes { type issue { id identifier title url state { type } } } pageInfo { hasNextPage endCursor }"
+# Linear refuses a query above 10,000 complexity points, and a connection multiplies what is inside it by its page
+# size (50 unless given). A page of 100 issues with their labels is about 5,800 points; five relations each bring it
+# to about 7,700, where the default 50 would be about 24,000. The few issues with more are read on in `_blockers`.
+_ISSUE = ("id identifier title description url priority state { type } labels { nodes { name } } "
+          f"inverseRelations(first: 5) {{ {_RELATIONS} }}")
+_MORE_RELATIONS = ("query($id: String!, $after: String) { issue(id: $id) { "
+                   f"inverseRelations(first: 100, after: $after) {{ {_RELATIONS} }} }} }}")
+_RELATE = "mutation($i: IssueRelationCreateInput!) { issueRelationCreate(input: $i) { success } }"
+
+
+def _reason(exc: Exception) -> str:
+    """Why Linear refused, in its own words where it gave any."""
+    if isinstance(exc, http.HttpError):   # an HTTP error status carries GraphQL errors too
+        try:
+            return json.loads(exc.body)["errors"][0]["message"]
+        except (ValueError, LookupError, TypeError):
+            pass
+    return str(exc).removeprefix("Linear API error: ")
 
 
 class LinearTracker(Tracker):
@@ -37,9 +63,26 @@ class LinearTracker(Tracker):
         return Issue(
             id=raw["identifier"], title=raw.get("title") or "", body=raw.get("description") or "", url=raw.get("url") or "",
             labels=[n["name"] for n in (raw.get("labels") or {}).get("nodes", [])],
-            open=(raw.get("state") or {}).get("type") not in ("completed", "canceled"),
-            priority=_PRIORITY.get(raw.get("priority")),
+            open=(raw.get("state") or {}).get("type") not in _CLOSED,
+            priority=_PRIORITY.get(raw.get("priority")), blockers=self._blockers(raw),
         )
+
+    def _blockers(self, raw: dict) -> list[Issue]:
+        """The issues that block this one: the source of each `blocks` relation pointing at it."""
+        page, found = raw.get("inverseRelations") or {}, {}
+        while True:
+            for relation in page.get("nodes") or []:
+                source = relation.get("issue") or {}
+                if relation.get("type") != "blocks" or not source.get("identifier"):
+                    continue
+                self._ids[source["identifier"]] = source["id"]
+                found.setdefault(source["identifier"], Issue(
+                    id=source["identifier"], title=source.get("title") or "", body="", url=source.get("url") or "",
+                    open=(source.get("state") or {}).get("type") not in _CLOSED))
+            more = page.get("pageInfo") or {}
+            if not more.get("hasNextPage"):
+                return list(found.values())
+            page = self._gql(_MORE_RELATIONS, {"id": raw["id"], "after": more.get("endCursor")})["issue"]["inverseRelations"]
 
     def _issue_uuid(self, issue_id: str) -> str:
         if issue_id not in self._ids:
@@ -115,6 +158,32 @@ class LinearTracker(Tracker):
         except RuntimeError:
             return None  # Linear reports a missing issue as a GraphQL error
         return self._issue(raw) if raw else None
+
+    can_depend = True
+
+    def blocked_by(self, issue: Issue) -> list[Issue]:
+        """What the read of `issue` carried. Linear is asked only about an issue that wasn't read here."""
+        if issue.blockers is None:
+            issue = self.get_issue(issue.id) or issue
+        return issue.blockers or []
+
+    def add_dependency(self, issue_id: str, blocking_id: str) -> None:
+        """Relate the two as `blocking_id` blocks `issue_id`. Linear reuses a relation that is already there."""
+        refused = f"Linear didn't make {self.ref(issue_id)} wait for {self.ref(blocking_id)}"
+        try:
+            uuids = []
+            for ident in (blocking_id, issue_id):
+                try:
+                    uuids.append(self._issue_uuid(ident))
+                except KeyError:
+                    raise DependencyError(f"there is no issue {self.ref(ident)}") from None
+            made = self._gql(_RELATE, {"i": {"issueId": uuids[0], "relatedIssueId": uuids[1], "type": "blocks"}})
+        except DependencyError:
+            raise
+        except (RuntimeError, http.HttpError) as exc:
+            raise DependencyError(f"{refused}: {_reason(exc)}") from None
+        if not (made.get("issueRelationCreate") or {}).get("success"):
+            raise DependencyError(f"{refused}: it reported no success")
 
     def comment(self, issue_id: str, text: str) -> None:
         self._gql("mutation($i: CommentCreateInput!) { commentCreate(input: $i) { success } }",

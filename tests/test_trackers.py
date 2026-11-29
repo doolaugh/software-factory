@@ -353,6 +353,112 @@ def test_linear_lists_a_backlog_and_closes_by_moving_state(monkeypatch):
     assert sent[-1][1]["i"] == {"stateId": "completed-a"}
 
 
+def _linear_node(n, team="ENG", state="unstarted", relations=None, more=None):
+    """An issue as Linear's GraphQL returns it. `relations` are (type, source issue) pairs pointing at it."""
+    raw = {"id": f"uuid-{team}-{n}", "identifier": f"{team}-{n}", "title": f"T{n}", "url": f"https://linear.app/acme/issue/{team}-{n}",
+           "state": {"type": state}, "labels": {"nodes": [{"name": "factory"}]}}
+    if relations is not None:
+        raw["inverseRelations"] = {"nodes": [{"type": kind, "issue": source} for kind, source in relations],
+                                   "pageInfo": {"hasNextPage": bool(more), "endCursor": more}}
+    return raw
+
+
+def test_linear_reads_the_issues_an_issue_waits_for_from_its_blocks_relations(monkeypatch):
+    sent = []
+    other_team, related, started = _linear_node(7, team="OPS", state="completed"), _linear_node(5), _linear_node(3, state="started")
+    waiting = _linear_node(1, relations=[("blocks", other_team), ("related", related), ("duplicate", _linear_node(6)), ("blocks", started)])
+    busy = _linear_node(2, relations=[("related", related), ("blocks", started)], more="cursor-1")   # more relations than a listing carries
+
+    def fake(method, url, headers=None, body=None, timeout=20):
+        query, variables = body["query"], body["variables"]
+        sent.append((query, variables))
+        if "issueCreate" in query:
+            return {"data": {"issueCreate": {"issue": _linear_node(9, relations=[])}}}, {}
+        if "teams" in query:
+            return {"data": {"teams": {"nodes": [{"id": "team-uuid"}]}}}, {}
+        if "issue(id" in query and "after" in variables:                                            # the rest of one issue's relations
+            last = variables["after"] == "cursor-2"
+            relation = {"type": "blocks", "issue": other_team if last else started}                 # one it already had, then a new one
+            return {"data": {"issue": {"inverseRelations": {"nodes": [relation], "pageInfo": {"hasNextPage": not last, "endCursor": "cursor-2"}}}}}, {}
+        if "issue(id" in query:
+            return {"data": {"issue": waiting}}, {}
+        return {"data": {"issues": {"nodes": [waiting, busy, _linear_node(4, relations=[])], "pageInfo": {"hasNextPage": False}}}}, {}
+
+    monkeypatch.setattr(http, "request", fake)
+    tracker = linear.LinearTracker({"tracker": {"type": "linear", "team_key": "ENG"}}, {"token": "t"})
+    assert tracker.can_depend is True
+    first, second, third = tracker.list_issues("factory")
+    wanted = "inverseRelations(first: 5) { nodes { type issue { id identifier title url state { type } } }"
+    assert wanted in sent[0][0]
+
+    # Only `blocks` relations count, the issue of another team is kept, and each carries its id, title, url and open.
+    assert [(i.id, i.title, i.url, i.open) for i in first.blockers] == [
+        ("OPS-7", "T7", "https://linear.app/acme/issue/OPS-7", False), ("ENG-3", "T3", "https://linear.app/acme/issue/ENG-3", True)]
+    assert third.blockers == [] and tracker._ids["OPS-7"] == "uuid-OPS-7" and tracker._ids["ENG-3"] == "uuid-ENG-3"
+    assert "ENG-5" not in tracker._ids
+
+    # An issue with more relations than the listing carried had the rest read for it then, each issue once.
+    assert [i.id for i in second.blockers] == ["ENG-3", "OPS-7"]
+    assert [v for _, v in sent[1:]] == [{"id": "uuid-ENG-2", "after": "cursor-1"}, {"id": "uuid-ENG-2", "after": "cursor-2"}]
+
+    # Asking what an issue waits for is answered from what was read: no request.
+    requests = len(sent)
+    assert tracker.blocked_by(first) == first.blockers and tracker.blocked_by(third) == [] and len(sent) == requests
+    # An issue that wasn't read from Linear says nothing about it, so it is read.
+    assert [i.id for i in tracker.blocked_by(base.Issue("ENG-1", "T1", "", ""))] == ["OPS-7", "ENG-3"] and len(sent) == requests + 1
+
+    # The backlog, a single read and a created issue carry them too.
+    assert [i.id for i in tracker.get_issue("ENG-1").blockers] == ["OPS-7", "ENG-3"] and wanted in sent[-1][0]
+    assert tracker.create_issue("New", "", []).blockers == [] and wanted in sent[-1][0]
+    assert tracker.list_backlog("other")[0].blockers == first.blockers
+    assert any("orderBy: createdAt" in query and wanted in query for query, _ in sent)
+
+
+def test_linear_makes_an_issue_wait_for_another_with_a_blocks_relation(monkeypatch):
+    sent, answers = [], []
+
+    def fake(method, url, headers=None, body=None, timeout=20):
+        query, variables = body["query"], body["variables"]
+        sent.append((query, variables))
+        if "issueRelationCreate" in query:
+            answer = answers.pop(0) if answers else {"data": {"issueRelationCreate": {"success": True}}}
+            if isinstance(answer, Exception):
+                raise answer
+            return answer, {}
+        team, _, n = variables["id"].partition("-")
+        if n == "404":
+            return {"errors": [{"message": "Entity not found: Issue"}]}, {}                         # how Linear says there is no such issue
+        return {"data": {"issue": _linear_node(n, team=team, relations=[])}}, {}
+
+    monkeypatch.setattr(http, "request", fake)
+    tracker = linear.LinearTracker({"tracker": {"type": "linear", "team_key": "ENG"}}, {"token": "t"})
+
+    # ENG-2 waits for OPS-1: the relation runs from the blocking issue to the waiting one, by their uuids.
+    tracker.add_dependency("ENG-2", "OPS-1")
+    assert "mutation($i: IssueRelationCreateInput!) { issueRelationCreate(input: $i)" in sent[-1][0]
+    assert sent[-1][1] == {"i": {"issueId": "uuid-OPS-1", "relatedIssueId": "uuid-ENG-2", "type": "blocks"}}
+    # Linear reuses a relation that is already there, so linking twice is success, and the uuids are looked up once.
+    tracker.add_dependency("ENG-2", "OPS-1")
+    assert sent[-1][1] == sent[-2][1] and len(sent) == 4
+
+    with pytest.raises(DependencyError, match="there is no issue ENG-404"):
+        tracker.add_dependency("ENG-2", "ENG-404")
+    with pytest.raises(DependencyError, match="there is no issue ENG-404"):
+        tracker.add_dependency("ENG-404", "OPS-1")
+    assert all("issueRelationCreate" not in query for query, _ in sent[4:])
+
+    # Linear refusing, however it says so, is a reason a person can read.
+    answers[:] = [{"errors": [{"message": "You don't have access to OPS-1"}]},
+                  http.HttpError(401, json.dumps({"errors": [{"message": "Authentication required, not authenticated"}]}), linear.API),
+                  http.HttpError(502, "Bad Gateway", linear.API),
+                  {"data": {"issueRelationCreate": {"success": False}}}]
+    for reason in ("You don't have access to OPS-1", "Authentication required, not authenticated", "HTTP 502 from .*: Bad Gateway",
+                   "it reported no success"):
+        with pytest.raises(DependencyError, match=f"^Linear didn't make ENG-2 wait for OPS-1: {reason}$"):
+            tracker.add_dependency("ENG-2", "OPS-1")
+    assert answers == []
+
+
 def test_a_backlog_is_capped_unless_all_of_it_is_asked_for(monkeypatch):
     """`limit=None` is what the board's "See all" asks for: every page the tracker has."""
     # GitHub: two issues a page, the second page behind a Link header.
