@@ -269,20 +269,29 @@ def _worktree_tree(repo: Path) -> str:
                               timeout=300).stdout.strip()
 
 
+def _tracked_paths(repo: Path) -> str:
+    """Names which paths git tracks in `repo` (the agent's own index, read and not written). A check that lists
+    its files with git (`git ls-files | xargs ...`, `pre-commit run --all-files`) never looks at a file that
+    isn't tracked yet, so the same contents are not the same thing to it before and after the file's `git add`."""
+    listed = subprocess.run(["git", "ls-files", "-z"], cwd=repo, check=True, capture_output=True, timeout=300).stdout
+    return hashlib.sha256(listed).hexdigest()
+
+
 def fingerprint() -> str | None:
-    """Names the contents of every file that would go into the pull request, committed or not: in the checkout
-    and in every related repository cloned beside it, the tracked files as they are in the working copy plus the
-    untracked files git doesn't ignore. Committing doesn't change it; any edit, new file or deletion does. Files
+    """Names the contents of every file that would go into the pull request, committed or not, and which of
+    them git tracks: in the checkout and in every related repository cloned beside it, the tracked files as they
+    are in the working copy plus the untracked files git doesn't ignore. Committing what is tracked doesn't
+    change it; any edit, new file or deletion does, and so does starting to track a file (or ceasing to). Files
     git ignores are left out: test runs rewrite their own caches. None when it can't be computed, which must be
     read as "different from everything". Safe to take while the agent is using git."""
     try:
         beside = related_root()
         repos = [WORKSPACE_ROOT] + sorted(d for d in (beside.iterdir() if beside.is_dir() else []) if (d / ".git").exists())
-        trees = [[repo.name if repo != WORKSPACE_ROOT else "", _worktree_tree(repo)] for repo in repos]
+        trees = [[repo.name if repo != WORKSPACE_ROOT else "", _worktree_tree(repo), _tracked_paths(repo)] for repo in repos]
     except (OSError, subprocess.SubprocessError) as exc:
         print(f"[workspace] couldn't fingerprint the files: {exc}")
         return None
-    return hashlib.sha256(json.dumps(trees).encode()).hexdigest() if all(tree for _, tree in trees) else None
+    return hashlib.sha256(json.dumps(trees).encode()).hexdigest() if all(tree for _, tree, _ in trees) else None
 
 
 def restore(patch: str, message: str) -> bool:

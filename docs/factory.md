@@ -29,7 +29,8 @@ SQS and API Gateway.
 4. **Code.** The agent works the issue. It can ask for more context
    (`get_code_context`) and run the gate itself (`run_checks`). When it
    ends on a passing `run_checks` and changes no file afterwards
-   (committing is not a change), the gate in step 5 uses those results
+   (committing is not a change; starting to track a new file with
+   `git add` is), the gate in step 5 uses those results
    instead of running the same checks on the same files again. The item's
    history and the pull request say so.
 5. **Verify and self-correct.** The harness, not the model, runs the repo's

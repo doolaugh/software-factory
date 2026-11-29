@@ -1335,6 +1335,17 @@ def test_the_fingerprint_names_the_files_that_would_be_published_and_leaves_the_
 
     (repo / "notes.txt").write_text("new\n")                               # a new file git doesn't ignore
     assert workspace.fingerprint() != edited
+    # A check that lists its files with git sees the file only once it is tracked: that is a change too,
+    # though no content changed. Committing what is already tracked is not.
+    untracked = workspace.fingerprint()
+    _git(repo, "add", "notes.txt")
+    tracked = workspace.fingerprint()
+    assert tracked not in (untracked, edited)
+    _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "notes")
+    assert workspace.fingerprint() == tracked
+    _git(repo, "rm", "-q", "--cached", "notes.txt")                        # and back: on disk, no longer tracked
+    assert workspace.fingerprint() == untracked
+    _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "no notes")
     (repo / "notes.txt").unlink()
     (repo / "__pycache__").mkdir()
     (repo / "__pycache__" / "calc.pyc").write_text("a cache the tests rewrite")
@@ -1422,6 +1433,36 @@ def test_any_change_to_the_files_after_run_checks_runs_every_check_at_the_gate(c
     # Two calls of run_checks, then the gate ran both checks itself (twice when it had to send the new file back).
     assert ran == TWICE + ["compile", "test"] * (len(turns) - 1)
     assert not any("run_checks" in e["message"] or e["data"].get("reused") for e in _checks())
+    assert item["status"] == store.IN_REVIEW and IN_THE_PR not in counted.opened[0]["body"]
+
+
+def test_a_file_untracked_during_run_checks_and_committed_unchanged_is_checked_at_the_gate(counted):
+    # The detected Python compile check (agent/checks.py) lists its files with git, so it never looks at a file
+    # that isn't tracked yet. Committing that file changes no content, and still the gate must not reuse the pass.
+    seed = counted.work.parent / "seed"
+    compile_tracked = f"git ls-files -z '*.py' | xargs -0 -r {sys.executable} -m py_compile"
+    (seed / ".cloudagent" / "factory.json").write_text(json.dumps({"checks": [
+        {"name": "compile", "command": compile_tracked}, {"name": "test", "command": f"{sys.executable} test_calc.py"}]}))
+    for args in (["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "compile what git tracks"],
+                 ["push", "-q", str(counted.remote), "main"]):
+        _git(seed, *args)
+
+    def add_a_file():
+        counted.write(RIGHT)
+        (counted.work / "helpers.py").write_text("def double(n:\n")         # doesn't compile, and isn't tracked
+        assert "Nothing you're responsible for is failing." in factory_tools.run_checks()
+        _git(counted.work, "add", "-A")
+        _git(counted.work, "commit", "-qm", "helpers")                      # unchanged since run_checks
+
+    def repair():
+        (counted.work / "helpers.py").write_text("def double(n):\n    return n * 2\n")
+        _git(counted.work, "commit", "-qam", "helpers compile")
+
+    item, ran = _work(counted, add_a_file, repair, lambda: "Fixed add().")
+    assert ran == TWICE + ["compile", "test"]                               # run_checks, then the gate in both rounds
+    assert "## compile failed" in counted.agent.prompts[1] and "helpers.py" in counted.agent.prompts[1]
+    assert [e["message"] for e in _checks()] == ["failing: compile", "all checks passed"]
+    assert not any(e["data"].get("reused") for e in _checks())
     assert item["status"] == store.IN_REVIEW and IN_THE_PR not in counted.opened[0]["body"]
 
 

@@ -613,6 +613,13 @@ holds:
   related repository. It is the tree hash of `git add -A` into a copy of the index, so the agent's
   own index is never touched. Committing doesn't change it; any edit, new file or deletion does.
   Files git ignores are left out: test runs rewrite their own caches.
+- **The same files are tracked.** The fingerprint also covers the list of paths git tracks
+  (`git ls-files`). Some checks list their files with git, the detected Python `compile` check and
+  `pre-commit run --all-files` among them, and never look at a file that isn't tracked yet. So a
+  file that was untracked when `run_checks` ran and is added afterwards makes the gate run the
+  checks, even with its contents unchanged. Staging or committing a file git already tracks changes
+  nothing. The cost: a run that creates a file, calls `run_checks` and only then runs `git add` on
+  it gets a full gate run.
 - **It was the most recent `run_checks`, and nothing the agent is responsible for failed in it.** A
   pass is reused, a failure is run again: the baseline's rule. A check that was already failing
   before the change stays excused, and is still reported as failing before the change.
