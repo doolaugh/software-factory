@@ -364,8 +364,8 @@ def test_only_actionable_github_events_from_trusted_people_get_through():
 
 
 def test_jira_rich_text_round_trips_and_config_is_validated():
-    doc = jira.text_to_adf("First line\nsecond line\n\nDepends on ENG-3")
-    assert jira.adf_to_text(doc).strip() == "First line\nsecond line\nDepends on ENG-3"
+    doc = jira.text_to_adf("First line\nsecond line\n\nPart of ENG-3")
+    assert jira.adf_to_text(doc).strip() == "First line\nsecond line\nPart of ENG-3"
     nested = {"type": "doc", "content": [{"type": "bulletList", "content": [
         {"type": "listItem", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "one"}]}]}]},
         {"type": "codeBlock", "content": [{"type": "text", "text": "x = 1"}]}]}

@@ -101,7 +101,7 @@ def done(page):
 def test_the_field_offers_the_open_issues_of_the_board_and_the_backlog_by_number_or_title(browser):
     page = open_board(browser)
     open_form(page)
-    assert page.is_visible(FIELD) and page.inner_text("#f-issue-deps-label") == "Depends on"
+    assert page.is_visible(FIELD) and page.inner_text("#f-issue-deps-label") == 'Depends on'
     # It is below the description and above the switch that hands the issue over.
     tops = [page.locator(s).bounding_box()["y"] for s in ("#f-issue-body", FIELD, "#f-issue-queue")]
     assert tops == sorted(tops)

@@ -52,7 +52,7 @@ def test_connecting_a_project_and_watching_it(cli, tracker):
     sync.sync_project(web)
     assert "READY (waiting on 2, 3, acme/other#9)" in cli("items", "web")
     shown = cli("show", "web", "1")
-    assert 'waits for:    ["2", "3", "acme/other#9"]' in shown and "depends on" not in shown
+    assert 'waits for:    ["2", "3", "acme/other#9"]' in shown and 'depends on' not in shown
     tracker.issues["3"].open = False
     sync.sync_project(web)
     assert "READY (waiting on 2, acme/other#9)" in cli("items", "web")

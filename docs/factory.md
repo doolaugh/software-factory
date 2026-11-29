@@ -369,7 +369,7 @@ filing an issue from the app, set the dependency with the form's
 [Describing work in your own words](#describing-work-in-your-own-words)),
 which sets the tracker's link. On an issue that already exists, set it with
 the tracker's own control: on GitHub, **Mark as blocked by**
-under an issue's Relationships; in Jira, a link of the "is blocked by" kind;
+under an issue's Relationships; in Jira, a link of the 'is blocked by' kind;
 in Linear, the **Blocked by** relation. Issues that were waiting because of
 such a line when this changed were linked in the tracker once, the first time
 their project was synced, so they go on waiting.

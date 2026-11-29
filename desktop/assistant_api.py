@@ -120,7 +120,7 @@ have cleared: reading the same code again rarely finds what the first read misse
 - A good issue has a short imperative title and a body that says what should change, why, and how to tell it works \
 (acceptance criteria as a short list). Name the files or behavior involved when you know them. Use kind "prd" only for a \
 feature that needs several pull requests; otherwise "task". What the issue must wait for is a field, depends_on, and \
-not part of the body: leave lines such as "Depends on #12" out of the body, where nothing reads them.
+not part of the body: leave lines naming the issues it waits for out of the body, where nothing reads them.
 - Keep answers short and concrete. Use Markdown; put commands and paths in backticks."""
 
 
@@ -208,7 +208,7 @@ it self-contained: keep every concrete detail the person gave, state what should
 works, and do not invent requirements they did not ask for. Do not ask questions; where something is \
 unspecified, leave the choice to the agent. Choose "task" unless the work clearly needs several pull requests.
 What the issue must wait for is a field, depends_on, and not part of the body. Never write a dependency into \
-the body: leave lines such as "Depends on #12" out of it, where nothing reads them. depends_on takes only ids \
+the body: leave lines naming the issues it waits for out of it, where nothing reads them. depends_on takes only ids \
 from the list of this project's open issues below, and only of issues that must be done before work on this one \
 can start. Most issues wait for nothing, and then depends_on is empty, as it is when no list is given below. The \
 person sees what you propose and can change it before the issue is filed.
@@ -248,7 +248,7 @@ self-contained: a short imperative title, then a body saying what should change,
 - Give each issue a key: a short name of its own, unique in your answer. It only names the issue to the other \
 issues of your answer, and nothing else shows it.
 - What an issue must wait for is a field, depends_on, and not part of the body. Never write a dependency into a \
-body: leave lines such as "Depends on #12" out of it, where nothing reads them. An entry of depends_on is either \
+body: leave lines naming the issues it waits for out of it, where nothing reads them. An entry of depends_on is either \
 an id from the list of this project's open issues below, or the key of another issue in your answer. Name only \
 what must be done before work on the issue can start. Most issues wait for nothing, and then depends_on is empty. \
 The issues are filed in the order their dependencies need, whatever order you list them in, and the person sees \
