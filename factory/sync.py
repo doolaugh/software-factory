@@ -538,13 +538,21 @@ def release_plan(project: dict, prd_item: dict, only: list | None = None) -> dic
     later. Returns {"released": [issue ids], "failed": {issue id: why}}.
 
     A sub-task counts as released only once the tracker shows the label on the issue itself and
-    the item is on the board. Nothing here depends on the tracker's list of labelled issues."""
+    the item is on the board. Nothing here depends on the tracker's list of labelled issues.
+
+    A sub-task the planner could not link to an issue it waits for (`plan_unlinked` on the PRD:
+    issue id -> why) is neither labelled nor queued: nothing in the tracker would hold it back.
+    It is returned in `failed` with that reason, for a person to link and label in the tracker."""
     tracker = trackers.for_project(project)
     label = project_setting(project, "trigger_label")
     created = prd_item.get("plan_issues") or {}
+    unlinked = {str(i): why for i, why in (prd_item.get("plan_unlinked") or {}).items()}
     wanted = None if only is None else {str(x) for x in only}
     released, failed = [], {}
     for issue_id in (str(i) for i in created.values() if wanted is None or str(i) in wanted):
+        if issue_id in unlinked:
+            failed[issue_id] = f"{unlinked[issue_id]}; link it in the tracker to the issues it waits for, then add the '{label}' label there"
+            continue
         board.reflect(project, issue_id, label, previous=(board.PROPOSED,), tracker=tracker)
         try:
             issue = tracker.get_issue(issue_id)

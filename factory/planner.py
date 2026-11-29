@@ -2,8 +2,20 @@
 
 The planning agent (agent/factory_run.py) explores the repo and proposes a
 list of tasks. This module is the non-AI half: check the plan is usable, then
-create one issue per task in dependency order, wiring up "Depends on" lines
-so the dispatcher holds each task until the ones before it have merged.
+file one issue per task in dependency order, each linked in the tracker to the
+issues it waits for.
+
+A sub-task with dependencies is filed in the order create, link, then label
+(`filing.file_issue`): the label that hands it over - the trigger label with
+`auto_approve_plans`, otherwise the proposed label - goes on only once every
+link is set, so nothing can pick it up before the links exist. One whose link
+could not be set stays filed with neither label; `create_issues` returns it
+with the reason, and the caller records it so that releasing the plan leaves
+it alone until a person has linked and labelled it in the tracker.
+
+Until the sync reads those links, each description still carries its
+dependency line (`task_body`): that line is what the dispatcher holds a task
+by today. `Part of` the PRD, and the sub-issue link to it, stay.
 
 A task:
     {"key": "api", "title": "...", "description": "...",
@@ -11,7 +23,7 @@ A task:
      "files": ["src/api.py"], "size": "S" | "M" | "L"}
 """
 
-from . import board
+from . import board, filing
 from .config import project_setting
 
 SIZES = ("S", "M", "L")
@@ -95,24 +107,48 @@ def task_body(task: dict, prd_ref: str, dep_refs: list[str]) -> str:
     return "\n".join(parts)
 
 
-def create_issues(project: dict, prd_id: str, tasks: list[dict], tracker, created: dict, checkpoint) -> dict:
-    """Create an issue per task. `created` maps task key -> issue id for tasks
-    already created by an earlier attempt; `checkpoint(created)` is called
-    after each new issue so a crash here never duplicates issues on retry."""
+def create_issues(project: dict, prd_id: str, tasks: list[dict], tracker, created: dict, checkpoint, on_held=None) -> list:
+    """File an issue per task, linked in the tracker to the issues it waits for and only then
+    labelled. `created` maps task key -> issue id for tasks already filed by an earlier attempt;
+    `checkpoint(created)` is called after each new issue, once it has been linked and labelled, so
+    a crash here never duplicates issues on retry and a retry never skips one left half-linked.
+
+    Returns the sub-tasks that were filed and not handed over, as `filing.Filed`: `issue.id` is
+    the sub-task, `failed` maps each blocking id it could not be linked to onto the reason, and
+    `refused` says why the label was not added when every link was set. Such a sub-task carries
+    neither the trigger label nor the proposed one. `on_held(filed)` is called with each as it
+    happens, before the checkpoint for its issue, so a caller can save both together."""
     auto = project_setting(project, "auto_approve_plans")
-    labels = [project_setting(project, "trigger_label") if auto else board.PROPOSED]
+    hand_over = project_setting(project, "trigger_label") if auto else board.PROPOSED
+    held = []
     for task in ordered(tasks):
         if task["key"] in created:
             continue
-        deps = [tracker.ref(created[d]) for d in task.get("depends_on") or []]
-        issue = tracker.create_issue(task["title"].strip(), task_body(task, tracker.ref(prd_id), deps), labels, parent_id=prd_id)
-        created[task["key"]] = issue.id
+        deps = [created[d] for d in task.get("depends_on") or []]
+        body = task_body(task, tracker.ref(prd_id), [tracker.ref(d) for d in deps])
+        filed = filing.file_issue(tracker, task["title"].strip(), body, [], hand_over=hand_over, deps=deps, parent_id=prd_id)
+        created[task["key"]] = filed.issue.id
+        if not filed.handed_over:
+            held.append(filed)
+            if on_held:
+                on_held(filed)
         checkpoint(created)
-    return created
+    return held
 
 
-def summary_comment(project: dict, tasks: list[dict], created: dict, tracker) -> str:
+def why_held(filed, tracker) -> str:
+    """Why a sub-task `create_issues` filed was not handed over, in a sentence's worth."""
+    if filed.failed:
+        return "not linked to " + ", ".join(f"{tracker.ref(blocking_id)} ({reason})" for blocking_id, reason in filed.failed.items())
+    return f"the tracker refused its label ({filed.refused})"
+
+
+def summary_comment(project: dict, tasks: list[dict], created: dict, tracker, held: dict | None = None) -> str:
+    """The comment left on the PRD. `held` maps the issue id of each sub-task that was not handed
+    over onto the reason (`why_held`)."""
     auto = project_setting(project, "auto_approve_plans")
+    trigger = project_setting(project, "trigger_label")
+    held = held or {}
     lines = [f"The factory planned this into {len(tasks)} tasks:", ""]
     for task in ordered(tasks):
         deps = ", ".join(tracker.ref(created[d]) for d in task.get("depends_on") or [])
@@ -120,9 +156,14 @@ def summary_comment(project: dict, tasks: list[dict], created: dict, tracker) ->
                      + (f" (after {deps})" if deps else ""))
     lines.append("")
     if auto:
-        lines.append("Agents will pick these up in dependency order.")
+        lines.append(f"Agents will pick {'the others' if held else 'these'} up in dependency order.")
     else:
-        lines.append(f"They're labelled `{board.PROPOSED}` and won't start until approved. Edit or close any you "
+        they = "The others are" if held else "They're"
+        lines.append(f"{they} labelled `{board.PROPOSED}` and won't start until approved. Edit or close any you "
                      f"disagree with, then comment `/factory approve` here to release them all, or add the "
-                     f"`{project_setting(project, 'trigger_label')}` label to individual tasks.")
+                     f"`{trigger}` label to individual tasks.")
+    if held:
+        lines += ["", f"Not handed over: filed with neither the `{trigger}` label nor `{board.PROPOSED}`, so no agent starts them."]
+        lines += [f"- {tracker.ref(issue_id)}: {why}" for issue_id, why in held.items()]
+        lines += ["", f"Once each is linked in the tracker to the issues it waits for, add the `{trigger}` label there to start it."]
     return "\n".join(lines)

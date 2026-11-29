@@ -151,7 +151,7 @@ def agent_payload(project: dict, item: dict, slot: int) -> dict:
         "action": "factory_run",
         "project": {k: v for k, v in project.items() if k not in ("pk", "sk")},
         "item": {k: item.get(k) for k in ("item_id", "kind", "title", "body", "url", "labels", "deps", "attempts",
-                                          "rework", "branch", "pr_number", "plan", "plan_issues", "steer_seen",
+                                          "rework", "branch", "pr_number", "plan", "plan_issues", "plan_unlinked", "steer_seen",
                                           "resume_attempt", "resume_reason")},
         "lock": {"owner": item["lock_owner"], "fence": item["fence"], "slot": slot},
     }

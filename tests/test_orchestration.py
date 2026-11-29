@@ -277,6 +277,10 @@ def test_plan_validation_and_issue_creation(project, tracker):
     assert len(tracker.issues) == 3 and set(final) == {"db", "api"}
     api = tracker.issues[final["api"]]
     assert f"Depends on #{final['db']}" in api.body and "Part of #50" in api.body and api.labels == [board.PROPOSED]
+    # The dependency is a link in the tracker, set before the label that leads to the agents goes on.
+    assert tracker.links[final["api"]] == [final["db"]]
+    assert tracker.log == [("create", final["db"]), ("create", final["api"]), ("link", final["api"], final["db"]),
+                           ("label", final["api"], board.PROPOSED)]
 
     # Proposed tasks don't run until approved; approval releases them in dependency order.
     sync.sync_project(project)
@@ -287,6 +291,108 @@ def test_plan_validation_and_issue_creation(project, tracker):
     sandboxes = Sandboxes()
     dispatch.dispatch({p["id"]: p for p in store.list_projects()}, start=sandboxes)
     assert [p["item"]["item_id"] for p in sandboxes.started] == [final["db"]]
+
+
+PLAN = [
+    {"key": "api", "title": "Add endpoint", "description": "d", "acceptance_criteria": ["returns 200"], "depends_on": ["db"]},
+    {"key": "db", "title": "Add table", "description": "d", "acceptance_criteria": ["migration runs"]},
+    {"key": "ui", "title": "Add page", "description": "d", "acceptance_criteria": ["it renders"], "depends_on": ["api", "db"]},
+]
+
+
+def test_planned_sub_tasks_never_carry_the_trigger_label_before_their_links_exist(project, tracker, monkeypatch):
+    store.update_project("demo", auto_approve_plans=True)
+    tracker.add(50, "PRD", labels=["factory", "prd"])
+    calls, create = [], tracker.create_issue
+
+    def create_issue(title, body, labels, parent_id=None):
+        calls.append({"title": title, "labels": list(labels), "parent_id": parent_id})
+        return create(title, body, labels, parent_id=parent_id)
+
+    monkeypatch.setattr(tracker, "create_issue", create_issue)
+    created, saves = {}, []
+    assert planner.create_issues(store.get_project("demo"), "50", PLAN, tracker, created, lambda done: saves.append((dict(done), list(tracker.log)))) == []
+    db, api, ui = created["db"], created["api"], created["ui"]
+    assert tracker.log == [("create", db),
+                           ("create", api), ("link", api, db), ("label", api, "factory"),
+                           ("create", ui), ("link", ui, api), ("link", ui, db), ("label", ui, "factory")]
+    # Only the task that waits for nothing is created with the label; the others get it after their last link.
+    assert calls == [{"title": "Add table", "labels": ["factory"], "parent_id": "50"},
+                     {"title": "Add endpoint", "labels": [], "parent_id": "50"},
+                     {"title": "Add page", "labels": [], "parent_id": "50"}]
+    assert tracker.links == {api: [db], ui: [api, db]}
+    assert all(tracker.issues[i].labels == ["factory"] and "Part of #50" in tracker.issues[i].body for i in (db, api, ui))
+    # Each issue is saved only once it has been linked and labelled: a retry never finds one half-done.
+    assert [(sorted(done), log[-1]) for done, log in saves] == [
+        (["db"], ("create", db)), (["api", "db"], ("label", api, "factory")), (["api", "db", "ui"], ("label", ui, "factory"))]
+    comment = planner.summary_comment(store.get_project("demo"), PLAN, created, tracker)
+    assert "Agents will pick these up in dependency order." in comment and "Not handed over" not in comment
+
+
+@pytest.mark.parametrize("auto", [False, True])
+def test_a_sub_task_missing_a_link_is_filed_without_a_label_and_is_not_released(project, tracker, auto):
+    store.update_project("demo", auto_approve_plans=auto)
+    project = store.get_project("demo")
+    tracker.add(50, "PRD", labels=["factory", "prd"])
+    tracker.link_errors["101"] = "the token may not link issues"       # #101 will be the db task
+    created, told, saves = {}, [], []
+    held = planner.create_issues(project, "50", PLAN, tracker, created, lambda done: saves.append(len(told)), on_held=told.append)
+    assert created == {"db": "101", "api": "102", "ui": "103"}
+    assert held == told and saves == [0, 1, 2]              # the caller hears of each before the save that records its issue
+    assert [(f.issue.id, f.linked, f.failed) for f in held] == [
+        ("102", [], {"101": "the token may not link issues"}), ("103", ["102"], {"101": "the token may not link issues"})]
+    assert tracker.issues["102"].labels == [] and tracker.issues["103"].labels == []      # neither the trigger label nor the proposed one
+    assert tracker.issues["101"].labels == ["factory" if auto else board.PROPOSED]
+    assert not any(entry[0] == "label" for entry in tracker.log) and tracker.links == {"103": ["102"]}
+    assert all("Part of #50" in tracker.issues[i].body for i in created.values())
+
+    why = {f.issue.id: planner.why_held(f, tracker) for f in held}
+    assert why == {"102": "not linked to #101 (the token may not link issues)", "103": "not linked to #101 (the token may not link issues)"}
+    comment = planner.summary_comment(project, PLAN, created, tracker, why)
+    assert "- #102: not linked to #101 (the token may not link issues)" in comment and "- #103: not linked to #101" in comment
+    assert ("Agents will pick the others up" if auto else "The others are labelled `factory:proposed`") in comment
+    assert "add the `factory` label there" in comment
+
+    # Releasing the plan leaves them alone: nothing in the tracker would hold them back.
+    sync.sync_project(project)
+    store.update_unlocked("demo", "50", (store.READY,), status=store.PLANNED, plan_issues=created, plan_unlinked=why)
+    before = list(tracker.log)
+    result = sync.release_plan(project, store.get_item("demo", "50"))
+    assert result["released"] == ["101"] and set(result["failed"]) == {"102", "103"}
+    assert result["failed"]["102"].startswith("not linked to #101 (the token may not link issues); link it in the tracker")
+    assert "add the 'factory' label there" in result["failed"]["102"]
+    assert tracker.issues["102"].labels == [] and tracker.issues["103"].labels == []
+    assert [entry for entry in tracker.log[len(before):] if entry[1] in ("102", "103")] == []
+    assert store.get_item("demo", "102") is None and store.get_item("demo", "103") is None
+    failure = [e["message"] for e in store.list_events("demo", "50") if e["kind"] == "release_failed"]
+    assert len(failure) == 1 and "#102 (not linked to #101" in failure[0] and "#103" in failure[0]
+    assert sync.release_plan(project, store.get_item("demo", "50"), ["103"])["released"] == []
+
+
+def test_a_linked_sub_task_whose_label_is_refused_is_reported_and_can_still_be_released(project, tracker, monkeypatch):
+    tracker.add(50, "PRD", labels=["factory", "prd"])
+    label = tracker.add_label
+
+    def add_label(issue_id, name):
+        if name == board.PROPOSED:
+            raise PermissionError("the token may not label issues")
+        label(issue_id, name)
+
+    monkeypatch.setattr(tracker, "add_label", add_label)
+    created = {}
+    held = planner.create_issues(project, "50", PLAN[:2], tracker, created, lambda done: None)
+    assert [(f.issue.id, f.linked, f.failed, f.refused) for f in held] == [
+        ("102", ["101"], {}, "PermissionError: the token may not label issues")]
+    assert tracker.issues["102"].labels == [] and tracker.links == {"102": ["101"]}
+    why = planner.why_held(held[0], tracker)
+    assert why == "the tracker refused its label (PermissionError: the token may not label issues)"
+    assert f"- #102: {why}" in planner.summary_comment(project, PLAN[:2], created, tracker, {"102": why})
+
+    # Its links are set, so it is not one of `plan_unlinked` and approving the plan starts it like any other.
+    sync.sync_project(project)
+    store.update_unlocked("demo", "50", (store.READY,), status=store.PLANNED, plan_issues=created)
+    assert sync.release_plan(project, store.get_item("demo", "50")) == {"released": ["101", "102"], "failed": {}}
+    assert tracker.issues["102"].labels == ["factory"]
 
 
 def test_conflicts_are_noticed_once_and_cleared_when_the_pull_request_merges_cleanly(project, tracker, monkeypatch):

@@ -843,13 +843,34 @@ async def _plan(run: Run) -> None:
     run.phase("creating", f"creating {len(tasks)} sub-task issues")
     tracker = trackers.for_project(project)
     created = dict(item.get("plan_issues") or {})
-    planner.create_issues(project, run.item_id, tasks, tracker, created,
-                          checkpoint=lambda done: run.save(plan_issues=dict(done)))
-    run.note("planned", f"created {len(created)} sub-tasks: {', '.join(tracker.ref(i) for i in created.values())}")
+    unlinked = dict(item.get("plan_unlinked") or {})      # issue id -> why: what an attempt that died part-way had already found
+    held = dict(unlinked)                                 # every sub-task that was not handed over, for the comment on the PRD
+
+    def not_handed_over(filed) -> None:
+        """A sub-task was filed with no label. Say so in the PRD's history, and remember the ones
+        missing a link: `sync.release_plan` must not start those."""
+        sub_task = filed.issue.id
+        held[sub_task] = planner.why_held(filed, tracker)
+        for blocking_id, reason in filed.failed.items():
+            run.note("link_failed", f"sub-task {tracker.ref(sub_task)} could not be linked to {tracker.ref(blocking_id)}, which it "
+                     f"waits for: {reason}. It is filed with no label, so no agent starts it; link the two in the tracker, "
+                     "then label it there", sub_task=sub_task, dependency=str(blocking_id), reason=reason)
+        if filed.failed:
+            unlinked[sub_task] = held[sub_task]
+        else:
+            run.note("label_failed", f"sub-task {tracker.ref(sub_task)} is linked to the issues it waits for, but the tracker "
+                     f"refused its label: {filed.refused}. It is filed with no label, so no agent starts it", sub_task=sub_task)
+
+    def checkpoint(done: dict) -> None:
+        run.save(plan_issues=dict(done), **({"plan_unlinked": dict(unlinked)} if unlinked else {}))
+
+    planner.create_issues(project, run.item_id, tasks, tracker, created, checkpoint, on_held=not_handed_over)
+    run.note("planned", f"created {len(created)} sub-tasks: {', '.join(tracker.ref(i) for i in created.values())}"
+             + (f"; {len(held)} not handed over ({', '.join(tracker.ref(i) for i in held)})" if held else ""))
     run.save(status=store.PLANNED, release=True, phase="planned", tokens=run.tokens,
              seconds=int(time.time() - run.started))
     metrics.emit("PlansCreated", project=run.pid)
-    board.reflect(project, run.item_id, board.PLANNED, comment=planner.summary_comment(project, tasks, created, tracker),
+    board.reflect(project, run.item_id, board.PLANNED, comment=planner.summary_comment(project, tasks, created, tracker, held),
                   tracker=tracker)
 
 
