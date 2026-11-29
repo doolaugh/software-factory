@@ -554,7 +554,11 @@ That registers `desktop/mcp_server.py`, a small MCP server that uses the same
 AWS account, region and stack as the app. It gives Claude Code five tools:
 `list_projects`, `list_items` and `get_item` to read the board, `create_issue`
 to file an issue (queued for the agents or backlog only, which it asks you), and `tell_agent` to send instructions about an
-existing item to its agent. There is deliberately no tool that changes a
+existing item to its agent. `create_issue` takes `depends_on`, the ids of the
+project's issues the new one must wait for: they become dependency links in
+the tracker and are not written into the description. If a link can't be set,
+the issue is still filed, but it is not handed to the agents, and Claude Code
+is told which dependency is missing and why. There is deliberately no tool that changes a
 project's code: that stays with the agents, behind the checks and the reviewer.
 Claude Code asks before it calls a tool, which is the confirmation step for the
 two that start agent work.

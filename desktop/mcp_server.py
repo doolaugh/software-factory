@@ -56,11 +56,17 @@ TOOLS = [
     _tool("create_issue", "File an issue in the project's tracker. Show the person the title and body first, and ask "
                           "whether to hand it to the agents now (queue=true, which starts paid agent work right away) or "
                           "only add it to the backlog (queue=false), to hand over later from the app. Use kind \"prd\" "
-                          "only for a feature that needs several pull requests.",
+                          "only for a feature that needs several pull requests. When the issue must wait for other "
+                          "issues of the project, pass their ids (from list_items) in depends_on: they are set as dependency links in "
+                          "the tracker, and no agent starts the issue until each is done. Do not write dependencies "
+                          "into the body: a line there has no effect.",
           {"project": PROJECT, "title": {"type": "string", "description": "Short and imperative."},
            "body": {"type": "string", "description": "Markdown: what should change, why, and acceptance criteria."},
            "kind": {"type": "string", "enum": ["task", "prd"]},
-           "queue": {"type": "boolean", "description": "true: hand it to the agents now. false: backlog only. The person's choice."}},
+           "queue": {"type": "boolean", "description": "true: hand it to the agents now. false: backlog only. The person's choice."},
+           "depends_on": {"type": "array", "items": {"type": "string"},
+                          "description": "Ids of the project's issues the new one must wait for, as list_items shows them. "
+                                         "Leave it out when the issue waits for nothing."}},
           ("title", "body", "queue")),
     _tool("tell_agent", "Send instructions about an existing work item to its agent. In review or failed: an agent "
                         "reworks the same branch and updates the pull request. Working or queued: the agent gets it "
@@ -81,6 +87,45 @@ def _project(api, args: dict) -> str:
     if len(names) == 1:
         return names[0]
     raise ValueError("Say which project: " + ", ".join(names) if names else "The factory has no projects yet. Connect one in the desktop app.")
+
+
+def _depends_on(value) -> list[str]:
+    """The issue ids a `create_issue` call names in `depends_on`. Raises with a message meant for the model."""
+    if value is None:
+        return []
+    if not isinstance(value, list) or any(isinstance(v, bool) or not isinstance(v, (str, int)) or not str(v).strip() for v in value):
+        raise ValueError("depends_on is a list of issue ids as list_items shows them, for example [\"12\", \"15\"]. "
+                         "Leave it out when the issue waits for nothing.")
+    return list(dict.fromkeys(str(v).strip() for v in value))
+
+
+def _listed(ids) -> str:
+    ids = [str(i) for i in ids]
+    return ("issues " + ", ".join(ids[:-1]) + " and " + ids[-1]) if len(ids) > 1 else f"issue {ids[0]}"
+
+
+def _filed(project: str, made: dict, queue: bool) -> str:
+    """What `factory_create_issue` did, for the model to pass on: where the issue is, what it waits for,
+    and, when a link or the hand-over failed, that no agent has it and why."""
+    ident, link = made["item_id"], f" {made['url']}" if made.get("url") else ""
+    linked, unlinked, refused = made.get("linked") or [], made.get("unlinked") or [], made.get("refused") or ""
+    waits = f" It is linked in the tracker to wait for {_listed(linked)}" if linked else ""
+    if unlinked:
+        missing = "; ".join(f"issue {u['id']} ({u.get('reason') or 'no reason given'})" for u in unlinked)
+        start = (f"Filed issue {ident} in {project}, but it was not handed to the agents: it" if queue
+                 else f"Filed issue {ident} in {project}'s backlog, not handed to the agents, and it")
+        return (f"{start} could not be linked in the tracker to wait for {missing}.{link}{waits + '.' if waits else ''} "
+                "The issue is in the backlog and no agent starts it. Do not file it again: tell the person, who can set "
+                "the missing link in the tracker and hand the issue over from the app.")
+    if refused:
+        return (f"Filed issue {ident} in {project}, but it was not handed to the agents: the tracker did not take the "
+                f"label that hands it over ({refused}).{link}{waits + '.' if waits else ''} The issue is in the backlog and no "
+                "agent starts it. Do not file it again: tell the person, who can hand it over from the app.")
+    if queue:
+        return (f"Filed issue {ident} in {project} and queued it for the agents.{link}"
+                f"{waits + ': no agent starts it until each is done.' if waits else ''}")
+    return (f"Filed issue {ident} in {project}'s backlog.{link}{waits + '.' if waits else ''} "
+            "No agent is working on it until it is handed over from the app.")
 
 
 def call_tool(api, name: str, args: dict) -> str:
@@ -113,11 +158,10 @@ def call_tool(api, name: str, args: dict) -> str:
     if name == "create_issue":
         if not isinstance(args.get("queue"), bool):
             raise ValueError("Say queue=true to hand it to the agents now, or queue=false to only add it to the backlog. Ask the person which.")
-        made = api.factory_create_issue(project, str(args.get("title", "")), str(args.get("body", "")), args.get("kind") == "prd", args["queue"])
-        link = f" {made['url']}" if made.get("url") else ""
-        if args["queue"]:
-            return f"Filed issue {made['item_id']} in {project} and queued it for the agents.{link}"
-        return f"Filed issue {made['item_id']} in {project}'s backlog.{link} No agent is working on it until it is handed over from the app."
+        deps = _depends_on(args.get("depends_on"))
+        made = api.factory_create_issue(project, str(args.get("title", "")), str(args.get("body", "")), args.get("kind") == "prd", args["queue"],
+                                        depends_on=deps)
+        return _filed(project, made, args["queue"])
     if name == "tell_agent":
         item_id = str(args.get("item_id", ""))
         how = api.factory_tell_agent(project, item_id, str(args.get("instructions", "")))["how"]

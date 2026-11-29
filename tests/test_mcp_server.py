@@ -8,6 +8,7 @@ from desktop import mcp_server
 class Api:
     def __init__(self, projects=("demo",)):
         self.projects, self.calls = list(projects), []
+        self.unlinkable, self.refused = {}, ""     # issue id -> why the tracker won't link to it; why it won't take the trigger label
 
     def factory_overview(self):
         return {"connected": True, "paused": False,
@@ -22,9 +23,14 @@ class Api:
             raise KeyError(f"There's no item '{item_id}' in '{project}'.")
         return {"item_id": "7", "title": "Add a health check", "status": "IN_REVIEW", "body": "GET /health", "events": [{"kind": "pr", "message": "opened"}]}
 
-    def factory_create_issue(self, project, title, body, prd, queue):
-        self.calls.append(("create", project, title, body, prd, queue))
-        return {"item_id": "8", "url": "https://github.com/acme/demo/issues/8"}
+    def factory_create_issue(self, project, title, body, prd, queue, depends_on=None):
+        self.calls.append(("create", project, title, body, prd, queue, depends_on))
+        failed = [d for d in depends_on or [] if d in self.unlinkable]
+        linked = [d for d in depends_on or [] if d not in self.unlinkable]
+        handed_over = queue and not failed and not (linked and self.refused)
+        return {"item_id": "8", "url": "https://github.com/acme/demo/issues/8", "queued": handed_over, "linked": linked,
+                "unlinked": [{"id": d, "reason": self.unlinkable[d]} for d in failed],
+                "refused": self.refused if queue and linked and not failed else ""}
 
     def factory_tell_agent(self, project, item_id, text):
         self.calls.append(("tell", project, item_id, text))
@@ -49,6 +55,10 @@ def test_it_speaks_the_protocol():
     tools = ask(api, "tools/list")["result"]["tools"]
     assert [t["name"] for t in tools] == ["list_projects", "list_items", "get_item", "create_issue", "tell_agent"]
     assert all(t["inputSchema"]["type"] == "object" for t in tools)
+    filing = tools[3]
+    assert filing["inputSchema"]["properties"]["depends_on"]["type"] == "array" and "list_items" in filing["inputSchema"]["properties"]["depends_on"]["description"]
+    assert filing["inputSchema"]["required"] == ["title", "body", "queue"]                  # an issue that waits for nothing names none
+    assert "pass their ids (from list_items) in depends_on" in filing["description"] and "Do not write dependencies into the body" in filing["description"]
     assert [t["annotations"]["readOnlyHint"] for t in tools] == [True, True, True, False, False]
     assert ask(api, "resources/list")["error"]["code"] == -32601
     json.dumps(tools)                                                # everything it sends is plain JSON
@@ -65,13 +75,54 @@ def test_claude_code_can_read_the_board_and_hand_work_to_the_agents():
     text, failed = call(api, "create_issue", title="Add rate limiting", body="Per IP.", kind="prd")
     assert failed and "Ask the person which" in text and api.calls == []         # queue or backlog is the person's choice
     text, failed = call(api, "create_issue", title="Add rate limiting", body="Per IP.", kind="prd", queue=True)
-    assert not failed and "Filed issue 8 in demo and queued it" in text and "issues/8" in text
+    assert not failed and text == "Filed issue 8 in demo and queued it for the agents. https://github.com/acme/demo/issues/8"
     text, failed = call(api, "create_issue", title="Tidy the logs", body="Less noise.", queue=False)
-    assert not failed and "demo's backlog" in text and "No agent is working on it" in text
+    assert not failed and text == ("Filed issue 8 in demo's backlog. https://github.com/acme/demo/issues/8 "
+                                   "No agent is working on it until it is handed over from the app.")
     text, failed = call(api, "tell_agent", item_id="7", instructions="Return JSON, not text.")
     assert not failed and "queued for an agent to rework" in text
-    assert api.calls == [("create", "demo", "Add rate limiting", "Per IP.", True, True), ("create", "demo", "Tidy the logs", "Less noise.", False, False),
+    assert api.calls == [("create", "demo", "Add rate limiting", "Per IP.", True, True, []), ("create", "demo", "Tidy the logs", "Less noise.", False, False, []),
                          ("tell", "demo", "7", "Return JSON, not text.")]
+
+
+def test_an_issue_is_filed_with_the_issues_it_waits_for():
+    api = Api()
+    text, failed = call(api, "create_issue", title="Document the limits", body="README.", queue=True, depends_on=["2", "3"])
+    assert not failed and api.calls == [("create", "demo", "Document the limits", "README.", False, True, ["2", "3"])]
+    assert text == ("Filed issue 8 in demo and queued it for the agents. https://github.com/acme/demo/issues/8 "
+                    "It is linked in the tracker to wait for issues 2 and 3: no agent starts it until each is done.")
+    text, failed = call(api, "create_issue", title="Document the limits", body="README.", queue=False, depends_on=[2, " 2 "])
+    assert not failed and api.calls[-1][-2:] == (False, ["2"])                    # a number is an id too, and one named twice is one link
+    assert "demo's backlog" in text and "It is linked in the tracker to wait for issue 2. No agent is working on it" in text
+
+    for not_ids in ("2, 3", 2, {"id": "2"}, ["2", ""], [["2"]], [True], [{"id": "2"}]):
+        text, failed = call(api, "create_issue", title="Document the limits", body="README.", queue=True, depends_on=not_ids)
+        assert failed and text.startswith("depends_on is a list of issue ids as list_items shows them"), not_ids
+    assert len(api.calls) == 2                                                    # nothing was filed for those
+    text, failed = call(api, "create_issue", title="Document the limits", body="README.", depends_on=["2"])
+    assert failed and "Ask the person which" in text and len(api.calls) == 2      # dependencies don't answer queue or backlog
+
+
+def test_an_issue_whose_link_could_not_be_set_is_reported_as_filed_and_not_handed_over():
+    api = Api()
+    api.unlinkable = {"3": "issue 3 is not in this repository", "4": "the token may not set dependencies"}
+    text, failed = call(api, "create_issue", title="Document the limits", body="README.", queue=True, depends_on=["2", "3", "4"])
+    assert not failed                                   # the issue exists: an error would invite filing it a second time
+    assert text.startswith("Filed issue 8 in demo, but it was not handed to the agents: it could not be linked in the tracker to wait for "
+                           "issue 3 (issue 3 is not in this repository); issue 4 (the token may not set dependencies). "
+                           "https://github.com/acme/demo/issues/8 It is linked in the tracker to wait for issue 2. ")
+    assert "queued it" not in text and "no agent starts it" in text and "Do not file it again" in text
+
+    text, failed = call(api, "create_issue", title="Document the limits", body="README.", queue=False, depends_on=["3"])
+    assert not failed and text.startswith("Filed issue 8 in demo's backlog, not handed to the agents, and it could not be linked in the "
+                                          "tracker to wait for issue 3 (issue 3 is not in this repository). ")
+    assert "It is linked" not in text
+
+    api.unlinkable, api.refused = {}, "HttpError: 403 Forbidden"              # every link set, then the trigger label is refused
+    text, failed = call(api, "create_issue", title="Document the limits", body="README.", queue=True, depends_on=["2"])
+    assert not failed and text.startswith("Filed issue 8 in demo, but it was not handed to the agents: the tracker did not take the "
+                                          "label that hands it over (HttpError: 403 Forbidden). ")
+    assert "It is linked in the tracker to wait for issue 2." in text and "queued it" not in text and "Do not file it again" in text
 
 
 def test_problems_come_back_as_tool_errors_the_model_can_read():

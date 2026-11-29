@@ -842,7 +842,8 @@ and hand work to the agents, without the desktop app being open.
   `claude mcp add --scope user software-factory -- <python> -m desktop.mcp_server`.
 - **It is the desktop app's API, not a second implementation.** `Factory` subclasses `FactoryApi`
   and reads the same `~/.cloudagent/config.json` for the AWS profile and region. An issue filed
-  from Claude Code goes through `factory_create_issue`, exactly as one filed from the app does.
+  from Claude Code goes through `factory_create_issue`, exactly as one filed from the app does,
+  dependency links included (section 6).
 - **Five tools.**
 
   | Tool | Calls | Starts agent work |
@@ -850,7 +851,7 @@ and hand work to the agents, without the desktop app being open.
   | `list_projects` | `factory_overview` | no |
   | `list_items` | `factory_board` | no |
   | `get_item` | `factory_item` (with the last 15 history entries) | no |
-  | `create_issue` | `factory_create_issue` | only with `queue=true` |
+  | `create_issue` | `factory_create_issue`, with `depends_on` passed through | only with `queue=true`, and only when every link in `depends_on` was set |
   | `tell_agent` | `factory_tell_agent` | yes: a note to a working agent, or a rework once in review or failed |
 
 - **No tool edits code.** That is deliberate. Changes are made by the agents in their sandboxes,
@@ -860,6 +861,14 @@ and hand work to the agents, without the desktop app being open.
   client to get the person's go-ahead. `create_issue` refuses a call without an explicit `queue`
   value, so "hand it to the agents now, or backlog only" is always the person's choice. The three
   reading tools are marked read-only so a client can skip its own prompt for them.
+- **Dependencies are a parameter.** `create_issue` takes `depends_on`: the ids, as `list_items`
+  shows them, of the project's issues the new one must wait for. They are set as the tracker's
+  dependency links; the tool's description tells the client not to write them into the body, where
+  they would have no effect. A value that is not a list of ids is refused before anything is filed.
+  The reply says which links were set. When a link could not be set, or the tracker refused the
+  trigger label once they were, the reply says the issue was filed but not handed to the agents,
+  gives each missing dependency (or the refusal) with the reason from the API's result, and tells
+  the client not to file it again. That reply is not an error: the issue exists.
 - **`project` is optional** when the factory has one project; with several, the error lists them.
 - **Errors are for the model to read.** A failed tool call comes back as a normal result with
   `isError` set and the reason as text, so the client can act on it. Only an unknown method is a
