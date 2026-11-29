@@ -241,6 +241,10 @@ Two details:
   no agent has started from the next sync. The dispatcher holds the item until each is done
   (section 5). The blocking issue doesn't have to be an item, or even be among the issues this
   tracker lists (another repository, another team): the item then waits until it is closed.
+- An issue filed from the app goes through `factory_create_issue` (`desktop/factory_api.py`), which
+  sets the links for the issues it is told the new one waits for, in the order create, link, label.
+  An issue whose link failed stays filed and is not handed over: it gets no trigger label and no
+  item, and the result names each link that is missing and why.
 - If an issue's links can't be read, nothing is known about what it waits for, and an empty list
   is never stored in place of an answer. An item that exists keeps the `deps` it has; an issue
   that isn't an item yet is not queued until a sync can read them.

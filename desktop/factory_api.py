@@ -24,7 +24,7 @@ from urllib.parse import quote
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
-from factory import board, config, http, secrets, store, sync, trackers
+from factory import board, config, filing, http, secrets, store, sync, trackers
 from factory.config import DEFAULTS, project_setting, token_budget
 from factory.trackers.github import API as GITHUB_API
 from factory.trackers.github import GitHub, repo_from_url
@@ -153,6 +153,8 @@ class FactoryApi:
             # The GitHub account this project is connected through; "" is the deployment's default one.
             "github_account": (project.get("github_secret_id") or "").rpartition("/")[2],
             "has_backlog": tracker.get("type", "github") in ("github", "jira", "linear"),   # trackers that can list and close
+            # Can this kind of tracker link an issue to the ones it waits for? Read off the adapter's class: nothing is asked.
+            "can_depend": bool(getattr(trackers.TRACKERS.get(tracker.get("type", "github")), "can_depend", False)),
             "price_in": float(project.get("price_in") or 0), "price_out": float(project.get("price_out") or 0),
             **{key: project_setting(project, key) for key in (
                 "base_branch", "trigger_label", "prd_label", "auto_approve_plans", "review", "approve_before_pr",
@@ -997,23 +999,48 @@ class FactoryApi:
 
     @_locked
     def factory_create_issue(self, project_id: str, title: str, body: str = "", prd: bool = False,
-                             queue: bool = True) -> dict:
+                             queue: bool = True, depends_on: list | None = None) -> dict:
         """File an issue in the project's tracker. With `queue` it is labelled
         for the factory and queued without waiting for the next poll;
-        otherwise it only lands in the tracker's backlog."""
+        otherwise it only lands in the tracker's backlog.
+
+        `depends_on` are the ids of the project's issues this one waits for. They
+        are set as the tracker's dependency links and nothing about them goes into
+        the body. The order is create, link, label (`filing.file_issue`), so no
+        agent can pick the issue up before it is linked. If a link can't be set, the
+        issue stays filed, but it is not handed to the agents and not queued.
+
+        Returns `item_id` and `url`; `queued`: it was handed to the agents;
+        `linked`: the ids it now waits for; `unlinked`: [{"id", "reason"}] for each
+        link that couldn't be set; `refused`: why the tracker wouldn't take the
+        trigger label once the links were set ("" when it did, or wasn't asked)."""
         self._factory()
         project = self._factory_project(project_id)
         title = (title or "").strip()
         if not title:
             raise ValueError("Give the issue a title.")
-        labels = ([project_setting(project, "trigger_label")] if queue else []) + (
-            [project_setting(project, "prd_label")] if prd else [])
+        if depends_on is not None and not isinstance(depends_on, (list, tuple)):
+            raise ValueError("depends_on is a list of issue ids.")
+        deps = [dep for dep in (str(d).strip() for d in depends_on or []) if dep]
         tracker = trackers.for_project(project)
-        issue = tracker.create_issue(title, (body or "").strip(), labels)
-        if queue:
+        filed = filing.file_issue(
+            tracker, title, (body or "").strip(), [project_setting(project, "prd_label")] if prd else [],
+            hand_over=project_setting(project, "trigger_label") if queue else None, deps=deps)
+        issue = filed.issue
+        if filed.handed_over:
+            if filed.linked:
+                # The issue `create_issue` returned was read before its links were set: read it again,
+                # so that it goes on the board with what it waits for.
+                try:
+                    issue = tracker.get_issue(issue.id)
+                except Exception as exc:  # noqa: BLE001 - it is filed and labelled: the next sync queues it
+                    print(f"issue {project_id}/{filed.issue.id} not queued yet: it couldn't be read again ({exc})")
+                    issue = None
             self._queue_now(project, issue, tracker)
         FactoryApi._factory_backlogs.pop(project_id, None)
-        return {"item_id": issue.id, "url": issue.url, "queued": bool(queue)}
+        return {"item_id": filed.issue.id, "url": filed.issue.url, "queued": filed.handed_over, "linked": filed.linked,
+                "unlinked": [{"id": dep, "reason": reason} for dep, reason in filed.failed.items()],
+                "refused": filed.refused}
 
     @_locked
     def factory_retry(self, project_id: str, item_id: str) -> None:

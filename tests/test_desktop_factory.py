@@ -189,6 +189,145 @@ def test_filing_and_steering_items(api, tracker):
         api.factory_approve("demo", task)
 
 
+@pytest.fixture
+def created_with(tracker, monkeypatch):
+    """The labels of every `create_issue` call the tracker got."""
+    calls, create = [], tracker.create_issue
+
+    def create_issue(title, body, labels, parent_id=None):
+        calls.append(list(labels))
+        return create(title, body, labels, parent_id=parent_id)
+
+    monkeypatch.setattr(tracker, "create_issue", create_issue)
+    return calls
+
+
+def test_an_issue_filed_with_dependencies_is_created_then_linked_then_labelled_and_queued_waiting_for_them(api, tracker, created_with):
+    tracker.add(2, "Add users table")
+    tracker.add(3, "Add sessions")
+    body = "Sign people in.\n\n### Acceptance criteria\n- [ ] A person can log in"
+    made = api.factory_create_issue("demo", "Add login", body, False, True, ["2", "3"])
+    new = made["item_id"]
+    # Created with no trigger label, linked, and only then labelled: no agent can pick it up before it is linked.
+    assert created_with == [[]]
+    assert tracker.log == [("create", new), ("link", new, "2"), ("link", new, "3"), ("label", new, "factory")]
+    assert tracker.links[new] == ["2", "3"] and tracker.issues[new].labels == ["factory"]
+    assert tracker.issues[new].body == body                               # nothing about what it waits for is written there
+    item = store.get_item("demo", new)
+    assert item["status"] == store.READY and item["deps"] == ["2", "3"] and item["body"] == body
+    assert made == {"item_id": new, "url": tracker.issues[new].url, "queued": True, "linked": ["2", "3"], "unlinked": [],
+                    "refused": ""}
+
+    # A PRD keeps its label from creation; ids may be numbers, and one named twice or left blank counts once or not at all.
+    prd = api.factory_create_issue("demo", "Accounts", "Spec", prd=True, depends_on=[2, " 2 ", ""])
+    assert created_with[1] == ["prd"] and tracker.issues[prd["item_id"]].labels == ["prd", "factory"]
+    assert prd["linked"] == ["2"] and store.get_item("demo", prd["item_id"])["deps"] == ["2"]
+    with pytest.raises(ValueError, match="list of issue ids"):
+        api.factory_create_issue("demo", "Add logout", depends_on="23")
+    assert len(created_with) == 2
+
+
+def test_an_issue_filed_without_dependencies_is_created_with_its_labels_in_one_step(api, tracker, created_with):
+    made = api.factory_create_issue("demo", "Fix typo", "In the footer.")
+    assert created_with == [["factory"]] and tracker.log == [("create", made["item_id"])]
+    assert made == {"item_id": made["item_id"], "url": tracker.issues[made["item_id"]].url, "queued": True, "linked": [],
+                    "unlinked": [], "refused": ""}
+    assert store.get_item("demo", made["item_id"])["deps"] == []
+    assert api.factory_create_issue("demo", "Someday", queue=False, depends_on=[])["queued"] is False
+
+
+def test_an_issue_missing_one_of_its_links_stays_filed_and_is_not_handed_to_the_agents(api, tracker):
+    tracker.add(2, "Add users table")
+    tracker.add(3, "Add sessions")
+    tracker.link_errors["3"] = "the token may not link issues"
+    made = api.factory_create_issue("demo", "Add login", "Sign people in.", depends_on=["2", "3"])
+    new = made["item_id"]
+    assert tracker.issues[new].open and tracker.issues[new].labels == []     # filed, with nothing for an agent to pick it up by
+    assert tracker.log == [("create", new), ("link", new, "2")] and tracker.links[new] == ["2"]
+    assert store.get_item("demo", new) is None
+    assert made["queued"] is False and made["linked"] == ["2"]
+    assert made["unlinked"] == [{"id": "3", "reason": "the token may not link issues"}]
+    assert sync.sync_project(store.get_project("demo"), tracker)["new"] == 2 and store.get_item("demo", new) is None
+
+    # A tracker that has no dependency links at all: the same, with its reason for each.
+    tracker.can_depend = False
+    made = api.factory_create_issue("demo", "Add logout", "", prd=True, depends_on=["2"])
+    assert tracker.issues[made["item_id"]].labels == ["prd"] and store.get_item("demo", made["item_id"]) is None
+    assert (made["queued"], made["linked"]) == (False, [])
+    assert made["unlinked"] == [{"id": "2", "reason": "fake doesn't support dependencies"}]
+
+
+def test_an_issue_filed_for_the_backlog_with_dependencies_has_its_links_and_no_trigger_label(api, tracker):
+    tracker.add(2, "Add users table")
+    made = api.factory_create_issue("demo", "Add login", "Sign people in.", prd=True, queue=False, depends_on=["2", "9"])
+    new = made["item_id"]
+    assert tracker.links[new] == ["2"] and tracker.issues[new].labels == ["prd"]
+    assert tracker.log == [("create", new), ("link", new, "2")] and store.get_item("demo", new) is None
+    assert (made["queued"], made["linked"], made["refused"]) == (False, ["2"], "")
+    assert made["unlinked"] == [{"id": "9", "reason": "there is no issue #9"}]
+    # Handed over later, it waits for what it was linked to when it was filed.
+    api.factory_hand_off("demo", new)
+    assert store.get_item("demo", new)["deps"] == ["2"]
+
+
+def test_a_new_issue_goes_on_the_board_from_a_read_made_after_its_links_were_set(api, tracker, monkeypatch):
+    """Adapters answer `blocked_by` from what the read of an issue carried, and the read `create_issue`
+    returns was made before the links: queued from it, the item would wait for nothing."""
+    import dataclasses
+    tracker.add(2, "Add users table")
+    create, get, links = tracker.create_issue, tracker.get_issue, tracker.blocked_by
+    monkeypatch.setattr(tracker, "create_issue", lambda *a, **k: dataclasses.replace(create(*a, **k), blockers=[]))
+    monkeypatch.setattr(tracker, "get_issue", lambda issue_id: dataclasses.replace(get(issue_id), blockers=links(get(issue_id))))
+    monkeypatch.setattr(tracker, "blocked_by", lambda issue: issue.blockers)
+    made = api.factory_create_issue("demo", "Add login", depends_on=["2"])
+    assert made["queued"] and store.get_item("demo", made["item_id"])["deps"] == ["2"]
+
+    # When that read fails the issue is filed, linked and labelled all the same: the next sync puts it on the board.
+    def get_issue(issue_id):
+        if ("label", str(issue_id), "factory") in tracker.log:      # the read made once it is linked and labelled
+            raise TimeoutError("timed out")
+        return get(issue_id)
+
+    monkeypatch.setattr(tracker, "get_issue", get_issue)
+    later = api.factory_create_issue("demo", "Add logout", depends_on=["2"])
+    assert later["queued"] and later["linked"] == ["2"] and tracker.issues[later["item_id"]].labels == ["factory"]
+    assert store.get_item("demo", later["item_id"]) is None
+    monkeypatch.setattr(tracker, "blocked_by", links)
+    sync.sync_project(store.get_project("demo"), tracker)
+    assert store.get_item("demo", later["item_id"])["deps"] == ["2"]
+
+
+def test_a_trigger_label_the_tracker_refuses_after_linking_is_reported_and_nothing_is_queued(api, tracker, monkeypatch):
+    tracker.add(2, "Add users table")
+
+    def add_label(issue_id, label):
+        raise PermissionError("the token may not label issues")
+
+    monkeypatch.setattr(tracker, "add_label", add_label)
+    made = api.factory_create_issue("demo", "Add login", depends_on=["2"])
+    assert tracker.issues[made["item_id"]].labels == [] and store.get_item("demo", made["item_id"]) is None
+    assert (made["queued"], made["linked"], made["unlinked"]) == (False, ["2"], [])
+    assert made["refused"] == "PermissionError: the token may not label issues"
+
+
+def test_project_views_say_whether_the_tracker_links_issues_without_asking_it(api, tracker, monkeypatch):
+    from factory import trackers
+    store.put_project({"id": "ops", "repo_url": "https://github.com/acme/ops",
+                       "tracker": {"type": "jira", "base_url": "https://acme.atlassian.net", "project_key": "OPS"}})
+    store.put_project({"id": "app", "repo_url": "https://github.com/acme/app", "tracker": {"type": "linear", "team_key": "APP"}})
+    store.put_project({"id": "old", "repo_url": "https://github.com/acme/old"})          # no tracker recorded: GitHub
+    monkeypatch.setattr(trackers, "for_project", lambda project: pytest.fail("the views must not build a tracker"))
+
+    seen = {p["id"]: (p["tracker_type"], p["can_depend"]) for p in api.factory_overview()["projects"]}
+    assert seen == {"demo": ("github", True), "ops": ("jira", True), "app": ("linear", True), "old": ("github", True)}
+    assert [api.factory_board(pid)["project"]["can_depend"] for pid in ("demo", "ops", "app", "old")] == [True] * 4
+
+    # It is the adapter's class that says so: one without dependency links, or a type nothing is registered for, says no.
+    monkeypatch.setattr(trackers.TRACKERS["jira"], "can_depend", False)
+    assert FactoryApi._project_view(store.get_project("ops"))["can_depend"] is False
+    assert FactoryApi._project_view({"id": "x", "tracker": {"type": "trello"}})["can_depend"] is False
+
+
 def test_pausing_and_removing(api, tracker):
     api.factory_pause("demo", True)
     assert api.factory_overview()["projects"][0]["paused"] is True
