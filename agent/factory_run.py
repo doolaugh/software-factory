@@ -103,8 +103,14 @@ How you work:
 - Make focused changes that match the existing code's style. Do exactly what \
   the issue asks: no drive-by refactors, no unrelated fixes.
 - Add or update tests for behavior you change when the repo has tests.
-- Call run_checks before you finish. It runs the same compiler, linter and \
-  test commands the factory gates on. Fix what fails and run it again.
+- While working, run only the tests for what you are changing, never the \
+  whole suite through shell: run_checks runs the compiler, linter and test \
+  commands the factory gates on and returns the output of what fails. Call \
+  run_checks before you finish, in a message of its own after your edits, \
+  never beside a call that changes files. Fix what fails and run it again.
+- When you need several things that change nothing and don't depend on each \
+  other (reading files, listing directories, searching), ask for them in one \
+  message. Never edits, or a call that needs an earlier result, that way.
 - Keep a progress note with save_progress, after each meaningful step: what \
   is done, what remains, decisions you made, and what didn't work. If this \
   run is cut short, another agent continues from your changes and that note.
@@ -499,7 +505,24 @@ class Run:
 
 # ---- coding tasks ----------------------------------------------------------
 
-def _task_prompt(run: Run, pack: str, check_list: list, source: str, baseline: set[str], setup_problems: str) -> str:
+def _passed_before(run: Run, check_list: list, baseline_results: list) -> str:
+    """What the task prompt says about the checks that passed in the baseline, so the agent doesn't run the
+    suite to learn where it starts. Only what is known: a check that failed, or whose tool the sandbox lacks,
+    is not among them. A reused pass counts as one that was run: it was recorded for exactly this code."""
+    passed = [r.name for r in baseline_results if r.passed]
+    if not passed:
+        return ""
+    which = "Every check listed" if len(passed) == len(check_list) else f"Of the checks listed, {', '.join(passed)}"
+    if run.resumed and run.resumed["applied"]:
+        # The baseline ran before `run.resume` put the earlier attempt's commit in.
+        return (f"{which} passed on origin/{workspace.base_branch}, before any change and before the carried-over work "
+                "was applied. That says nothing about the carried-over work, which is still unverified.")
+    return f"{which} passed on the code as you found it, before any change, so there is no need to run them to find the starting state."
+
+
+def _task_prompt(run: Run, pack: str, check_list: list, source: str, baseline_results: list, setup_problems: str) -> str:
+    """The first prompt of a coding run. `baseline_results` is what each check did before the agent started."""
+    baseline = {r.name for r in baseline_results if not r.passed and not r.unavailable}
     item = run.item
     parts = [f"Resolve this issue.\n\n<issue id=\"{run.item_id}\" url=\"{item.get('url') or ''}\">\n"
              f"{item.get('title') or ''}\n\n{item.get('body') or ''}\n</issue>"]
@@ -535,6 +558,9 @@ def _task_prompt(run: Run, pack: str, check_list: list, source: str, baseline: s
         if baseline:
             parts.append("These were already failing before you started, so they aren't held against you (fix them "
                          "only if the issue is about them): " + ", ".join(sorted(baseline)))
+        passed = _passed_before(run, check_list, baseline_results)
+        if passed:
+            parts.append(passed)
     else:
         parts.append("No checks could be detected for this repo. Verify your change some other way and say how.")
     if setup_problems:
@@ -610,7 +636,7 @@ async def _implement(run: Run) -> None:
         start_preview_server, screenshot_preview, stop_preview_server,
     ])
     run.phase("coding", "agent is working the issue")
-    summary = await run.ask(agent, _task_prompt(run, pack.markdown, check_list, source, baseline, "\n\n".join(setup_problems)),
+    summary = await run.ask(agent, _task_prompt(run, pack.markdown, check_list, source, baseline_results, "\n\n".join(setup_problems)),
                             steerable=True)
 
     fix_rounds = review_rounds = 0

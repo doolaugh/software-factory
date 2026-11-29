@@ -305,6 +305,7 @@ def test_the_review_gate_holds_the_pull_request_until_a_person_approves(sandbox,
     assert sync.rework(store.get_project("demo"), item, "desktop app", "Name the arguments x and y.")
     again = sandbox.start([lambda: sandbox.write("def add(x, y):\n    return x + y\n", "rename"), lambda: "Renamed."])
     assert "not yet a pull request" in sandbox.agent.prompts[0] and "Name the arguments x and y." in sandbox.agent.prompts[0]
+    assert "Every check listed passed on the code as you found it" in sandbox.agent.prompts[0]      # the branch, as the rework found it
     assert again["status"] == store.IN_REVIEW and not again.get("pr_number") and sandbox.opened == []
     assert "Renamed." in again["pending_pr"]["body"]
 
@@ -837,6 +838,74 @@ def test_a_remembered_failure_is_run_again_instead_of_being_trusted(counted):
     assert [c["reused"] for c in event["data"]["checks"]] == [True, False] and second["status"] == store.IN_REVIEW
 
 
+PASSED_BEFORE = "passed on the code as you found it, before any change, so there is no need to run them to find the starting state."
+FAILED_BEFORE = "These were already failing before you started"
+
+
+def _change_main(sandbox, files, remove=()):
+    """Someone else's commit lands on main before the agent starts."""
+    seed = sandbox.work.parent / "seed"
+    for name, text in files.items():
+        (seed / name).write_text(text)
+    for name in remove:
+        (seed / name).unlink()
+    for args in (["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "change main"],
+                 ["push", "-q", str(sandbox.remote), "main"]):
+        _git(seed, *args)
+
+
+def test_the_first_prompt_says_the_checks_passed_before_any_change_whether_they_ran_or_were_reused(counted):
+    counted.run("1", RIGHT)
+    ran = counted.agent.prompts[0]
+    assert f"Every check listed {PASSED_BEFORE}" in ran and FAILED_BEFORE not in ran
+    assert ran.index("- test: `") < ran.index("Every check listed") < ran.index("Here is the code context")
+    _, before = counted.run("2", RIGHT + "# other\n")
+    assert before == [] and f"Every check listed {PASSED_BEFORE}" in counted.agent.prompts[0]      # a reused pass is a pass
+
+
+def test_the_first_prompt_does_not_call_a_failing_check_passing(sandbox):
+    _change_main(sandbox, {"test_calc.py": "raise SystemExit('main is broken')\n"})
+    sandbox.start([lambda: sandbox.write(RIGHT), lambda: "Description."])
+    task = sandbox.agent.prompts[0]
+    assert f"{FAILED_BEFORE}, so they aren't held against you (fix them only if the issue is about them): test" in task
+    assert f"Of the checks listed, compile {PASSED_BEFORE}" in task and "Every check listed" not in task
+
+
+def test_the_first_prompt_does_not_call_a_check_passing_when_its_tool_is_not_installed(sandbox):
+    gate = json.loads((sandbox.work.parent / "seed" / ".cloudagent" / "factory.json").read_text())
+    gate["checks"].append({"name": "lint", "command": "no-such-linter-in-this-sandbox ."})
+    _change_main(sandbox, {".cloudagent/factory.json": json.dumps(gate)})
+    item = sandbox.start([lambda: sandbox.write(RIGHT), lambda: "Description."])
+    task = sandbox.agent.prompts[0]
+    assert "- lint: `no-such-linter-in-this-sandbox .`" in task and item["status"] == store.IN_REVIEW
+    assert f"Of the checks listed, compile, test {PASSED_BEFORE}" in task
+    assert "Every check listed" not in task and FAILED_BEFORE not in task
+
+
+def test_the_first_prompt_is_unchanged_when_no_checks_are_detected(sandbox):
+    _change_main(sandbox, {}, remove=[".cloudagent/factory.json"])
+    sandbox.start([lambda: sandbox.write(RIGHT), lambda: "Description."])
+    task = sandbox.agent.prompts[0]
+    assert "No checks could be detected for this repo. Verify your change some other way and say how." in task
+    assert "passed on" not in task and "run_checks runs them" not in task and FAILED_BEFORE not in task
+
+
+def test_the_coding_prompt_leaves_the_whole_suite_to_run_checks_and_batches_only_independent_reads(sandbox):
+    sandbox.start([lambda: sandbox.write(RIGHT), lambda: "Description."])
+    prompt = " ".join(factory_run.CODING_PROMPT.split())
+    assert "run only the tests for what you are changing, never the whole suite through shell: run_checks runs" in prompt
+    assert "Call run_checks before you finish, in a message of its own after your edits, never beside a call that changes files" in prompt
+    assert "Fix what fails and run it again." in prompt
+    assert ("several things that change nothing and don't depend on each other (reading files, listing directories, "
+            "searching), ask for them in one message. Never edits, or a call that needs an earlier result, that way.") in prompt
+    # True of any project: neither prompt names a test runner or a language of its own accord. (The first
+    # prompt quotes the project's check commands and its code context, which do; those are cut out.)
+    task = sandbox.agent.prompts[0].split("Here is the code context")[0]
+    ours = prompt + " " + " ".join(line for line in task.splitlines() if not line.startswith("- "))
+    for name in ("pytest", "python", "unittest", "npm", "jest", "node", "cargo", "go test", "gradle", "maven", "tests/", "src/"):
+        assert name not in ours.lower(), name
+
+
 def test_the_baseline_key_covers_everything_a_result_depends_on(counted, tmp_path, monkeypatch):
     from agent import baseline, checks
 
@@ -1272,6 +1341,10 @@ def test_a_retry_continues_from_the_work_a_failed_attempt_left(sandbox, monkeypa
     task = sandbox.agent.prompts[0]
     assert "You are continuing this issue, not starting it" in task and "checks were still failing" in task
     assert "add() still subtracts: fix the operator in calc.py." in task
+    # What it is told about the checks is about the base branch, not the carried-over commit, which stays unverified.
+    assert "None of it was verified" in task and "as you found it" not in task and "no need to run them" not in task
+    assert ("Every check listed passed on origin/main, before any change and before the carried-over work was applied. "
+            "That says nothing about the carried-over work, which is still unverified.") in task
     assert fetched == ["runs/demo/1/attempt-1/resume.patch", "runs/demo/1/attempt-1/progress.md"]
     assert seen == {"log": factory_run.CARRIED_OVER, "helpers": "def double(n):\n    return n * 2\n"}
     assert item["status"] == store.IN_REVIEW and not item.get("resume_attempt")

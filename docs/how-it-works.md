@@ -393,6 +393,17 @@ tool call ends the turn.
   `screenshot_preview`, `stop_preview_server`. There is no tool that pushes or opens a pull
   request. `save_progress` keeps the note a later attempt continues from (section 15);
   `file_follow_up` hands on what a run low on budget won't get to (below).
+- **What the agent is told about running tests.** The first prompt (`_task_prompt`) lists the
+  checks and says which of them passed in the baseline (section 10), so the agent need not run
+  them to learn where it starts; a check that was already failing, or whose tool the sandbox
+  lacks, is not called passing, and a continued attempt is told the passes are for the base
+  branch, not for the carried-over work. `CODING_PROMPT` says to run only the tests for what is
+  being changed while working, and to leave the whole suite to `run_checks`.
+- **Several tool calls in one message run at the same time.** The agent library's default
+  executor (`ConcurrentToolExecutor`; `build_agent` chooses no other) starts them together. So
+  `CODING_PROMPT` asks for independent reads in one message, which saves model calls, but never
+  for edits, and for `run_checks` in a message of its own: a check run on files that are
+  changing proves nothing.
 - **Tools for a planning run:** `shell`, `read_file`, `list_dir`, `get_code_context`, `submit_plan`.
 - **Conversation length.** A sliding window keeps about 40 messages and drops the oldest when a
   prompt has been answered. The first message is pinned (`pin_first=1` in `build_agent`) and is
