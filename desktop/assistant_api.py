@@ -70,7 +70,10 @@ failed, an agent picks the same branch up again, makes the change, re-runs the c
 If an agent is working on it right now, or it is queued, the instructions reach that agent as a note mid-run.
 - create_issue files a new issue, after the person confirms. They choose there whether it goes straight to the \
 agents or only into the backlog, to hand over later; the result tells you which. Use it for work that is not part of \
-an existing item.
+an existing item. If the new issue must wait for other open issues of this project, give their ids in depends_on. \
+They are set as dependency links in the tracker, the card shows them to the person, and no agent starts the issue \
+before they are done. The result tells you which links were set. Never write a dependency into the body: there it \
+has no effect.
 - close_issue drops an item for good, after the person confirms: it is taken back from the agents, its issue is closed \
 in the tracker as not planned and it leaves the board. If it has a pull request, the person chooses there whether that \
 is closed too; the result tells you what was closed. It is refused while an agent is working on the item. Use it only \
@@ -116,7 +119,8 @@ have cleared: reading the same code again rarely finds what the first read misse
 - The person can attach screenshots to a message. Look at them and answer from what they show.
 - A good issue has a short imperative title and a body that says what should change, why, and how to tell it works \
 (acceptance criteria as a short list). Name the files or behavior involved when you know them. Use kind "prd" only for a \
-feature that needs several pull requests; otherwise "task".
+feature that needs several pull requests; otherwise "task". What the issue must wait for is a field, depends_on, and \
+not part of the body: leave lines such as "Depends on #12" out of the body, where nothing reads them.
 - Keep answers short and concrete. Use Markdown; put commands and paths in backticks."""
 
 
@@ -166,9 +170,14 @@ TOOLS = [
                         "Working or queued: the agent gets it as a note mid-run.",
           {"item_id": {"type": "string", "description": "Default: the item this chat is about."}, "instructions": {"type": "string"}}, ["instructions"]),
     _tool("create_issue", "File an issue in the project's tracker, after the person confirms. They choose whether it is "
-                          "handed to the agents now or only added to the backlog.",
-          {"title": {"type": "string"}, "body": {"type": "string", "description": "Markdown."},
-           "kind": {"type": "string", "enum": ["task", "prd"]}}, ["title", "body"]),
+                          "handed to the agents now or only added to the backlog. Issues it must wait for go in "
+                          "depends_on, which sets them as dependency links in the tracker, and not in the body.",
+          {"title": {"type": "string"}, "body": {"type": "string", "description": "Markdown. No dependency lines: use depends_on."},
+           "kind": {"type": "string", "enum": ["task", "prd"]},
+           "depends_on": {"type": "array", "items": {"type": "string"},
+                          "description": "Ids of this project's open issues that must be done before work on this one starts. "
+                                         "factory_items lists the items on the board. The person sees them on the card. "
+                                         "Leave it out when the issue waits for nothing."}}, ["title", "body"]),
     _tool("close_issue", "Close an issue in the project's tracker as not planned, after the person confirms: what the app's "
                          "Close issue button does. The item is taken back from the agents and leaves the board. Refused while "
                          "an agent is working on it. Only when the person asks to drop or close an item.",
@@ -220,6 +229,11 @@ def _clip(text: str, limit: int = MAX_TOOL_CHARS, tail: bool = False) -> str:
     if len(text) <= limit:
         return text
     return ("[earlier output cut]\n" + text[-limit:]) if tail else (text[:limit] + "\n[cut: output was longer]")
+
+
+def _ref(issue_id: str) -> str:
+    """An issue's id as people write it: #12 on GitHub, the key as it is elsewhere."""
+    return f"#{issue_id}" if issue_id.isdigit() else issue_id
 
 
 def _image_format(data: bytes) -> str | None:
@@ -1146,25 +1160,86 @@ class AssistantApi:
                 + f"\n\nModel in effect: {stored.get('model_id') or default_model}" + ("" if stored.get("model_id") else " (the factory's default)")
                 + "\n\nFactory-wide settings:\n" + show(settings))
 
+    def _assistant_open_issues(self, project_id: str, ids: list[str]) -> dict[str, str]:
+        """The titles of the project's open issues with these ids. Open is an item on the board that is not
+        finished or cancelled, or an issue the tracker says is open: a backlog issue, which only the tracker
+        knows. Raises ValueError that names each id that is not one, and why."""
+        on_board = {str(i["item_id"]): i for i in self.factory_board(project_id)["items"]}
+        titles, wrong = {}, []
+        for issue_id in ids:
+            ref, item = _ref(issue_id), on_board.get(issue_id) or {}
+            if item and item.get("status") not in (store.DONE, store.CANCELLED):
+                titles[issue_id] = item.get("title") or "(untitled)"
+            elif item.get("status") == store.DONE:
+                wrong.append(f"item {ref} is already done")
+            else:    # not on the board, or taken back from the agents: the tracker knows whether it is an open issue
+                try:
+                    issue = self.factory_issue(project_id, issue_id)
+                except KeyError:
+                    wrong.append(f"there is no issue {ref} in this project")
+                    continue
+                except Exception as exc:  # noqa: BLE001 - nothing is known about it, so it is not shown as a dependency
+                    wrong.append(f"issue {ref} could not be read from the tracker ({str(exc)[:200] or type(exc).__name__})")
+                    continue
+                if issue.get("pull_request"):
+                    wrong.append(f"{ref} is a pull request, not an issue")
+                elif not issue.get("open"):
+                    wrong.append(f"issue {ref} is closed")
+                else:
+                    titles[issue_id] = issue.get("title") or "(untitled)"
+        if wrong:
+            raise ValueError("Nothing was filed and the person was not asked: depends_on takes the ids of this project's open "
+                             f"issues, and {'; '.join(wrong)}. factory_items lists the items on the board. Call create_issue "
+                             "again with ids of open issues, or without depends_on if the issue waits for nothing.")
+        return titles
+
     def _tool_create_issue(self, chat, project, workspace, args, event) -> str:
         title, body = " ".join(str(args.get("title", "")).split()), str(args.get("body", "")).strip()
         if not title:
             raise ValueError("The issue needs a title.")
         prd = args.get("kind") == "prd"
+        wanted = args.get("depends_on") or []
+        if not isinstance(wanted, (list, tuple)):
+            raise ValueError('depends_on is a list of issue ids, for example ["12"]. Nothing was filed.')
+        deps = list(dict.fromkeys(d for d in (str(d).strip().lstrip("#").strip() for d in wanted) if d))
+        # Checked before the person is asked, so the card never shows a dependency that will not be set.
+        titles = self._assistant_open_issues(chat.project_id, deps) if deps else {}
+        # The dependencies come before the body: the card cuts its markdown, and they must stay in view.
+        waits_for = "".join(f"- {_ref(d)} {' '.join(titles[d].split())[:120]}\n" for d in deps)
+        markdown = f"**Waits for**\n\n{waits_for}\n{body}" if deps else body
+        starts = "starts once the issues it waits for are done" if deps else "starts right away"
         # Filing work spends money, so "run everything in this chat" doesn't cover it. The person also
         # chooses here whether agents start on it now or it only joins the backlog.
         how = self._assistant_approval(chat, event, {
-            "title": f"File this {'PRD' if prd else 'issue'}?", "heading": title, "markdown": body[:4000],
+            "title": f"File this {'PRD' if prd else 'issue'}?", "heading": title, "markdown": markdown[:4000],
             "ok": "File and hand to agents", "alt": "File to backlog only", "no": "Don't file",
-            "note": "Handed to agents, work on it starts right away. In the backlog it waits until you hand it over from the board."},
+            "note": f"Handed to agents, work on it {starts}. In the backlog it waits until you hand it over from the board."},
             always_ask=True)
         queue = how != "alt"
-        made = self.factory_create_issue(chat.project_id, title, body, prd, queue)
+        made = self.factory_create_issue(chat.project_id, title, body, prd, queue, depends_on=deps)
         link = f" {made['url']}" if made.get("url") else ""
+        linked = ", ".join(_ref(str(d)) for d in made.get("linked") or [])
+        missing = "; ".join(f"{_ref(str(u.get('id')))} ({u.get('reason') or 'the tracker gave no reason'})" for u in made.get("unlinked") or [])
+        waits = f" It is linked in the tracker to wait for {linked}." if linked else ""
+        if missing and queue:
+            return (f"Filed issue {made['item_id']}, but it was not handed to the agents, because it could not be linked in the "
+                    f"tracker to wait for {missing}.{link}{waits} No agent is working on it. Tell the person which link "
+                    "is missing and why. They can link the issues in the tracker and then hand this one over from the board's "
+                    "Backlog column.")
+        if missing:
+            return (f"Filed issue {made['item_id']} in the backlog only, as the person chose, so it was not handed to the agents. "
+                    f"It could not be linked in the tracker to wait for {missing}.{link}{waits} Tell the person which link is missing "
+                    "and why. They should link the issues in the tracker before they hand this one over from the "
+                    "board's Backlog column, or it will not wait.")
+        if queue and made.get("refused"):
+            return (f"Filed issue {made['item_id']} and linked it in the tracker to wait for {linked}, but it was not handed to the "
+                    f"agents: the tracker refused the label that hands it over ({made['refused']}).{link} No agent is working on "
+                    "it. The person can try to hand it over from the board's Backlog column.")
         if queue:
-            return f"Filed issue {made['item_id']} and queued it for the agents.{link}"
+            return (f"Filed issue {made['item_id']} and queued it for the agents.{link}"
+                    + (f"{waits} An agent starts it once everything it waits for is done." if linked else ""))
         return (f"Filed issue {made['item_id']} in the backlog only, as the person chose.{link} No agent is working on it; "
-                "they can hand it over from the board's Backlog column when they want it done.")
+                "they can hand it over from the board's Backlog column when they want it done." + waits)
 
     def _tool_tell_agent(self, chat, project, workspace, args, event) -> str:
         item_id = str(args.get("item_id") or chat.item_id or "")

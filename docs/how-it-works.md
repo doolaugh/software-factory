@@ -790,7 +790,12 @@ Things in it that aren't obvious:
   redacted. It can draft issues from a conversation. It never edits the factory's work. Three of its
   tools change what the factory does, each through the method the app's own buttons call and each
   only after the person confirms on a card in the chat ("run everything in this chat" does not cover
-  them): `tell_agent` (`factory_tell_agent`), `create_issue` (`factory_create_issue`) and
+  them): `tell_agent` (`factory_tell_agent`), `create_issue` (`factory_create_issue`; its
+  `depends_on` parameter takes the ids of the open issues the new one waits for, which are passed
+  on as `depends_on` and never written into the body. An id that is not an open issue of the
+  project is refused before the person is asked, the card lists the dependencies with their
+  titles above the body, and the tool's result says which links were set, or that the issue was
+  filed but not handed to the agents and which link failed) and
   `close_issue` (`factory_close_issue`: the item is taken back from the agents and its issue closed
   as not planned; the card names the issue and lets the person choose whether its pull request is
   closed too). `close_issue` is refused while an agent is working on the item, and when the number

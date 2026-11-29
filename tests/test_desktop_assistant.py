@@ -350,7 +350,13 @@ def test_the_chat_files_an_issue_only_after_confirmation(origin):
         [{"text": "Filed."}],
     ])
     filed = []
-    api.factory_create_issue = lambda pid, title, body, prd, queue: filed.append((pid, title, body, prd, queue)) or {"item_id": "9", "url": "https://github.com/acme/web/issues/9"}
+    linked = []
+
+    def create(pid, title, body, prd, queue, depends_on=None):
+        filed.append((pid, title, body, prd, queue))
+        linked.append(depends_on)
+        return {"item_id": "9", "url": "https://github.com/acme/web/issues/9"}
+    api.factory_create_issue = create
     api._assistant_chat("demo").allow_all = True               # "run everything" covers commands, not filing work
     api.assistant_send("demo", "add a pause button and sound")
 
@@ -374,10 +380,12 @@ def test_the_chat_files_an_issue_only_after_confirmation(origin):
     api.assistant_approve("demo", third["id"], "alt")
     finish(api)
     assert filed == [("demo", "Add a pause button", "Pause with P.", False, True), ("demo", "Add a high score table", "Top ten.", True, False)]
+    assert not any(linked) and "work on it starts right away" in first["ask"]["note"]      # no dependencies: nothing to wait for
     told = [m["content"][0]["toolResult"] for _, _, messages in api.sent[-1:] for m in messages
             if m["role"] == "user" and "toolResult" in m["content"][0]]
     ok, declined, backlog = told
-    assert "queued it for the agents" in ok["content"][0]["text"] and declined["status"] == "error"
+    assert ok["content"][0]["text"] == "Filed issue 9 and queued it for the agents. https://github.com/acme/web/issues/9"
+    assert declined["status"] == "error"
     assert "in the backlog only" in backlog["content"][0]["text"] and "No agent is working on it" in backlog["content"][0]["text"]
 
 
@@ -633,6 +641,118 @@ def test_a_pull_requests_number_is_refused_instead_of_closed_as_an_issue(origin)
     assert "Closed issue #1 (Tetris)" in said(meant)
     events = [e for e in api.assistant_poll("demo", 0)["events"] if e["type"] == "tool"]
     assert [e["state"] for e in events] == ["failed", "failed", "done"]
+
+
+class Linking(Closing):
+    """Closing's project, with an open item to wait for (2), a done one (3) and a cancelled one whose issue is open
+    in the tracker again (4). The tracker also has a closed issue (9). Filing is recorded, not done."""
+
+    def __init__(self, repo_url, script):
+        super().__init__(repo_url, script)
+        self.items.update({"2": {"item_id": "2", "title": "Add a pause button", "status": "READY"},
+                           "3": {"item_id": "3", "title": "Add sound", "status": "DONE"},
+                           "4": {"item_id": "4", "title": "Add  a\nhigh score table", "status": "CANCELLED"}})
+        self.filed, self.made = [], {}
+
+    def factory_issue(self, project_id, issue_id):
+        if issue_id == "4":
+            return {"title": self.items["4"]["title"], "body": "", "url": "", "labels": [], "open": True, "pull_request": False}
+        if issue_id == "9":
+            return {"title": "Old idea", "body": "", "url": "", "labels": [], "open": False, "pull_request": False}
+        if issue_id == "500":
+            raise RuntimeError("the tracker is down")
+        return super().factory_issue(project_id, issue_id)
+
+    def factory_create_issue(self, project_id, title, body, prd, queue, depends_on=None):
+        self.filed.append((project_id, title, body, prd, queue, depends_on))
+        return {"item_id": "20", "url": "https://github.com/acme/demo/issues/20", "queued": queue, "linked": list(depends_on or []),
+                "unlinked": [], "refused": "", **self.made}
+
+
+def test_the_chat_files_an_issue_with_its_dependencies_and_the_card_shows_them(origin):
+    api = Linking(origin, [[use("create_issue", title="Pause on blur", body="Pause when the window loses focus.", depends_on=["2"])],
+                           [use("create_issue", title="Show the scores", body="x" * 5000, depends_on=["#2", 8, "4", "2", " "])],
+                           [{"text": "Filed."}]])
+    seen = set()
+    api.assistant_send("demo", "pause on blur, once the pause button is in")
+
+    # The card names what the issue waits for, with titles, and nothing is filed while it waits.
+    ask = (card := next_card(api, seen))["ask"]
+    assert ask["heading"] == "Pause on blur" and ask["markdown"] == "**Waits for**\n\n- #2 Add a pause button\n\nPause when the window loses focus."
+    assert "starts once the issues it waits for are done" in ask["note"] and api.filed == []
+    api.assistant_approve("demo", card["id"], "once")
+    # A backlog issue and an issue taken back from the agents are open issues too. The dependencies come first, so the
+    # cut at 4000 characters takes the end of a long body and leaves them in view.
+    ask = (card := next_card(api, seen))["ask"]
+    assert ask["markdown"].startswith("**Waits for**\n\n- #2 Add a pause button\n- #8 Write a changelog\n- #4 Add a high score table\n\nxxx")
+    assert len(ask["markdown"]) == 4000
+    api.assistant_approve("demo", card["id"], "alt")
+    finish(api)
+
+    assert api.filed == [("demo", "Pause on blur", "Pause when the window loses focus.", False, True, ["2"]),
+                         ("demo", "Show the scores", "x" * 5000, False, False, ["2", "8", "4"])]      # the body is filed whole, without them
+    queued, backlog = results(api)
+    assert said(queued) == ("Filed issue 20 and queued it for the agents. https://github.com/acme/demo/issues/20 It is linked in the "
+                            "tracker to wait for #2. An agent starts it once everything it waits for is done.")
+    assert "in the backlog only" in said(backlog) and said(backlog).endswith("It is linked in the tracker to wait for #2, #8, #4.")
+
+
+def test_a_dependency_that_is_not_an_open_issue_is_refused_before_the_person_is_asked(origin):
+    api = Linking(origin, [[use("create_issue", title="Pause on blur", body="b", depends_on=["2", "99", "3", "9", "7", "500"])],
+                           [use("create_issue", title="Pause on blur", body="b", depends_on="2")],
+                           [{"text": "Which issue did you mean?"}]])
+    api.assistant_send("demo", "pause on blur, after the sound issue")
+    events = finish(api)       # it finishes on its own: no card waited for an answer
+
+    tools = [e for e in events if e["type"] == "tool"]
+    assert [e["state"] for e in tools] == ["failed", "failed"] and not any(e.get("ask") for e in tools) and api.filed == []
+    not_open, not_a_list = results(api)
+    assert not_open["status"] == "error" and said(not_open).startswith("Nothing was filed and the person was not asked")
+    for why in ("there is no issue #99 in this project", "item #3 is already done", "issue #9 is closed",
+                "#7 is a pull request, not an issue", "issue #500 could not be read from the tracker (the tracker is down)"):
+        assert why in said(not_open)
+    assert "#2 " not in said(not_open)                      # the open one is not complained about
+    assert not_a_list["status"] == "error" and "depends_on is a list of issue ids" in said(not_a_list)
+
+
+def test_the_chat_says_when_a_dependency_link_could_not_be_set_and_the_issue_was_not_handed_over(origin):
+    api = Linking(origin, [[use("create_issue", title="Pause on blur", body="b", depends_on=["2", "5"])],
+                           [use("create_issue", title="Pause on blur", body="b", depends_on=["2", "5"])],
+                           [use("create_issue", title="Pause on blur", body="b", depends_on=["2"])],
+                           [{"text": "It is filed, but not linked."}]])
+    seen = set()
+    api.assistant_send("demo", "pause on blur, after the pause button and the sound fix")
+
+    api.made = {"queued": False, "linked": ["2"], "unlinked": [{"id": "5", "reason": "the token may not set dependencies"}]}
+    api.assistant_approve("demo", next_card(api, seen)["id"], "once")
+    api.assistant_approve("demo", next_card(api, seen)["id"], "alt")
+    card = next_card(api, seen)
+    api.made = {"queued": False, "refused": "HTTPError: 403 Forbidden"}
+    api.assistant_approve("demo", card["id"], "once")
+    finish(api)
+
+    unlinked, backlog, unlabelled = results(api)
+    assert said(unlinked).startswith("Filed issue 20, but it was not handed to the agents, because it could not be linked in the "
+                                     "tracker to wait for #5 (the token may not set dependencies).")
+    assert "It is linked in the tracker to wait for #2." in said(unlinked) and "queued" not in said(unlinked)
+    assert said(backlog).startswith("Filed issue 20 in the backlog only, as the person chose, so it was not handed to the agents. "
+                                    "It could not be linked in the tracker to wait for #5 (the token may not set dependencies).")
+    # Every link set, but the tracker would not take the label that hands the issue over: it is not queued either.
+    assert said(unlabelled).startswith("Filed issue 20 and linked it in the tracker to wait for #2, but it was not handed to the agents")
+    assert "HTTPError: 403 Forbidden" in said(unlabelled) and "queued" not in said(unlabelled)
+
+
+def test_the_model_is_told_that_dependencies_are_a_field_and_not_body_text(origin):
+    spec = next(t["toolSpec"] for t in assistant_api.TOOLS if t["toolSpec"]["name"] == "create_issue")
+    schema = spec["inputSchema"]["json"]
+    assert schema["properties"]["depends_on"]["type"] == "array" and schema["required"] == ["title", "body"]
+    assert "depends_on" in spec["description"] and "not in the body" in spec["description"]
+    api = Api(origin, [[{"text": "Hello."}]])
+    api.assistant_send("demo", "hi")
+    finish(api)
+    system = api.sent[0][1]
+    assert "give their ids in depends_on" in system and "Never write a dependency into the body" in system
+    assert "is a field, depends_on, and not part of the body" in system
 
 
 class SlowBedrock:
