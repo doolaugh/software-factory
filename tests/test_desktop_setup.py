@@ -280,3 +280,192 @@ def test_waiting_for_the_runtime_ends_on_ready_failure_or_timeout(capsys):
     assert not ok and "UPDATE_FAILED: the image could not be pulled" in message
     ok, message = run(Client({"status": "UPDATING"}), timeout=20)
     assert not ok and "still UPDATING after 20 seconds" in message
+
+
+# ---- a deploy outlives the app ----------------------------------------------------------------
+
+ARN_LINE = 'echo "agentRuntimeArn: arn:aws:bedrock-agentcore:us-east-2:123456789012:runtime/cloudagent-new"\n'
+
+
+def _script(tmp_path, monkeypatch, body):
+    script = tmp_path / "deploy" / "deploy.sh"
+    script.parent.mkdir(exist_ok=True)
+    script.write_text(body)
+    monkeypatch.setenv("CLOUDAGENT_DEPLOY_SCRIPT", str(script))
+
+
+def _held(tmp_path, then=""):
+    """A deploy that gets as far as building the image and waits there for tmp_path/go (20 seconds at most)."""
+    return ('echo "==> Account: 1   Region: $AWS_REGION"\necho "==> Building and pushing ARM64 image"\n'
+            f'for i in $(seq 200); do [ -e "{tmp_path}/go" ] && break; sleep 0.1; done\n' + then)
+
+
+def _until(what, message):
+    for _ in range(200):
+        if what():
+            return
+        time.sleep(0.05)
+    raise AssertionError(message)
+
+
+def _reopened(monkeypatch):
+    """The app after quitting and opening again: nothing in memory, the same state directory."""
+    monkeypatch.setattr(SetupApi, "_setup_run", None)
+    return Api()
+
+
+def _state(tmp_path):
+    return json.loads((tmp_path / "deploy.json").read_text())
+
+
+def test_a_deploy_still_running_is_picked_up_by_the_next_app_session(api, tmp_path, monkeypatch):
+    api.setup_use_account("", "us-east-2")
+    _script(tmp_path, monkeypatch, _held(tmp_path, 'echo "==> Creating/updating AgentCore Runtime"\n' + ARN_LINE + 'echo "==> Factory ready"\n'))
+    api.setup_deploy({})
+    _until(lambda: api.setup_deploy_status()["stage"] == "image", "the deploy never got to the image")
+    state = _state(tmp_path)
+    assert state["pid"] == SetupApi._setup_run["proc"].pid and state["region"] == "us-east-2" and state["account"] == "123456789012"
+    assert state["log"] == str(tmp_path / "deploy.log") and abs(state["started"] - time.time()) < 60
+
+    again = _reopened(monkeypatch)
+    status = again.setup_state()["deploy"]
+    assert status["started"] and status["running"] and status["stage"] == "image" and not status["unseen"]
+    assert status["lines"] == ["==> Account: 1   Region: us-east-2", "==> Building and pushing ARM64 image"]
+    assert (status["account"], status["region"]) == ("123456789012", "us-east-2")
+    with pytest.raises(RuntimeError, match="already running"):
+        again.setup_deploy({})
+    with pytest.raises(RuntimeError, match="already running"):          # nor from a session that hasn't looked yet
+        _reopened(monkeypatch).setup_deploy({})
+
+    again = _reopened(monkeypatch)
+    (tmp_path / "go").touch()
+    status = _wait(again)
+    assert status["ok"] and status["stage"] == "ready" and status["unseen"] and status["total_lines"] == 5
+    assert again._config()["arn"].endswith("cloudagent-new")
+
+
+def test_a_deploy_that_ended_while_the_app_was_closed_is_reported_once(api, tmp_path, monkeypatch):
+    api.setup_use_account("", "us-east-2")
+    _script(tmp_path, monkeypatch, 'echo "==> Creating/updating AgentCore Runtime"\n' + ARN_LINE + 'echo "==> Factory ready"\n')
+    api.setup_deploy({})
+    monkeypatch.setattr(SetupApi, "_setup_run", None)                    # the app quits before the deploy ends
+    _until((tmp_path / "deploy.exit").exists, "the deploy never ended")
+    assert api._config()["arn"] == ""                                    # nobody was there to save it
+
+    again = _reopened(monkeypatch)
+    status = again.setup_deploy_status()                                 # already settled: nothing to wait for
+    assert status["started"] and not status["running"] and status["ok"] and status["unseen"]
+    assert status["stage"] == "ready" and status["runtime_arn"].endswith("cloudagent-new") and "==> Factory ready" in status["lines"]
+    assert again._config()["arn"].endswith("cloudagent-new")
+
+    # Until setup has shown it, every session reports it; what a success saves is saved only the first time.
+    again._save_config(arn="")
+    later = _reopened(monkeypatch)
+    assert later.setup_state()["deploy"]["unseen"] and later._config()["arn"] == ""
+    later.setup_deploy_seen()
+    assert later.setup_deploy_status()["unseen"] is False
+    assert _reopened(monkeypatch).setup_deploy_status()["started"] is False
+
+
+def test_a_deploy_that_failed_while_the_app_was_closed_says_where_and_why(api, tmp_path, monkeypatch):
+    api.setup_use_account("", "us-west-2")
+    _script(tmp_path, monkeypatch, 'echo "==> Ensuring IAM execution role"\necho "An error occurred (AccessDenied) when calling CreateRole" >&2\nexit 254\n')
+    api.setup_deploy({})
+    monkeypatch.setattr(SetupApi, "_setup_run", None)
+    _until((tmp_path / "deploy.exit").exists, "the deploy never ended")
+    assert (tmp_path / "deploy.exit").read_text().strip() == "254"
+
+    status = _reopened(monkeypatch).setup_deploy_status()
+    assert status["ok"] is False and not status["running"] and status["unseen"] and status["stage"] == "role"
+    assert "IAM role" in status["error"] and "AccessDenied" in status["error"]
+    assert status["lines"] == ["==> Ensuring IAM execution role", "An error occurred (AccessDenied) when calling CreateRole"]
+    assert api._config()["arn"] == ""
+
+
+def test_cancel_stops_a_deploy_from_an_earlier_session(api, tmp_path, monkeypatch):
+    api.setup_use_account("", "us-west-2")
+    _script(tmp_path, monkeypatch, _held(tmp_path, 'echo "==> Factory ready"\n'))
+    api.setup_deploy({})
+    _until(lambda: api.setup_deploy_status()["stage"] == "image", "the deploy never got to the image")
+    pid = _state(tmp_path)["pid"]
+
+    again = _reopened(monkeypatch)
+    again.setup_cancel_deploy()
+    status = _wait(again)
+    assert status["ok"] is False and "cancelled" in status["error"] and status["stage"] == "image"
+    assert not setup_api._is_deploy(pid, _state(tmp_path)["name"])      # the script is gone
+    assert "==> Factory ready" not in status["lines"]
+    # The session after that one is told the same, not that the deploy failed on its own.
+    assert "cancelled" in _reopened(monkeypatch).setup_deploy_status()["error"]
+
+
+def test_a_process_that_is_not_the_deploy_is_never_signalled(api, tmp_path, monkeypatch):
+    import subprocess
+    api.setup_use_account("", "us-west-2")
+    signalled = []
+    monkeypatch.setattr(setup_api.os, "killpg", lambda *args: signalled.append(args))
+
+    # The id on record now belongs to something else: the deploy is over, and that process is left alone.
+    other = subprocess.Popen(["sleep", "30"])
+    try:
+        (tmp_path / "deploy.log").write_text("==> Building and pushing ARM64 image\n")
+        (tmp_path / "deploy.json").write_text(json.dumps({"pid": other.pid, "name": "cloudagent-deploy-0123", "started": time.time() - 60,
+                                                          "region": "us-west-2", "account": "123456789012", "log": str(tmp_path / "deploy.log")}))
+        assert not setup_api._is_deploy(other.pid, "cloudagent-deploy-0123") and not setup_api._is_deploy(other.pid, "")
+        again = _reopened(monkeypatch)
+        status = again.setup_deploy_status()
+        assert status["started"] and not status["running"] and status["ok"] is False
+        again.setup_cancel_deploy()
+        assert signalled == [] and other.poll() is None
+    finally:
+        other.kill()
+        other.wait()
+
+    # And when the deploy's own process goes away between two looks, its id isn't signalled either.
+    _script(tmp_path, monkeypatch, _held(tmp_path))
+    again.setup_deploy({})
+    again = _reopened(monkeypatch)
+    assert again.setup_deploy_status()["running"]
+    monkeypatch.setattr(setup_api, "_is_deploy", lambda pid, name: False)
+    again.setup_cancel_deploy()
+    assert signalled == []
+    (tmp_path / "go").touch()
+    _until((tmp_path / "deploy.exit").exists, "the deploy never ended")
+
+
+def test_a_deploy_that_ended_without_an_exit_code_was_interrupted_and_can_be_started_again(api, tmp_path, monkeypatch):
+    import signal
+    api.setup_use_account("", "us-east-2")
+    _script(tmp_path, monkeypatch, _held(tmp_path))
+    api.setup_deploy({})
+    _until(lambda: api.setup_deploy_status()["stage"] == "image", "the deploy never got to the image")
+    proc = SetupApi._setup_run["proc"]
+    monkeypatch.setattr(SetupApi, "_setup_run", None)
+    os.killpg(proc.pid, signal.SIGKILL)                                  # as a restart does: no chance to record anything
+    proc.wait()
+    assert not (tmp_path / "deploy.exit").exists()
+
+    again = _reopened(monkeypatch)
+    status = again.setup_deploy_status()
+    assert status["ok"] is False and not status["running"] and status["unseen"] and status["stage"] == "image"
+    assert "interrupted while building and uploading the agent image" in status["error"]
+    assert status["lines"][-1] == "==> Building and pushing ARM64 image"
+
+    _script(tmp_path, monkeypatch, 'echo "==> Creating/updating AgentCore Runtime"\n' + ARN_LINE + 'echo "==> Factory ready"\n')
+    again.setup_deploy({})
+    status = _wait(again)
+    assert status["ok"] and status["lines"][0] == "==> Creating/updating AgentCore Runtime"   # a new log, not the old one's tail
+    assert again._config()["arn"].endswith("cloudagent-new")
+
+
+def test_the_log_is_followed_line_by_line_and_capped(api, tmp_path, monkeypatch):
+    api.setup_use_account("", "us-west-2")
+    monkeypatch.setattr(setup_api, "MAX_LOG_LINES", 50)
+    _script(tmp_path, monkeypatch, 'echo "==> Account: 1"\nfor i in $(seq 120); do echo "line $i"; done\n'
+                                   'printf "step 1\\rstep 2\\r\\nno newline at the end"\nexit 3\n')
+    api.setup_deploy({})
+    status = _wait(api)
+    assert status["total_lines"] == 124 and len(status["lines"]) == 50
+    assert status["lines"][-4:] == ["line 120", "step 1", "step 2", "no newline at the end"]
+    assert api.setup_deploy_status(since=122)["lines"] == ["step 2", "no newline at the end"]
+    assert status["stage"] == "account" and "no newline at the end" in status["error"]

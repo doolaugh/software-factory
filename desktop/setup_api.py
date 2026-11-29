@@ -705,7 +705,7 @@ class SetupApi:
                 "log": Path(state.get("log") or log_file), "exit": exit_file,
                 "cancelled": bool(state.get("cancelled")), "settled": bool(state.get("settled")), "seen": bool(state.get("seen")),
                 "running": True, "ok": None, "error": None, "lines": [], "stage": "account", "finished": None,
-                "runtime_arn": None, "dropped": 0}
+                "runtime_arn": None, "dropped": 0, "reader": None, "partial": b""}
 
     def _setup_record(self, run: dict) -> None:
         """Write the deploy's state file: what a later app session needs to pick this deploy up."""
@@ -742,6 +742,7 @@ class SetupApi:
                 return None
             SetupApi._setup_run = run
             if running:
+                self._setup_read(run)       # where it has got to, before anyone is told it is running
                 threading.Thread(target=self._setup_follow, args=(run,), daemon=True).start()
             else:
                 self._setup_follow(run)     # nothing to wait for: read the log and settle it
@@ -756,12 +757,7 @@ class SetupApi:
 
     def _setup_follow(self, run: dict) -> None:
         """Read the deploy's log as it grows until its process has ended, then settle how it went."""
-        try:
-            log = open(run["log"], "rb")
-        except OSError as exc:
-            log = None
-            self._setup_line(run, f"(couldn't read the deploy's log: {exc})")
-        pending, asked = b"", 0.0
+        asked = 0.0
         try:
             while True:
                 if SetupApi._setup_run is not run:
@@ -771,21 +767,31 @@ class SetupApi:
                 # looking it up, which costs more, so once a second.
                 if not ended and (run["proc"] or time.monotonic() - asked >= 1):
                     ended, asked = not self._setup_alive(run), time.monotonic()
-                # Read after asking, so everything written before the end is read.
-                chunk = log.read() if log else b""
-                *lines, pending = _LINE_END.split(pending + chunk)
-                for line in lines:
-                    self._setup_line(run, line.decode(errors="replace"))
+                grew = self._setup_read(run)        # after asking, so everything written before the end is read
                 if ended:
                     break
-                if not chunk:
+                if not grew:
                     time.sleep(0.1)
         finally:
-            if log:
-                log.close()
-        if pending.rstrip(b"\r"):
-            self._setup_line(run, pending.rstrip(b"\r").decode(errors="replace"))
+            if run["reader"]:
+                run["reader"].close()
+        last = run["partial"].rstrip(b"\r")         # a last line with no newline after it
+        if last:
+            self._setup_line(run, last.decode(errors="replace"))
         self._setup_finish(run)
+
+    def _setup_read(self, run: dict) -> bool:
+        """Take in the lines the log has gained since it was last read; whether there was anything."""
+        try:
+            if not run["reader"]:
+                run["reader"] = open(run["log"], "rb")
+            chunk = run["reader"].read()
+        except OSError:
+            return False
+        *lines, run["partial"] = _LINE_END.split(run["partial"] + chunk)
+        for line in lines:
+            self._setup_line(run, line.decode(errors="replace"))
+        return bool(chunk)
 
     @staticmethod
     def _setup_line(run: dict, line: str) -> None:
