@@ -376,8 +376,9 @@ def test_plan_validation_and_issue_creation(project, tracker):
     final = saves[-1]
     assert len(tracker.issues) == 3 and set(final) == {"db", "api"}
     api = tracker.issues[final["api"]]
-    assert f"Depends on #{final['db']}" in api.body and "Part of #50" in api.body and api.labels == [board.PROPOSED]
-    # The dependency is a link in the tracker, set before the label that leads to the agents goes on.
+    assert api.body.endswith("\nPart of #50") and api.labels == [board.PROPOSED]
+    # The dependency is a link in the tracker and no line of the description, set before the label that leads to the agents goes on.
+    assert 'depends on' not in api.body.lower()
     assert tracker.links[final["api"]] == [final["db"]]
     assert tracker.log == [("create", final["db"]), ("create", final["api"]), ("link", final["api"], final["db"]),
                            ("label", final["api"], board.PROPOSED)]

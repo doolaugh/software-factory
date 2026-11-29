@@ -703,17 +703,18 @@ def _file_follow_up(run: Run, follow_up: dict, tracker, pr_url: str = "") -> str
     it over, the trigger label or `board.PROPOSED`.
 
     It is filed through `filing.file_issue`: created without that label, linked in the tracker
-    to wait for this issue, and labelled last. If the link cannot be set the issue stays filed
-    without the label, so nothing starts it early, and the item's history says which link is
-    missing and why. Returns its reference whenever the issue exists, for the pull request
-    text, or '' when it couldn't be filed: the work that did get done is published either way."""
+    to wait for this issue, and labelled last. That link is the dependency: the description
+    ends after the 'Follow-up to ...' paragraph and has no line for it. If the link cannot be
+    set the issue stays filed without the label, so nothing starts it early, and the item's
+    history says which link is missing and why. Returns its reference whenever the issue
+    exists, for the pull request text, or '' when it couldn't be filed: the work that did get
+    done is published either way."""
     project = run.project
     hand_over = project_setting(project, "trigger_label") if run.setting("auto_approve_plans") else board.PROPOSED
     labels = [project_setting(project, "prd_label")] if follow_up["kind"] == "prd" else []
     this = tracker.ref(run.item_id)
     body = (f"{follow_up['description']}\n\n---\nFollow-up to {this}: the agent working that issue ran low on "
-            f"its token budget, landed the part that works{' in ' + pr_url if pr_url else ''}, and left this.\n\n"
-            f"Depends on {this}")
+            f"its token budget, landed the part that works{' in ' + pr_url if pr_url else ''}, and left this.")
     run.keep("follow-up.md", f"# {follow_up['title']}\n\n{body}")
     try:
         filed = filing.file_issue(tracker, follow_up["title"], body, labels, hand_over=hand_over, deps=[run.item_id])

@@ -466,15 +466,14 @@ is told before the budget is gone, while there is still enough left to land some
 - **Filing it** (`_file_follow_up`, once the pull request is open or the branch is waiting at the
   review gate). The new issue is linked to this issue in the tracker as waiting for it, so it
   starts only after this pull request merges and its agent sees the landed work. That link is what
-  holds it: its description still ends with a line naming this issue, which nothing reads. It is
-  filed through `filing.file_issue`, in an order that
-  cannot start it early: created without the label that hands it to the agents (a PRD follow-up
-  with the `prd` label), then linked, then labelled. That label is the trigger label with
-  `auto_approve_plans`, and it starts by itself; otherwise `factory:proposed`, and it waits in
-  the backlog. If the link cannot be set (the tracker has no dependency links, or the
-  credentials may not set them), the issue stays filed without that label and no agent picks it
-  up: the item's history names the issue it should wait for and the reason
-  (`follow_up_unlinked`), and a person links and labels it. The pull request names the
+  holds it; its description ends with the paragraph saying which issue it follows up. It is filed
+  through `filing.file_issue`, in an order that cannot start it early: created without the label
+  that hands it to the agents (a PRD follow-up with the `prd` label), then linked, then labelled.
+  That label is the trigger label with `auto_approve_plans`, and it starts by itself; otherwise
+  `factory:proposed`, and it waits in the backlog. If the link cannot be set (the tracker has no
+  dependency links, or the credentials may not set them), the issue stays filed without that
+  label and no agent picks it up: the item's history names the issue it should wait for and the
+  reason (`follow_up_unlinked`), and a person links and labels it. The pull request names the
   follow-up either way. If the tracker refuses to create the issue, the run still publishes:
   the text is in the pull request and in the `follow-up.md` artifact.
 - **If nothing can be landed**, the run fails at the budget as before, files nothing, and its
@@ -661,9 +660,9 @@ An issue with the PRD label is planned, not coded.
      on the PRD item as `plan_unlinked` (issue id -> reason), and the comment on the PRD lists it.
      Releasing the plan skips it (step 4): a person links it in the tracker and adds the trigger
      label there.
-   - **The description still carries its dependency line** (`planner.task_body`), which nothing
-     reads: the links are what hold a sub-task until the ones before it merge. `Part of #N` and
-     the sub-issue link to the PRD (`parent_id`) stay.
+   - **The description** (`planner.task_body`) is the task's text, its acceptance criteria and
+     likely files, and ends with `Part of #N` and the size. The links are what hold a sub-task
+     until the ones before it merge; the PRD is also its parent in the tracker (`parent_id`).
 3. The plan and the issues created so far are saved on the item as it goes, so a retry after a
    crash reuses them and doesn't create duplicates. An issue is saved only after it has been
    linked and labelled, together with `plan_unlinked`, so a retry never passes over one that was

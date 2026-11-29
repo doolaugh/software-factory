@@ -13,9 +13,9 @@ could not be set stays filed with neither label; `create_issues` returns it
 with the reason, and the caller records it so that releasing the plan leaves
 it alone until a person has linked and labelled it in the tracker.
 
-Until the sync reads those links, each description still carries its
-dependency line (`task_body`): that line is what the dispatcher holds a task
-by today. `Part of` the PRD, and the sub-issue link to it, stay.
+Dependencies are those tracker links and nothing else: the sync reads them
+from the tracker, so a description (`task_body`) carries no line for them. It
+ends with `Part of` the PRD, which is also the issue's parent in the tracker.
 
 A task:
     {"key": "api", "title": "...", "description": "...",
@@ -95,14 +95,12 @@ def ordered(tasks: list[dict]) -> list[dict] | None:
     return result if all(visit(t["key"]) for t in tasks) else None
 
 
-def task_body(task: dict, prd_ref: str, dep_refs: list[str]) -> str:
+def task_body(task: dict, prd_ref: str) -> str:
     parts = [task["description"].strip(), "", "### Acceptance criteria"]
     parts += [f"- [ ] {c.strip()}" for c in task["acceptance_criteria"]]
     if task.get("files"):
         parts += ["", "### Likely files"] + [f"- `{f}`" for f in task["files"]]
     parts.append("")
-    if dep_refs:
-        parts.append("Depends on " + ", ".join(dep_refs))
     parts.append(f"Part of {prd_ref}" + (f" · size {task['size']}" if task.get("size") else ""))
     return "\n".join(parts)
 
@@ -125,8 +123,8 @@ def create_issues(project: dict, prd_id: str, tasks: list[dict], tracker, create
         if task["key"] in created:
             continue
         deps = [created[d] for d in task.get("depends_on") or []]
-        body = task_body(task, tracker.ref(prd_id), [tracker.ref(d) for d in deps])
-        filed = filing.file_issue(tracker, task["title"].strip(), body, [], hand_over=hand_over, deps=deps, parent_id=prd_id)
+        filed = filing.file_issue(tracker, task["title"].strip(), task_body(task, tracker.ref(prd_id)), [], hand_over=hand_over,
+                                  deps=deps, parent_id=prd_id)
         created[task["key"]] = filed.issue.id
         if not filed.handed_over:
             held.append(filed)

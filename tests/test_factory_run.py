@@ -201,9 +201,9 @@ def test_a_prd_is_planned_into_dependent_sub_issues(sandbox):
     assert item["status"] == store.PLANNED and item["plan"] == plan and "lock_owner" not in item
     created = item["plan_issues"]
     docs = sandbox.tracker.issues[created["docs"]]
-    assert docs.title == "Document subtract()" and f"Depends on #{created['impl']}" in docs.body and "Part of #9" in docs.body
-    assert docs.labels == [board.PROPOSED]
-    # The dependency is a link in the tracker, set before the label that leads to the agents.
+    assert docs.title == "Document subtract()" and docs.body.endswith("Part of #9") and docs.labels == [board.PROPOSED]
+    # The dependency is a link in the tracker and no line of the description, set before the label that leads to the agents.
+    assert 'depends on' not in docs.body.lower()
     assert sandbox.tracker.links == {created["docs"]: [created["impl"]]}
     assert [entry for entry in sandbox.tracker.log if entry[1] == created["docs"]] == [
         ("create", created["docs"]), ("link", created["docs"], created["impl"]), ("label", created["docs"], board.PROPOSED)]
@@ -811,8 +811,10 @@ def test_an_agent_low_on_budget_lands_what_works_and_hands_on_the_rest(sandbox):
     # ...and the rest is an issue that waits for this one, to be planned, and for a person since plans aren't auto-approved.
     follow_up = sandbox.tracker.issues["101"]
     assert follow_up.title == "Make add() accept any number of arguments" and follow_up.labels == ["prd", board.PROPOSED]
-    assert "Follow-up to #1" in follow_up.body and follow_up.body.rstrip().endswith("Depends on #1")
-    # It waits through a link in the tracker, set before the label that hands it over went on.
+    assert follow_up.body.endswith("\n\n---\nFollow-up to #1: the agent working that issue ran low on its token budget, landed "
+                                   "the part that works in https://github.com/acme/demo/pull/7, and left this.")
+    # It waits through a link in the tracker and no line of the description, set before the label that hands it over went on.
+    assert 'depends on' not in follow_up.body.lower()
     assert sandbox.tracker.links["101"] == ["1"]
     assert follow_up_log(sandbox) == [("create", "101"), ("link", "101", "1"), ("label", "101", board.PROPOSED)]
     assert any("The rest is #101" in text for _, text in sandbox.tracker.comments)
@@ -830,6 +832,9 @@ def test_a_follow_up_starts_by_itself_when_plans_do_and_a_run_with_budget_is_nev
     run.save = lambda **attrs: None
     ref = factory_run._file_follow_up(run, {"title": "The rest", "description": "what is left", "kind": "task"}, sandbox.tracker)
     assert ref == "#101" and sandbox.tracker.issues["101"].labels == ["factory"]
+    body = sandbox.tracker.issues["101"].body          # ends with where it came from; the run's follow-up.md has the same text
+    assert body == ("what is left\n\n---\nFollow-up to #1: the agent working that issue ran low on its token budget, landed "
+                    "the part that works, and left this.") and run.artifacts["follow-up.md"] == f"# The rest\n\n{body}"
     assert follow_up_log(sandbox) == [("create", "101"), ("link", "101", "1"), ("label", "101", "factory")]
     said = [e["message"] for e in store.list_events("demo", "1") if e["kind"] == "follow_up"]
     assert len(said) == 1 and "#101 (a task), linked in the tracker to wait for #1; it starts once this is merged" in said[0]
