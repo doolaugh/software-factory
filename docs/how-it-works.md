@@ -1429,7 +1429,8 @@ Things in it that aren't obvious:
   place, and `Chat.save` holds `Chat.lock` while it writes: a call in between does not load the old
   file as the current conversation, and a save is either complete before the archiving or not made.
   The next call for that chat finds no file and starts an empty conversation with a new `id`. An
-  archived conversation is never read into `Chat.messages`, so the model is not sent it.
+  archived conversation is not read into `Chat.messages`, so the model is not sent it, until the
+  person reopens it and it is the current conversation again (`assistant_history_open`, below).
 - **The Assistant's token count.** Each stream's `metadata.usage` is added to the chat's `usage`
   (`Chat.count`), with the fields the factory's counts have: `input_tokens` is all input,
   `cache_read_tokens` and `cache_write_tokens` are the part of it read from and written to the
@@ -1445,9 +1446,9 @@ Things in it that aren't obvious:
   saves it here (`_assistant_archive`, above; `_assistant_history()` is the store, a
   `LocalHistory` on the chat's state directory, one instance for as long as that directory is the
   same so that its summaries are kept). An item's conversation goes under that item, the
-  project's under `project`. The app has no History view yet and nothing reopens a conversation;
-  the calls that view will make to list, search, rename and delete them are there
-  (`assistant_history` and the four beside it, at the end of this bullet). The store keeps
+  project's under `project`. The app has no History view yet; the calls that view will make to
+  list, search, rename and delete them and to reopen one are there
+  (`assistant_history` and the five beside it, at the end of this bullet). The store keeps
   conversations that are over as files on the person's machine, one conversation per file, beside
   the chat's own files in `~/.cloudagent/assistant/`:
 
@@ -1501,10 +1502,12 @@ Things in it that aren't obvious:
   lock of the chat (`Chat.lock`, `_assistant_lock`) and does not import `assistant_api`. It uses
   the standard library only: nothing is stored in S3 or sent anywhere.
 
-  The page reaches the store through five methods of `AssistantApi` (the section `history` of
+  The page reaches the store through six methods of `AssistantApi` (the section `history` of
   `desktop/assistant_api.py`). Each takes the project and, last, `item_id` (`""` for the project's
   chat), and works on the archived conversations of that one chat: the project's list never holds
-  an item's conversations, and an item's never another item's.
+  an item's conversations, and an item's never another item's. The first five work on the history
+  alone; the sixth, `assistant_history_open`, makes an archived conversation the current one
+  again and is described after them.
 
   | Method | What it does |
   | --- | --- |
@@ -1513,15 +1516,61 @@ Things in it that aren't obvious:
   | `assistant_history_rename(project_id, conversation_id, title, item_id="")` | Sets the title and returns the conversation's summary. Whitespace in the title is collapsed and trimmed, and it must then be 1 to 120 characters: `ValueError("Give the conversation a title.")` otherwise. The record is loaded, given the title and saved, without `images`, so the screenshots stay where they are, and `active_at` is not changed, so the conversation keeps its place in the list |
   | `assistant_history_delete(project_id, conversation_id, item_id="")` | Removes the conversation's file and its `.images` folder. Returns nothing |
   | `assistant_history_clear(project_id, item_id="")` | Deletes every archived conversation of that chat and returns `{"deleted": n}`. From the project's chat that is the project chat's history only; an item's history is cleared from that item's chat |
+  | `assistant_history_open(project_id, conversation_id, item_id="")` | Makes the archived conversation the chat's current one, after archiving the one that was current, and returns what `assistant_open` returns for it. Refused with a `RuntimeError` while the chat is answering or waiting for an approval ("Reopening", below) |
 
   A project or item id that does not match the patterns of `_assistant_chat` (the same check,
   `_assistant_ids`) or a conversation id that is not `[0-9a-f]{32}` is a `ValueError` before any
   file is looked at. Renaming or deleting a conversation that is not in that chat's history (one
   already deleted, or one of another chat) is
-  `ValueError("That conversation is no longer in the history.")`. None of the five touches the
+  `ValueError("That conversation is no longer in the history.")`. None of the first five touches the
   current conversation, makes a `Chat` or takes `Chat.lock` or `_assistant_lock`, so the history
   is listed and searched while the chat is answering ("What waits for what", below). They ask
-  nothing: confirming a delete or a clear is the UI's job. Tested in
+  nothing: confirming a delete or a clear is the UI's job.
+
+  **Reopening.** `assistant_history_open(project_id, conversation_id, item_id="")` makes an
+  archived conversation the chat's current one, so that it is shown in full and the next message
+  continues it, and returns what `assistant_open(project_id, item_id)` returns for it. It is a
+  swap, in this order:
+
+  1. The ids are checked as above, and then the current chat (`_assistant_chat`). While it is
+     busy the call is refused and nothing is changed, on disk or in memory: with an approval
+     waiting (`chat.waiting`),
+     `RuntimeError("A command is waiting for your approval. Answer it first, then open the other conversation.")`,
+     and otherwise while it is answering (`chat.running`),
+     `RuntimeError("The assistant is still answering. Stop it or wait, then open the other conversation.")`.
+     An approval only ever waits inside an answer, so it is looked at first and is the reason
+     given. "New chat" stops a running answer; switching does not.
+  2. The conversation must be in this chat's history (the store's `load`):
+     `ValueError("That conversation is no longer in the history.")` otherwise, with the current
+     conversation left as it is. One archived from another item's chat or from the project's is
+     not found here, and neither is the current conversation's own id.
+  3. The current conversation is archived by `_assistant_archive(chat)`, under the rules of "New
+     chat": its background commands are stopped, and it is saved to the history with its
+     screenshots, or deleted if the person wrote nothing in it.
+  4. The requested one takes its place:
+     `history.load(project_id, item_id, conversation_id, images_to=<the chat's .images folder>)`
+     returns the record and moves its screenshots, the record is written to the current
+     conversation's path (`<project>.json`, or `<project>/items/<item>.json`) through a temporary
+     file that then replaces it, and `history.delete` removes it from the history. The record is
+     taken out of the history only once it is in its new place, so a failure part-way leaves it
+     in the history.
+  5. `assistant_open` builds a fresh `Chat` from that file. Its `messages` are the ones the
+     conversation was archived with, and they are what `Chat.outgoing` sends with the next
+     message, so the model carries on where it stopped and is sent nothing of the conversation
+     that was put away. `assistant_image` serves its screenshots from the folder that was moved,
+     and "run everything in this chat" (`allow_all`) is off again, as in any new `Chat`.
+
+  A conversation is in one place at a time. While it is current it is not in the history: it is
+  not listed or found by search, and it cannot be renamed, deleted or cleared from there, or
+  expire. It keeps its `id`, `title` and `created_at` (a title given by a rename included), so
+  when it is next archived it is back in the list under the same id, with the `active_at` of its
+  newest message. Nothing is copied, so there are never two versions of it to keep in step.
+  `_assistant_archive` lets go of `_assistant_lock` when it is done, so a call in between (the
+  page's poll) can start an empty conversation for the chat before the other one is in place.
+  Step 4 therefore holds `_assistant_lock` and looks first: a `Chat` made since is archived as in
+  step 3 (an empty one is simply dropped) and step 4 is tried again, so the next `Chat` made is
+  the one that reads the reopened file. A conversation that was never archived is not touched by
+  any of this, and what the model is sent for it is as it was. Tested in
   `tests/test_desktop_assistant_history.py`.
 - **History retention.** Archived conversations are kept until the person deletes them, unless
   `assistant_history_days` is set in `~/.cloudagent/config.json` (the file that holds
@@ -1645,7 +1694,11 @@ seconds while a button's action is still running. `FactoryApi` has two locks for
   clearing (`assistant_history_rename`, `assistant_history_delete`, `assistant_history_clear`)
   take neither as well. The store (`LocalHistory`) has a short lock of its own for its cache of
   summaries and for the moment a file is written or removed, never held while a conversation is
-  read or parsed.
+  read or parsed. Reopening a conversation (`assistant_history_open`) is the exception, because it
+  changes the current conversation: it looks at the current `Chat` under `Chat.lock`, does not
+  wait for an answer or an approval but is refused while there is one, and holds
+  `_assistant_lock` while the reopened conversation's file is put in place, so that no call makes
+  a `Chat` for that chat before the file is there.
 
 ### The Claude Code connector
 
