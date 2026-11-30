@@ -1409,10 +1409,15 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 .as .conversation { padding-top: 20px; }
 /* The History view (assistant.js): the chat's past conversations, in place of the conversation and the composer. */
 .as-history { flex: 1; min-height: 0; display: flex; flex-direction: column; }
-.as-history-head, .as-history-note, .as-history-list > * { width: min(820px, 100% - 48px); margin-inline: auto; }
+.as-history-head, .as-history-search, .as-history-note, .as-history-list > * { width: min(820px, 100% - 48px); margin-inline: auto; }
 .as-history-head { flex: none; display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; padding: 18px 0 12px; }
 .as-history-head h3 { flex: 1; margin: 0; min-width: 0; font: 700 17px var(--display); letter-spacing: -0.01em; }
 .as-history-head .btn { flex: none; }
+/* The search box, between the header and the rows it filters. */
+.as-history-search { flex: none; display: flex; padding-bottom: 12px; }
+.as-history-search input { flex: 1; min-width: 0; height: 32px; padding: 0 10px; border: 1.5px solid var(--line); border-radius: 10px; background: var(--bg-subtle); color: var(--text); font-size: 13px; outline: 0; }
+.as-history-search input::placeholder { color: var(--text-faint); }
+.as-history-search input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 /* Why no row can be opened just now: the assistant is answering, or a command waits for an OK. */
 .as-history-note { flex: none; margin-block: 0 12px; padding: 10px 12px; border-radius: 12px; background: var(--amber-soft); font-size: 12.5px; line-height: 1.5; }
 .as-history-list { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; padding-bottom: 24px; }
@@ -1438,7 +1443,9 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 .as-history-title { flex: 1 1 220px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
 .as-history-meta { flex: none; display: flex; gap: 6px; color: var(--text-muted); font-size: 12px; white-space: nowrap; }
 .as-history-date + .as-history-count::before { content: "·"; margin-right: 6px; color: var(--text-faint); }
-.as-history-empty { margin-block: auto; text-align: center; color: var(--text-muted); line-height: 1.6; }
+/* What a search found the conversation by: under the title and the date, two lines of it at most. */
+.as-history-excerpt { flex: 1 0 100%; min-width: 0; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; color: var(--text-muted); font-size: 12px; font-weight: 400; line-height: 1.45; }
+.as-history-empty { margin-block: auto; overflow-wrap: anywhere; text-align: center; color: var(--text-muted); line-height: 1.6; }
 .as .composer { flex: none; }
 .as-empty { margin: 9vh auto 0; width: min(620px, 100% - 48px); display: flex; flex-direction: column; gap: 10px; text-align: center; }
 .as-empty h3 { margin: 0; font: 700 22px var(--display); letter-spacing: -0.02em; }
@@ -1541,7 +1548,7 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 .as-bar.compact > .btn { flex: none; }   /* the checkout path gives way to the buttons (.as-ws-slot), never the other way round */
 .dr-main .as .turn, .dr-main .as .composer, .dr-main .as-empty { width: calc(100% - 32px); }
 .dr-main .as .composer { margin-bottom: 14px; }
-.dr-main .as-history-head, .dr-main .as-history-note, .dr-main .as-history-list > * { width: calc(100% - 32px); }
+.dr-main .as-history-head, .dr-main .as-history-search, .dr-main .as-history-note, .dr-main .as-history-list > * { width: calc(100% - 32px); }
 .dr-main .as-history-head { padding-top: 14px; }
 .dr-main .as-empty { margin-top: 5vh; }
 .dr-main .as-empty h3 { font-size: 18px; }

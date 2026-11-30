@@ -43,11 +43,14 @@
     attached: {},         // chat -> screenshots waiting to go with the next message: [{ name, data }], data a data URL
     attaching: Promise.resolve(),   // settles when every picked, pasted or dropped file has been read
     shots: new Map(),     // image id -> the <img> showing it, kept so re-renders don't reload it
-    // The History view, shown in place of the conversation: `list` is what assistant_history() returned (null
-    // while it loads), `error` why it didn't, `asked` counts the loads so that only the latest one is shown.
+    // The History view, shown in place of the conversation: `list` is the rows it shows (null while they load):
+    // what assistant_history() returned, or with a `query` in the search box what assistant_history_search()
+    // found for it. `total` is how many past conversations the chat has, found or not (null while that is not
+    // known): what Clear history deletes. `error` is why the rows couldn't be read, `asked` counts the reads so
+    // that only the latest one is shown, and `timer` is the pause before a search for what is being typed.
     // `opening` holds the chats that have an assistant_history_open call in flight. `renaming` is the id of the
     // conversation whose title is a text box, and `saving` the ids whose new title is on its way to the backend.
-    history: { open: false, list: null, error: "", asked: 0, scroll: null, opening: new Set(), renaming: null, saving: new Set() },
+    history: { open: false, list: null, total: null, query: "", timer: 0, error: "", asked: 0, scroll: null, opening: new Set(), renaming: null, saving: new Set() },
   };
   const chatKey = (project = A.project, item = A.item) => `${project}#${item || ""}`;
 
@@ -69,6 +72,7 @@
   const SHOT = { max: 4, bytes: 3_750_000, edge: 2560, types: ["image/png", "image/jpeg", "image/gif", "image/webp"] };
   const HISTORY_BUSY = "The assistant is still answering, or a command is waiting for your OK. Stop it or let it finish, then open another conversation.";
   const HISTORY_TITLE = 120;   // the longest title assistant_history_rename takes
+  const HISTORY_PAUSE = 200;   // ms without a keystroke before the History view searches for what was typed
   const HISTORY_ICON = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 5.7A5.5 5.5 0 1 1 2.8 9.9M2.9 2.6v3.2h3.2M8 5.2V8l1.9 1.3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   const SHOT_ICON = '<svg viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/><circle cx="5.75" cy="6.5" r="1.1" fill="currentColor"/><path d="m2.5 11.5 3.5-3 2.5 2 2-1.75 3 2.75" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>';
   const attached = (key = chatKey()) => A.attached[key] || (A.attached[key] = []);
@@ -338,6 +342,9 @@
             <button type="button" class="btn btn-ghost btn-sm" id="as-history-clear" title="Delete every past conversation of this ${A.item ? "item" : "project"} from this Mac" disabled>Clear history</button>
             <button type="button" class="btn btn-secondary btn-sm" id="as-history-back">Back to chat</button>
           </div>
+          <div class="as-history-search">
+            <input type="search" id="as-history-search" placeholder="Search past conversations" aria-label="Search past conversations" aria-controls="as-history-list" spellcheck="false" autocomplete="off">
+          </div>
           <p class="as-history-note" id="as-history-note" role="status" hidden></p>
           <div class="as-history-list" id="as-history-list"></div>
         </section>
@@ -396,6 +403,7 @@
     $("#as-history").onclick = () => (A.history.open ? closeHistory(true) : openHistory());
     $("#as-history-back").onclick = () => closeHistory(true);
     $("#as-history-clear").onclick = clearHistory;
+    $("#as-history-search").oninput = typedInHistory;
     const past = $("#as-history-list");
     past.addEventListener("click", (e) => {
       const rename = e.target.closest("[data-history-rename]"), del = e.target.closest("[data-history-delete]");
@@ -644,15 +652,17 @@
     return date.toLocaleDateString(undefined, { month: "short", day: "numeric", ...(date.getFullYear() === now.getFullYear() ? {} : { year: "numeric" }) });
   }
 
-  /** The part of a row that opens the conversation: its title, date and count. While it is renamed
-      (A.history.renaming) it is not a button, and the title is a text box holding `c.title`. */
+  /** The part of a row that opens the conversation: its title, date and count, and under them the excerpt a
+      search found it by. While it is renamed (A.history.renaming) it is not a button, and the title is a text
+      box holding `c.title`. */
   function historyOpenHtml(c) {
     const n = Number(c.messages) || 0, date = historyDate(c.active_at);
     const meta = `
           <span class="as-history-meta">
             ${date ? `<span class="as-history-date" title="Last active ${esc(new Date(c.active_at * 1000).toLocaleString())}">${esc(date)}</span>` : ""}
             <span class="as-history-count">${esc(`${n} message${n === 1 ? "" : "s"}`)}</span>
-          </span>`;
+          </span>${c.excerpt ? `
+          <span class="as-history-excerpt">${esc(c.excerpt)}</span>` : ""}`;
     if (A.history.renaming === c.id) return `
         <div class="as-history-row editing">
           <input type="text" class="as-history-edit" value="${esc(c.title)}" maxlength="${HISTORY_TITLE}" aria-label="Title of the conversation" spellcheck="false" autocomplete="off">${meta}
@@ -701,7 +711,8 @@
     H.renaming = null;   // a text box that goes with the old rows saves nothing
     el.innerHTML = H.error ? `<div class="dr-note bad">${esc(H.error)}</div>`
       : !H.list ? '<div class="loading"><span class="spinner"></span>Loading…</div>'
-      : !H.list.length ? '<p class="as-history-empty">No past conversations yet. New chat saves the current one here.</p>'
+      : !H.list.length ? `<p class="as-history-empty">${H.query && H.total !== 0 ? `No past conversation matches “${esc(H.query)}”.`
+        : "No past conversations yet. New chat saves the current one here."}</p>`
       : `<div class="as-history-rows" role="list">${H.list.map(historyRowHtml).join("")}</div>`;
     syncHistory();
   }
@@ -709,12 +720,12 @@
   /** Whether the rows can be opened now, and the line that says why not. A conversation is not switched away
       from while the assistant answers or a command waits for an OK (A.running is true in both), and one click
       opens once. Renaming, deleting and clearing change the history only, so they are not held back; Clear
-      history is off when there is nothing to clear. Called whenever the list or a row of it is drawn, and when
+      history is off when the chat has nothing to clear, whatever a search shows of it. Called whenever the list or a row of it is drawn, and when
       a poll changes A.running under an open view. */
   function syncHistory() {
     const note = $("#as-history-note"), list = $("#as-history-list"), clear = $("#as-history-clear");
     if (!note || !list) return;
-    if (clear) clear.disabled = !A.history.list?.length;   // nothing to clear, or not known yet
+    if (clear) clear.disabled = !A.history.total;   // nothing to clear, or not known yet
     const rows = [...list.querySelectorAll("[data-history-open]")];
     const why = A.running && rows.length > 0;
     note.hidden = !why;
@@ -806,16 +817,17 @@
     if (!gone) return loadHistory();   // what is on screen was out of date: read it again
     if (!H.list) return;               // being read again: that list is without it
     H.list = H.list.filter((x) => x.id !== id);
+    if (H.total) H.total--;            // one fewer in the history, whether a search shows all of it or not
     if (H.renaming === id) H.renaming = null;
-    if (!H.list.length) return renderHistory();   // the last one: the empty state
+    if (!H.list.length) return renderHistory();   // the last one: the empty state, or that nothing else matches
     pastRow(id)?.remove();
     syncHistory();
   }
 
-  /** Delete every past conversation of this chat, after asking with how many that is. The current
-      conversation is not one of them. */
+  /** Delete every past conversation of this chat, after asking with how many that is: all of them, not only
+      the ones a search shows. The current conversation is not one of them. */
   async function clearHistory() {
-    const H = A.history, n = H.list?.length || 0, key = chatKey(), project = A.project, item = A.item;
+    const H = A.history, n = H.total || 0, key = chatKey(), project = A.project, item = A.item;
     if (!H.open || !n) return;
     const sure = await window.CA.confirmDialog({
       title: "Clear history?",
@@ -828,21 +840,55 @@
     if (key !== chatKey() || !H.open) return;
     if (!cleared) return loadHistory();   // some may be gone: show what is left
     H.asked++;                            // a list that was being read meanwhile is out of date
-    H.list = []; H.error = "";
+    clearTimeout(H.timer);                // and there is nothing left to search
+    H.list = []; H.total = 0; H.error = "";
     renderHistory();
   }
 
-  /** Read the list for the chat that is open now. An answer that comes back after the view was closed, or after
-      a later load was started, is dropped. */
-  async function loadHistory() {
-    const H = A.history, asked = ++H.asked;
-    H.list = null; H.error = "";
-    renderHistory();
-    let list = [], error = "";
-    try { list = (await api().assistant_history(A.project, A.item)).conversations || []; } catch (e) { error = errMsg(e) || "The history couldn't be read."; }
+  /** Read the list for the chat that is open now, and with something in the search box what of it that finds:
+      the list says how many there are, the search which of them to show. An answer that comes back after the
+      view was closed, or after a later read or search was started, is dropped. With `keep`, what is shown
+      stays until the answer is there, instead of a spinner. */
+  async function loadHistory(keep = false) {
+    const H = A.history, asked = ++H.asked, query = H.query;
+    clearTimeout(H.timer);   // a search that was waiting for a pause: this reads what it would have
+    if (!keep) { H.list = null; H.error = ""; renderHistory(); }
+    let list = [], total = null, error = "";
+    try {
+      list = (await api().assistant_history(A.project, A.item)).conversations || [];
+      total = list.length;
+      if (query) list = (await api().assistant_history_search(A.project, query, A.item)).conversations || [];
+    } catch (e) { list = []; error = errMsg(e) || "The history couldn't be read."; }
     if (asked !== H.asked || !H.open) return;
-    H.list = list; H.error = error;
+    H.list = list; H.total = total; H.error = error;
     renderHistory();
+  }
+
+  /** Show the past conversations that have what is in the search box, each with the excerpt it was found by.
+      The rows on screen stay until the answer is there. Answers can come back in another order than they were
+      asked for: only the one to the latest question is shown. */
+  async function searchHistory() {
+    const H = A.history, query = H.query;
+    clearTimeout(H.timer);
+    if (!H.open) return;
+    if (!query || H.total === null) return loadHistory(!!H.list);   // the whole list, or how many there are is not known yet
+    const asked = ++H.asked;
+    let found = [], error = "";
+    try { found = (await api().assistant_history_search(A.project, query, A.item)).conversations || []; } catch (e) { error = errMsg(e) || "The history couldn't be searched."; }
+    if (asked !== H.asked || !H.open) return;
+    H.list = found; H.error = error;
+    renderHistory();
+  }
+
+  /** Something was typed in the search box, or it was emptied. A search waits for a short pause in the typing,
+      so a word typed in one go is one call; an empty box shows the whole list again at once. */
+  function typedInHistory() {
+    const H = A.history, query = ($("#as-history-search")?.value || "").trim();
+    if (!H.open || query === H.query) return;   // a space before or after it changes nothing
+    H.query = query;
+    clearTimeout(H.timer);
+    if (!query) return void searchHistory();
+    H.timer = setTimeout(searchHistory, HISTORY_PAUSE);
   }
 
   function openHistory() {
@@ -856,6 +902,8 @@
     const button = $("#as-history");
     button.setAttribute("aria-expanded", "true");
     button.classList.add("on");
+    const search = $("#as-history-search");
+    if (search) { search.value = ""; search.focus(); }
     loadHistory();
   }
 
@@ -864,7 +912,8 @@
   function closeHistory(focus = false) {
     const H = A.history, was = H.scroll;
     if (!H.open) return;
-    H.open = false; H.asked++; H.list = null; H.error = ""; H.scroll = null; H.renaming = null;
+    H.open = false; H.asked++; H.list = null; H.total = null; H.query = ""; H.error = ""; H.scroll = null; H.renaming = null;
+    clearTimeout(H.timer);
     const view = $("#as-history-view"), convo = $("#as-convo"), form = $("#as-form");
     if (!view || !convo || !form) return;
     view.hidden = true;
