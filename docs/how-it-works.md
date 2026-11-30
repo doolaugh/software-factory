@@ -1449,7 +1449,27 @@ Things in it that aren't obvious:
   move its screenshots to a folder, for a conversation that is reopened; `save` writes a record
   under its `id` and can take a folder of screenshots in as `<id>.images`; `delete` removes the
   file and its screenshots; `scopes` names the `(project, item)` pairs that have an archived
-  conversation, for one project or for all. Writes are atomic, as `Chat.save` does them: the record
+  conversation, for one project or for all. `search(project_id, query, item_id="", items=False)`
+  finds a conversation by what was said in it. The query is split on whitespace into words, and a
+  conversation matches when every word occurs, whatever the case (`str.casefold`) and as part of a
+  longer word too, in its title or in the text of its messages: the `text` of the events of type
+  `user` (the person) and `text` (the assistant). Each word may be in a different message, or in
+  the title. Nothing else is searched: not a tool event's `summary`, `output` or `ask`, not a
+  `note` or an `error`, not a screenshot's name, not the `messages` the model was sent, and not
+  the "Untitled conversation" a record without a title is listed as. It returns the summaries of
+  `list`, newest first, each with an `excerpt`: about 140 characters of one message on one line
+  (whitespace collapsed), around the first place a word of the query occurs in the first message
+  that has one, cut between words where it can be and with "…" at each end that was cut. When the
+  words are all in the title, the excerpt is the start of the first message. An empty query
+  returns what `list` returns, each with the excerpt `""`. With `items=True` and no `item_id`, the
+  archived conversations of every work item of the project (`scopes`) are searched as well, and
+  each result's `item_id` says whose it is; with an `item_id`, only that item's are. Search is a
+  plain scan: each file is read, matched and let go of, and only the summary and the excerpt of a
+  match are kept. There is no database and no index, because there is nothing to gain from one at
+  this size (three hundred conversations of half a megabyte each were scanned in a third of a
+  second) and an index would be a second copy of the conversations to keep in step with files
+  that are written, replaced and deleted one at a time.
+  Writes are atomic, as `Chat.save` does them: the record
   goes to a temporary file in the same folder, which then replaces the conversation's file, so a
   reader finds the old record or the new one. Listing reads one file at a time and keeps only its
   summary, so the conversations are never all in memory, and remembers each summary by the file's

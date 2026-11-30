@@ -319,7 +319,7 @@ def test_scopes_are_the_chats_that_have_a_conversation(history, tmp_path):
 
 def test_the_store_is_the_interface_and_needs_only_the_standard_library(history):
     methods = {name for name, value in vars(History).items() if callable(value) and not name.startswith("_")}
-    assert methods == {"list", "load", "save", "delete", "scopes"}
+    assert methods == {"list", "search", "load", "save", "delete", "scopes"}
     assert all(callable(getattr(LocalHistory, name)) for name in methods)
     store: History = history                                            # what the chat will hold
     assert store.list("demo") == []

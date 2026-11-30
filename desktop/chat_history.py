@@ -34,6 +34,7 @@ ITEM_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,59}")
 CONVERSATION_ID = re.compile(r"[0-9a-f]{32}")
 UNTITLED = "Untitled conversation"
 SPOKEN = ("user", "text")      # the UI events that are a message: from the person, from the assistant
+EXCERPT = 140                  # characters of a message that search() shows around the word it found
 
 
 class History(Protocol):
@@ -42,6 +43,12 @@ class History(Protocol):
     def list(self, project_id: str, item_id: str = "") -> list[dict]:
         """Summaries, newest first by `active_at`:
         {"id", "title", "created_at", "active_at", "messages": how many were said, "item_id"}."""
+        ...
+
+    def search(self, project_id: str, query: str, item_id: str = "", items: bool = False) -> list[dict]:
+        """The summaries of `list`, each with an `excerpt`, of the conversations that have every word of
+        `query` in their title or in what the person and the assistant said, whatever the case. With
+        `items`, and no `item_id`, the conversations of the project's work items are searched as well."""
         ...
 
     def load(self, project_id: str, item_id: str, conversation_id: str, images_to: Path | None = None) -> dict:
@@ -75,6 +82,63 @@ def _move(folder: Path, to: Path) -> None:
         to.unlink()
     to.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(str(folder), str(to))
+
+
+def _unfolded(text: str, at: int) -> int:
+    """The index in `text` of the character that position `at` of `text.casefold()` came from. Folding
+    can lengthen a character ("ß" becomes "ss"), so the two do not always line up."""
+    reached = 0
+    for index, char in enumerate(text):
+        reached += len(char.casefold())
+        if reached > at:
+            return index
+    return len(text)
+
+
+def _excerpt(text: str, words: list[str] | tuple = ()) -> str:
+    """About EXCERPT characters of a message on one line, with "…" where it was cut: around the first
+    place one of `words` (casefolded) occurs in it, or its start when none does. It is cut between
+    words where it can be."""
+    text = " ".join(text.split())
+    folded = text.casefold()
+    start, end = min(((folded.find(w), folded.find(w) + len(w)) for w in words if w in folded), default=(0, 0))
+    if len(folded) != len(text):
+        start, end = _unfolded(text, start), (_unfolded(text, end - 1) + 1 if end else 0)
+    low = max(start - max(EXCERPT - (end - start), 0) // 2, 0)
+    high = min(low + EXCERPT, len(text))
+    low = max(min(low, high - EXCERPT), 0)
+    if low and text[low - 1] != " " and " " in text[low:start]:
+        low = text.index(" ", low, start) + 1
+    if high < len(text) and text[high] != " " and " " in text[end:high]:
+        high = text.rindex(" ", end, high)
+    return ("…" if low else "") + text[low:high].strip() + ("…" if high < len(text) else "")
+
+
+def _found(record: dict, words: list[str]) -> str | None:
+    """The excerpt to show for a conversation that has every one of `words` (casefolded) in its title
+    or in what was said in it, or None when a word is in neither. What was said is the text of the
+    SPOKEN events and nothing else of them: no tool's output, no note, no screenshot's name."""
+    title, events = record.get("title"), record.get("events")
+    title = title.casefold() if isinstance(title, str) else ""
+    missing = [w for w in words if w not in title]
+    first = hit = None
+    for event in events if isinstance(events, list) else []:
+        if not isinstance(event, dict) or event.get("type") not in SPOKEN:
+            continue
+        text = event.get("text")
+        if not isinstance(text, str) or not text.strip():
+            continue
+        if first is None:
+            first = text
+        folded = text.casefold()
+        if hit is None and any(w in folded for w in words):
+            hit = text
+        missing = [w for w in missing if w not in folded]
+        if hit is not None and not missing:
+            break
+    if missing:
+        return None
+    return _excerpt(hit, words) if hit is not None else _excerpt(first or "")
 
 
 class LocalHistory:
@@ -116,14 +180,21 @@ class LocalHistory:
     # ---- reading -----------------------------------------------------------
 
     @staticmethod
-    def _summary(path: Path, mtime: float, item_id: str) -> dict | None:
-        """One file's summary, or None when it is not a conversation that can be read. The record itself
-        is let go of here, so a listing holds one conversation at a time."""
+    def _record(path: Path) -> dict | None:
+        """One file's record, or None when it is not a conversation that can be read."""
         try:
             record = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
-        if not isinstance(record, dict):
+        return record if isinstance(record, dict) else None
+
+    @classmethod
+    def _summary(cls, path: Path, mtime: float, item_id: str, record: dict | None = None) -> dict | None:
+        """One file's summary, or None when it is not a conversation that can be read. The record itself
+        is let go of here, so a listing holds one conversation at a time. search() has read the file
+        already and passes its `record`."""
+        record = cls._record(path) if record is None else record
+        if record is None:
             return None
         title, events = record.get("title"), record.get("events")
         return {
@@ -158,6 +229,35 @@ class LocalHistory:
             for path in [p for p in self._summaries if p.parent == folder and p not in seen]:
                 del self._summaries[path]
         return sorted(found, key=lambda s: (s["active_at"], s["created_at"], s["id"]), reverse=True)
+
+    def search(self, project_id: str, query: str, item_id: str = "", items: bool = False) -> list[dict]:
+        """A scan of the files: each is read, matched and let go of, and only the summary and the
+        excerpt of a match are kept. There is no index to build or to keep in step with the files.
+        The excerpt is of the first message that has one of the words, or the start of the first
+        message when they are all in the title; an empty query finds everything, with no excerpt.
+        `items` with an `item_id` is that item alone."""
+        folder, item_id = self._folder(project_id, item_id)
+        words = list(dict.fromkeys(query.casefold().split())) if isinstance(query, str) else []
+        chats = [(folder, item_id)]
+        if items and not item_id:
+            chats += [self._folder(project_id, item) for _, item in self.scopes(project_id) if item]
+        found = []
+        for folder, item_id in chats:
+            if not words:
+                found += [{**summary, "excerpt": ""} for summary in self.list(project_id, item_id)]
+                continue
+            found += filter(None, (self._match(path, item_id, words) for path in self._conversations(folder)))
+        return sorted(found, key=lambda s: (s["active_at"], s["created_at"], s["id"]), reverse=True)
+
+    def _match(self, path: Path, item_id: str, words: list[str]) -> dict | None:
+        """One file's summary and excerpt when it has every word, else None. The record is let go of here."""
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:             # deleted since the folder was read
+            return None
+        record = self._record(path)
+        excerpt = _found(record, words) if record is not None else None
+        return None if excerpt is None else {**self._summary(path, mtime, item_id, record), "excerpt": excerpt}
 
     def load(self, project_id: str, item_id: str, conversation_id: str, images_to: Path | None = None) -> dict:
         """With `images_to`, the screenshots are moved there in place of whatever that folder held. A
