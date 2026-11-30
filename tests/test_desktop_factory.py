@@ -417,6 +417,47 @@ def test_pausing_and_removing(api, tracker):
         api.factory_board("demo")
 
 
+def test_removing_a_project_leaves_its_chat_conversations_on_this_mac(api, tmp_path, monkeypatch):
+    """The chat's files under ~/.cloudagent/assistant/ are deleted only by assistant_forget_project, which the
+    app calls after the removal when the person ticked the dialog's box (tests/test_desktop_assistant_history.py)."""
+    from cli import sessions
+    from desktop import assistant_api
+    from desktop.chat_history import LocalHistory
+
+    chats = tmp_path / ".cloudagent" / "assistant"
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(sessions, "STATE_DIR", tmp_path / ".cloudagent")
+    monkeypatch.setattr(assistant_api, "CHATS", chats)
+    monkeypatch.setattr(assistant_api, "WORKSPACES", tmp_path / ".cloudagent" / "workspaces")
+    said = [{"type": "user", "text": "how does a piece drop?", "at": 1.0}, {"type": "text", "text": "One row each tick.", "at": 2.0}]
+    record = {"title": "how does a piece drop?", "created_at": 1.0, "active_at": 2.0, "messages": [], "events": said, "usage": {}}
+    for name in ("demo.json", "demo/items/3.json"):                         # the current conversations: the project's, an item's
+        (chats / name).parent.mkdir(parents=True, exist_ok=True)
+        (chats / name).write_text(json.dumps({**record, "id": "a" * 32}))
+    (chats / "demo.images").mkdir()
+    (chats / "demo.images" / "board.png").write_bytes(b"png")
+    (chats / "demo" / "project-p1.log").write_text("serving")               # a background command's log
+    shots = tmp_path / "shots"
+    shots.mkdir()
+    (shots / "board.png").write_bytes(b"png")
+    history = LocalHistory(chats)                                           # and the archived ones, with a screenshot
+    history.save("demo", "", {**record, "id": "b" * 32}, images=shots)
+    history.save("demo", "3", {**record, "id": "c" * 32})
+    (tmp_path / ".cloudagent" / "workspaces" / "demo").mkdir(parents=True)
+
+    def on_disk():
+        return {str(p.relative_to(tmp_path)): p.read_bytes() if p.is_file() else None for p in tmp_path.rglob("*")}
+
+    before = on_disk()
+    assert len([name for name in before if name.startswith(".cloudagent/assistant/") and before[name] is not None]) == 7
+
+    api.factory_remove_project("demo")
+
+    assert store.get_project("demo") is None
+    assert on_disk() == before
+    assert [c["id"] for c in LocalHistory(chats).list("demo")] == ["b" * 32] and LocalHistory(chats).scopes() == [("demo", ""), ("demo", "3")]
+
+
 def test_artifact_keys_are_confined_to_the_item(api):
     with pytest.raises(ValueError):
         api.factory_artifact("demo", "1", "runs/other/9/attempt-1/transcript.json")

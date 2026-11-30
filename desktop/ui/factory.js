@@ -2649,9 +2649,21 @@
       return void act("pause", async () => { await call("factory_pause", p.id, !p.paused); toast(p.paused ? `${p.id} resumed` : `${p.id} paused. Agents already working will finish.`); await loadOverview(); });
     }
     if (action === "remove-project") {
-      const ok = await confirmDialog({ title: `Remove ${p.id}?`, body: "The factory stops starting agents for this project. Nothing in the repo or tracker is deleted.", ok: "Remove project" });
+      const ok = await confirmDialog({
+        title: `Remove ${p.id}?`,
+        body: "The factory stops starting agents for this project. Nothing in the repo or tracker is deleted, and the chat's conversations stay on this Mac unless you tick the box below.",
+        ok: "Remove project",
+        option: { label: "Also delete this project's chat conversations from this Mac", checked: false },
+      });
       if (!ok) return;
-      return void act("remove", async () => { await call("factory_remove_project", p.id, false); toast(`Removed ${p.id}`); F.project = null; await loadOverview(); selectProject(null); });
+      const forget = $("#confirm-option").checked;
+      return void act("remove", async () => {
+        await call("factory_remove_project", p.id, false);
+        // Only once the project is gone. It stays gone if the conversations can't be deleted: call() says why.
+        const forgotten = forget && await call("assistant_forget_project", p.id).then(() => true, () => false);
+        toast(forgotten ? `Removed ${p.id} and its chat conversations from this Mac` : `Removed ${p.id}`);
+        F.project = null; await loadOverview(); selectProject(null);
+      });
     }
   }
 

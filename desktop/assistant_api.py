@@ -17,7 +17,8 @@ Local state:
 
 "New chat" moves the conversation and its screenshots into the history (desktop/chat_history.py) instead of
 deleting them. The history stays on this Mac: nothing in it is uploaded, and a past conversation is never
-read into `Chat.messages`, so the model is not sent it.
+read into `Chat.messages`, so the model is not sent it. Removing a project from the factory leaves all of
+this in place; `assistant_forget_project` deletes the project's conversations, if the person asks for that.
 """
 
 import atexit
@@ -780,8 +781,8 @@ class AssistantApi:
     # The archived conversations of a chat, for the History view. Listing, searching, renaming, deleting
     # and clearing make no Chat and take neither Chat.lock nor _assistant_lock: they read and write the
     # history's files (desktop/chat_history.py) and nothing of the current conversation, so they do not
-    # wait for a chat that is answering. assistant_history_open, last, is the one that changes the
-    # current conversation.
+    # wait for a chat that is answering. assistant_history_open is the one that changes the current
+    # conversation, and assistant_forget_project, last, deletes all of a removed project's conversations.
 
     @staticmethod
     def _assistant_conversation_id(conversation_id: str) -> str:
@@ -881,6 +882,51 @@ class AssistantApi:
                     break
             chat = started
         return self.assistant_open(project_id, item_id)
+
+    def assistant_forget_project(self, project_id: str) -> dict:
+        """Delete every conversation of a project from this Mac, and return {"deleted": n}, how many archived
+        ones that was. It is for a project that has just been removed from the factory, which on its own
+        leaves them all in place: the project is therefore not looked up, only its id is checked.
+
+        What is running in the project's chats is stopped, as "New chat" stops it, and nothing is archived.
+        Then the archived conversations go, with their screenshots, and so do the current ones (the project's
+        and every item's) and the rest of the project's chat folder, the logs of background commands. Once
+        the project is gone the app has no other place to delete them from. The checkout is left alone."""
+        project_id, _ = self._assistant_ids(project_id)
+
+        def chats() -> list[tuple[str, Chat]]:
+            return [(key, chat) for key, chat in AssistantApi._assistant_chats.items() if chat.project_id == project_id]
+
+        with AssistantApi._assistant_lock:
+            open_now = [chat for _, chat in chats()]
+        for chat in open_now:
+            self.assistant_stop(project_id, chat.item_id)
+            chat.stop_processes()
+        deadline = time.time() + 5
+        while any(chat.running for chat in open_now) and time.time() < deadline:
+            time.sleep(0.05)
+        history = self._assistant_history()
+        # _assistant_lock is held until the files are gone, so no call in between makes a Chat from one of
+        # them. A chat made since the first look (the page's poll) is dropped like the others, and a save()
+        # of a run that outlived the wait above does nothing: its Chat is marked as no longer current.
+        with AssistantApi._assistant_lock:
+            for key, chat in chats():
+                del AssistantApi._assistant_chats[key]
+                chat.stop = True
+                chat.stop_processes()
+                with chat.lock:
+                    chat.archived = True
+            deleted = sum(1 for project, item_id in history.scopes(project_id)
+                          for summary in history.list(project, item_id) if history.delete(project, item_id, summary["id"]))
+            current = CHATS / f"{project_id}.json"
+            current.unlink(missing_ok=True)
+            current.with_suffix(".tmp").unlink(missing_ok=True)
+            for folder in (current.with_suffix(".images"), CHATS / project_id):      # the second holds items/ and history/
+                if folder.is_symlink():
+                    folder.unlink()
+                elif folder.is_dir():
+                    shutil.rmtree(folder)
+        return {"deleted": deleted}
 
     # ---- the loop ----------------------------------------------------------
 

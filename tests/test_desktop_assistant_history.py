@@ -52,14 +52,14 @@ def local_state(tmp_path, monkeypatch):
     monkeypatch.setattr(AssistantApi, "_assistant_unforced", set())
 
 
-def say(api, text, item_id="", images=None):
+def say(api, text, item_id="", images=None, project="demo"):
     """Send a message and wait for the answer. Returns the conversation's file as it is on disk afterwards."""
-    api.assistant_send("demo", text, item_id, images)
+    api.assistant_send(project, text, item_id, images)
     deadline = time.time() + 20
-    while api.assistant_poll("demo", item_id=item_id)["running"]:
+    while api.assistant_poll(project, item_id=item_id)["running"]:
         assert time.time() < deadline, "the assistant never finished"
         time.sleep(0.02)
-    return json.loads(api._assistant_chat("demo", item_id).path.read_text())
+    return json.loads(api._assistant_chat(project, item_id).path.read_text())
 
 
 def unnumbered(record):
@@ -264,10 +264,10 @@ def test_the_new_chat_dialog_says_the_conversation_is_saved():
 
 # ---- the History view's calls: list, search, rename, delete one, clear all ------------------------------------------
 
-def archive(api, text, item_id="", images=None):
+def archive(api, text, item_id="", images=None, project="demo"):
     """A conversation that is over: one message and its answer, then "New chat". Returns it as it was saved."""
-    saved = say(api, text, item_id, images)
-    api.assistant_reset("demo", item_id)
+    saved = say(api, text, item_id, images, project)
+    api.assistant_reset(project, item_id)
     time.sleep(0.01)        # the next one is newer
     return saved
 
@@ -842,3 +842,83 @@ def test_a_poll_in_the_middle_of_the_swap_does_not_leave_an_empty_conversation_i
     assert api._assistant_chat("demo").id == a["id"] and ids(api.assistant_history("demo")) == [b["id"]]
     say(api, "and how fast?")
     assert [m["role"] for m in api.sent[-1]] == ["user", "assistant", "user"] and api.sent[-1][1] == a["messages"][1]
+
+
+# ---- a project removed from the factory: its conversations stay, unless the person has them deleted ------------------
+
+def of_project(files, project):
+    """The entries of on_disk() that are one project's: its current conversation and screenshots, and its folder."""
+    return {name: data for name, data in files.items() if name.split("/")[0] in (project, f"{project}.json", f"{project}.images")}
+
+
+def test_forgetting_a_project_deletes_all_of_its_conversations_and_none_of_another_projects(tmp_path):
+    (tmp_path / "workspaces" / "demo" / ".git").mkdir(parents=True)        # run_command only asks that something is checked out
+    command = {"toolUse": {"toolUseId": "t-1", "name": "run_command", "input": {"command": "echo serving; sleep 60", "background": True}}}
+    api = Api([[{"text": "One row each tick."}], [{"text": "The linter failed."}], [{"text": "Two files."}], [{"text": "No."}],
+               [command], [{"text": "Up."}]])
+    # demo: two archived conversations of the project and one of item 7, a current one for each, and a command left running.
+    archive(api, "how does a piece drop?", images=[shot()])
+    archive(api, "why is the build red?", images=[shot()])
+    archive(api, "what changed in this pull request?", "7", images=[shot()])
+    say(api, "is it merged?", "7", images=[shot()])
+    chat = api._assistant_chat("demo")
+    chat.allow_all = True
+    say(api, "start it", images=[shot()])
+    proc = chat.procs["p1"]["proc"]
+    assert proc.poll() is None
+    # demo-2, whose id starts with demo's: the same, without the command.
+    archive(api, "how does a piece drop?", images=[shot()], project="demo-2")
+    archive(api, "what changed in this pull request?", "7", images=[shot()], project="demo-2")
+    say(api, "is it merged?", "7", images=[shot()], project="demo-2")
+    say(api, "what is on the board?", images=[shot()], project="demo-2")
+
+    before = on_disk(tmp_path)
+    mine, others = of_project(before, "demo"), of_project(before, "demo-2")
+    assert {**mine, **others} == before
+    for files in (mine, others):
+        project = "demo" if files is mine else "demo-2"
+        archived = 2 if files is mine else 1
+        assert sum(name.endswith(".json") for name in files) == archived + 3            # with the item's archived one, and the two current
+        assert sum(name.endswith(".png") for name in files) == archived + 3             # each with its screenshot
+        assert f"{project}.json" in files and f"{project}/items/7.json" in files
+    assert "demo/project-p1.log" in mine and "serving" in mine["demo/project-p1.log"].decode()
+    assert history().scopes() == [("demo", ""), ("demo", "7"), ("demo-2", ""), ("demo-2", "7")]
+
+    assert api.assistant_forget_project("demo") == {"deleted": 3}
+
+    assert on_disk(tmp_path) == others                                  # every file of demo is gone, and no other
+    assert history().scopes() == [("demo-2", ""), ("demo-2", "7")]
+    proc.wait(timeout=5)
+    assert proc.poll() is not None
+    assert (tmp_path / "workspaces" / "demo" / ".git").is_dir()        # the checkout is not the chat's to delete
+    # The chats that were open are dropped, and a save of one that outlived this writes nothing back.
+    assert sorted(AssistantApi._assistant_chats) == ["demo-2", "demo-2#7"]
+    chat.save()
+    assert on_disk(tmp_path) == others
+    assert api.assistant_history("demo") == {"conversations": []} and len(ids(api.assistant_history("demo-2"))) == 1
+    assert api.assistant_open("demo")["events"] == [] and api.assistant_open("demo", "7")["events"] == []
+    assert [e["type"] for e in api.assistant_open("demo-2")["events"]] == ["user", "text"]
+
+    # Nothing is left to delete the second time, and a project that never had a chat is not an error.
+    assert api.assistant_forget_project("demo") == {"deleted": 0} and api.assistant_forget_project("never") == {"deleted": 0}
+    assert on_disk(tmp_path) == others
+
+
+def test_forgetting_a_project_works_from_the_files_alone_and_refuses_an_id_that_is_not_one(tmp_path):
+    api = Api()
+    archive(api, "how does a piece drop?", images=[shot()])
+    archive(api, "what changed in this pull request?", "7", images=[shot()])
+    say(api, "what is on the board?", images=[shot()])
+    (folder(tmp_path) / "notes.txt").write_text("not a conversation")       # the history does not list it; it goes with the folder
+    AssistantApi._assistant_chats.clear()           # as after a restart: no chat of the project is open
+    unchanged = on_disk(tmp_path)
+
+    for project_id in BAD_PROJECTS:
+        with pytest.raises(ValueError, match="Unknown project."):
+            api.assistant_forget_project(project_id)
+    assert on_disk(tmp_path) == unchanged and AssistantApi._assistant_chats == {}
+
+    # The project is not looked up: it has just been removed from the factory.
+    api._assistant_project = lambda project_id: (_ for _ in ()).throw(KeyError(project_id))
+    assert api.assistant_forget_project("demo") == {"deleted": 2}
+    assert on_disk(tmp_path) == {} and AssistantApi._assistant_chats == {}
