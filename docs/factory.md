@@ -667,6 +667,23 @@ still in the box. An item's chat has its own history: History there lists that
 item's past conversations only, and the project's chat lists the project's.
 Past conversations are kept on this Mac only and are never uploaded.
 
+The search box at the top of the History view, which has the caret when the
+view opens, finds a past conversation by what was said in it. Type a word or
+several: a moment after you stop typing, the list shows only the conversations
+that have every one of them, in their title or in what you and the assistant
+wrote. Command output, what the assistant read from files and pages, and
+screenshots are not searched. Upper and lower case make no difference, and a
+word is also found inside a longer one ("cach" finds "cached"). Each result
+shows its title, the date it was last active, how many messages it has and,
+under them, a short excerpt of what was said around the first match (the start
+of the conversation when only the title matches). When no conversation has
+every word the view says **No past conversation matches** and what you typed.
+Empty the box and the whole list is back. A result is reopened, renamed and
+deleted like any other row. The search covers the chat that is open: the
+project's past conversations in the Assistant tab, that item's in an item's
+chat. It runs on this Mac, over the conversations kept there: what you type in
+the box is not sent anywhere.
+
 Click a past conversation to reopen it. The conversation you were in is saved
 to the history first, as **New chat** saves it (anything the assistant left
 running is stopped), so nothing is lost and nothing is asked. The reopened
@@ -687,7 +704,9 @@ first, naming the conversation, and then takes it out of the list. **Clear
 history**, at the top of the view next to **Back to chat**, deletes every past
 conversation of that chat at once: the project's from the project's chat, that
 item's from an item's chat. It tells you how many that is and asks before it
-does anything; with no past conversations it is greyed out. Deleting, one
+does anything; with no past conversations it is greyed out. A search does not
+narrow it: with only some conversations shown it still counts, and deletes,
+all of that chat's. Deleting, one
 conversation or all of them, removes the conversation and its screenshots from
 this Mac for good: there is no undo, and nothing they can be brought back
 from. The conversation you are in is never one of them, and renaming, deleting
