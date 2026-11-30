@@ -215,6 +215,18 @@ In order:
    item in the same write as the claim. If the sandbox can't be started, the item goes back to
    `READY` and the slot is released.
 
+   The payload a sandbox starts with carries `deps_cache`: the `key`, `sha256` and `bytes` of the
+   project's current dependency cache archive (what a sandbox last recorded on the project record
+   as `deps_cache`), and a `url` to download it from. The URL is a presigned GET for the one object
+   `deps/<project id>/<key>/<sha256>.tgz`, valid for 15 minutes (`DEPS_LINK_SECONDS`) and signed by
+   the Lambda role, which may read `deps/*`. The sandbox's own role still cannot read the bucket,
+   only write to it, so one project's sandbox can't fetch another project's packages; like the
+   links to a failed attempt's work (section 15), this link is the only way it gets the archive.
+   The dispatcher builds the object key itself and signs it only when the recorded key and checksum
+   are plain hex, because sandboxes can write the table. With `cache_dependencies` off, no cache
+   recorded, or a PRD (planning installs nothing), `deps_cache` is None and no link is sent; the
+   same when signing fails, which never holds up the dispatch.
+
    A queued item held by a dependency carries `factory:blocked` on its issue, so people watching
    the tracker see why it isn't moving. The dispatcher adds the label the first time it finds the
    item waiting and notes on the item that it is there (`blocked_label`), so later ticks call the

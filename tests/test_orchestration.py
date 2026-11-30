@@ -1189,3 +1189,106 @@ def test_releasing_a_plan_does_not_depend_on_the_trackers_list_of_labelled_issue
     failure = [e["message"] for e in store.list_events("demo", "1") if e["kind"] == "release_failed"]
     assert len(failure) == 1 and "#11" in failure[0] and "#12" in failure[0]
     assert len([e for e in store.list_events("demo", "1") if e["kind"] == "approved"]) == 1     # nothing new was released
+
+
+DEPS_KEY, DEPS_SHA = "0123456789abcdef" * 2 + "01234567", "fedcba9876543210" * 4
+
+
+def _recorded_cache(**changed):
+    return {"key": DEPS_KEY, "sha256": DEPS_SHA, "bytes": 52_428_800, "at": "2025-01-01T00:00:00Z"} | changed
+
+
+@pytest.fixture
+def bucket(table, monkeypatch):
+    import boto3
+
+    from factory import config
+    s3 = boto3.client("s3", region_name=config.REGION)
+    s3.create_bucket(Bucket="artifacts", CreateBucketConfiguration={"LocationConstraint": config.REGION})
+    monkeypatch.setattr(config, "BUCKET_NAME", "artifacts")
+    return s3
+
+
+def _deps_cache(item=None):
+    item = {"item_id": "1", "kind": "task", "lock_owner": "session-1", "fence": 1} | (item or {})
+    return dispatch.agent_payload(store.get_project("demo"), item, 0)["deps_cache"]
+
+
+def test_the_agent_is_handed_a_short_lived_link_to_its_projects_dependency_cache(project, bucket):
+    from urllib.parse import parse_qs, unquote, urlparse
+
+    assert _deps_cache() is None                                   # nothing recorded yet: no link
+    store.update_project("demo", deps_cache=_recorded_cache())
+    link = _deps_cache()
+    assert set(link) == {"key", "sha256", "bytes", "url"}
+    assert (link["key"], link["sha256"], link["bytes"]) == (DEPS_KEY, DEPS_SHA, 52_428_800)
+    url = urlparse(link["url"])
+    path = unquote(url.path)
+    assert "X-Amz-Signature" in link["url"] and "artifacts" in url.netloc + path
+    assert path[path.index("deps/"):] == f"deps/demo/{DEPS_KEY}/{DEPS_SHA}.tgz"
+    bucket.put_object(Bucket="artifacts", Key=f"deps/demo/{DEPS_KEY}/{DEPS_SHA}.tgz", Body=b"archive")
+    assert bucket.get_object(Bucket="artifacts", Key=path[path.index("deps/"):])["Body"].read() == b"archive"
+    assert dispatch.DEPS_LINK_SECONDS == 900 and parse_qs(url.query)["X-Amz-Expires"] == ["900"]
+    # The stored record still travels with the project, as it did.
+    assert dispatch.agent_payload(store.get_project("demo"), {"item_id": "1", "lock_owner": "s", "fence": 1}, 0)["project"]["deps_cache"]["key"] == DEPS_KEY
+
+    assert _deps_cache({"kind": "prd"}) is None                    # a planning run installs nothing
+    store.update_project("demo", cache_dependencies=False)
+    assert _deps_cache() is None                                   # the setting is off
+
+
+def test_no_dependency_cache_link_without_a_bucket(project, bucket, monkeypatch):
+    from factory import config
+    store.update_project("demo", deps_cache=_recorded_cache())
+    assert _deps_cache()["url"]
+    monkeypatch.setattr(config, "BUCKET_NAME", "")
+    assert _deps_cache() is None
+
+
+@pytest.mark.parametrize("changed", [
+    {"key": "../other/" + DEPS_KEY[:31]},                          # 40 characters, but a path into another project's cache
+    {"key": DEPS_KEY[:38] + ".."},
+    {"key": "other/" + DEPS_KEY},
+    {"key": DEPS_KEY.upper()},
+    {"key": DEPS_KEY[:39]},
+    {"key": DEPS_KEY + "\n"},
+    {"key": None},
+    {"sha256": DEPS_SHA[:62] + ".."},
+    {"sha256": DEPS_SHA[:32] + "/" + DEPS_SHA[:31]},
+    {"sha256": "../../" + DEPS_SHA},
+    {"sha256": DEPS_SHA + "0"},
+    {"sha256": 12},
+])
+def test_a_recorded_cache_that_is_not_plain_hex_is_never_signed(project, bucket, monkeypatch, changed):
+    import boto3
+    signed = []
+    client = boto3.client
+    monkeypatch.setattr(boto3, "client", lambda *a, **k: signed.append(a) or client(*a, **k))
+    store.update_project("demo", deps_cache=_recorded_cache(**changed))
+    signed.clear()
+    assert _deps_cache() is None and signed == []
+    store.update_project("demo", deps_cache="deps/other/archive.tgz")     # a path where the record belongs
+    signed.clear()
+    assert _deps_cache() is None and signed == []
+
+
+def test_a_dependency_cache_link_that_cannot_be_signed_does_not_stop_the_dispatch(project, tracker, bucket, monkeypatch, capsys):
+    import boto3
+    store.update_project("demo", deps_cache=_recorded_cache())
+    client = boto3.client
+
+    def no_s3(service, *args, **kwargs):
+        if service == "s3":
+            raise RuntimeError("no credentials")
+        return client(service, *args, **kwargs)
+
+    monkeypatch.setattr(boto3, "client", no_s3)
+    payload = dispatch.agent_payload(store.get_project("demo"), {"item_id": "1", "kind": "task", "lock_owner": "s", "fence": 1}, 0)
+    assert payload["deps_cache"] is None and payload["action"] == "factory_run" and payload["lock"]["slot"] == 0
+    assert "could not link the dependency cache for demo: no credentials" in capsys.readouterr().out
+
+    tracker.add(1, "first")
+    sync.sync_project(store.get_project("demo"))
+    sandboxes = Sandboxes()
+    assert dispatch.dispatch(_projects(), start=sandboxes) == 1
+    assert [p["deps_cache"] for p in sandboxes.started] == [None]

@@ -13,6 +13,7 @@ because every decision that matters is a conditional write in store.py.
 
 import json
 import os
+import re
 import time
 import uuid
 
@@ -161,9 +162,42 @@ def resume_links(project: dict, item: dict) -> dict | None:
         return None
 
 
+DEPS_LINK_SECONDS = 900        # the sandbox starts downloading the moment it starts; the link need not outlive that
+_HEX_40, _HEX_64 = re.compile(r"[0-9a-f]{40}"), re.compile(r"[0-9a-f]{64}")
+
+
+def deps_link(project: dict, item: dict) -> dict | None:
+    """A link to the project's current dependency cache archive (what a sandbox recorded on the
+    project as `deps_cache` once its upload completed), for the sandbox that starts on this item.
+    The sandbox's own role can only write to the bucket, so that one project's sandbox can't read
+    another's packages; it is handed exactly this one object, for 15 minutes. The object key is
+    built here from the project id and the recorded key and checksum, and only when those are plain
+    hex: sandboxes can write the table, and this role may read all of `deps/*`, so a path stored in
+    the record is never signed. None when the setting is off, nothing is recorded, or the item is a
+    PRD (a planning run installs nothing)."""
+    record = project.get("deps_cache")
+    if not project_setting(project, "cache_dependencies") or not config.BUCKET_NAME or not isinstance(record, dict):
+        return None
+    if item.get("kind") == "prd":
+        return None
+    key, sha256 = record.get("key"), record.get("sha256")
+    if not (isinstance(key, str) and _HEX_40.fullmatch(key) and isinstance(sha256, str) and _HEX_64.fullmatch(sha256)):
+        return None
+    try:
+        s3 = boto3.client("s3", region_name=REGION, config=Config(signature_version="s3v4"))
+        url = s3.generate_presigned_url(
+            "get_object", Params={"Bucket": config.BUCKET_NAME, "Key": f"deps/{project['id']}/{key}/{sha256}.tgz"},
+            ExpiresIn=DEPS_LINK_SECONDS)
+        return {"key": key, "sha256": sha256, "bytes": int(record.get("bytes") or 0), "url": url}
+    except Exception as exc:  # noqa: BLE001 - the run installs its dependencies instead
+        print(f"could not link the dependency cache for {project['id']}: {exc}")
+        return None
+
+
 def agent_payload(project: dict, item: dict, slot: int) -> dict:
     return {
         "resume": resume_links(project, item),
+        "deps_cache": deps_link(project, item),
         "action": "factory_run",
         "project": {k: v for k, v in project.items() if k not in ("pk", "sk")},
         "item": {k: item.get(k) for k in ("item_id", "kind", "title", "body", "url", "labels", "deps", "attempts",
