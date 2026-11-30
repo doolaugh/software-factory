@@ -59,6 +59,8 @@ IMAGE_ID = re.compile(r"[0-9a-f]{12}\.(png|jpeg|gif|webp)")
 IMAGE_GONE = "[The person attached a screenshot here. It is no longer part of the conversation.]"
 MAX_TITLE = 60                 # characters of a conversation's title
 UNTITLED = "Untitled conversation"
+MAX_RENAMED = 120              # characters of a title the person gives an archived conversation
+GONE_FROM_HISTORY = "That conversation is no longer in the history."
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", ".next", "target"}
 OPENABLE = re.compile(r"^(http://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(/\S*)?|https://github\.com/\S*)$")
 
@@ -606,13 +608,20 @@ class AssistantApi:
     def _assistant_model(self) -> str:
         return self._assistant_settings().get("assistant_model_id") or self._assistant_default_model()
 
-    def _assistant_chat(self, project_id: str, item_id: str = "") -> Chat:
-        """The project's chat, or with `item_id` the chat about that one work item."""
+    @staticmethod
+    def _assistant_ids(project_id: str, item_id: str = "") -> tuple[str, str]:
+        """The project id and the item id as text ("" for the project's chat), or ValueError for one that is
+        not an id. Both become part of a file's path, so they are checked before anything is read."""
         item_id = str(item_id or "")
         if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", project_id or ""):
             raise ValueError("Unknown project.")
         if item_id and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,59}", item_id):
             raise ValueError("Unknown item.")
+        return project_id, item_id
+
+    def _assistant_chat(self, project_id: str, item_id: str = "") -> Chat:
+        """The project's chat, or with `item_id` the chat about that one work item."""
+        project_id, item_id = self._assistant_ids(project_id, item_id)
         key = f"{project_id}#{item_id}" if item_id else project_id
         with AssistantApi._assistant_lock:
             chat = AssistantApi._assistant_chats.get(key)
@@ -763,6 +772,65 @@ class AssistantApi:
         """Start a new chat. The conversation so far goes into the history on this Mac; the checkout stays,
         and anything left running is stopped."""
         self._assistant_archive(self._assistant_chat(project_id, item_id))
+
+    # ---- history -----------------------------------------------------------
+    # The archived conversations of a chat, for the History view. None of these makes a Chat or takes
+    # Chat.lock or _assistant_lock: they read and write the history's files (desktop/chat_history.py)
+    # and nothing of the current conversation, so they do not wait for a chat that is answering.
+
+    @staticmethod
+    def _assistant_conversation_id(conversation_id: str) -> str:
+        """An archived conversation's id, or ValueError for anything that is not one."""
+        if not isinstance(conversation_id, str) or not chat_history.CONVERSATION_ID.fullmatch(conversation_id):
+            raise ValueError("Unknown conversation.")
+        return conversation_id
+
+    def assistant_history(self, project_id: str, item_id: str = "") -> dict:
+        """The archived conversations of the project's chat, or with `item_id` of that item's, newest first by
+        last activity: [{"id", "title", "created_at", "active_at", "messages": how many, "item_id"}, ...]."""
+        project_id, item_id = self._assistant_ids(project_id, item_id)
+        return {"conversations": self._assistant_history().list(project_id, item_id)}
+
+    def assistant_history_search(self, project_id: str, query: str, item_id: str = "") -> dict:
+        """Those of that list that have every word of `query` in their title or in what was said, each with an
+        `excerpt` of where. An empty query is the whole list, each with the excerpt ""."""
+        project_id, item_id = self._assistant_ids(project_id, item_id)
+        return {"conversations": self._assistant_history().search(project_id, query, item_id)}
+
+    def assistant_history_rename(self, project_id: str, conversation_id: str, title: str, item_id: str = "") -> dict:
+        """Give an archived conversation another title, and return its summary. Its `active_at` stays, so it keeps
+        its place in the list, and its screenshots are left where they are."""
+        project_id, item_id = self._assistant_ids(project_id, item_id)
+        conversation_id = self._assistant_conversation_id(conversation_id)
+        title = " ".join(title.split()) if isinstance(title, str) else ""
+        if not 1 <= len(title) <= MAX_RENAMED:
+            raise ValueError("Give the conversation a title.")
+        history = self._assistant_history()
+        try:
+            record = history.load(project_id, item_id, conversation_id)
+        except KeyError:
+            raise ValueError(GONE_FROM_HISTORY) from None
+        record["title"] = title
+        history.save(project_id, item_id, record)
+        summary = next((s for s in history.list(project_id, item_id) if s["id"] == conversation_id), None)
+        if summary is None:         # deleted while it was renamed
+            raise ValueError(GONE_FROM_HISTORY)
+        return summary
+
+    def assistant_history_delete(self, project_id: str, conversation_id: str, item_id: str = "") -> None:
+        """Remove an archived conversation and its screenshots from this Mac."""
+        project_id, item_id = self._assistant_ids(project_id, item_id)
+        conversation_id = self._assistant_conversation_id(conversation_id)
+        if not self._assistant_history().delete(project_id, item_id, conversation_id):
+            raise ValueError(GONE_FROM_HISTORY)
+
+    def assistant_history_clear(self, project_id: str, item_id: str = "") -> dict:
+        """Remove every archived conversation of the project's chat, or with `item_id` of that item's, and say
+        how many that was. The project's chat clears its own history only: an item's is cleared from that item's chat."""
+        project_id, item_id = self._assistant_ids(project_id, item_id)
+        history = self._assistant_history()
+        deleted = sum(1 for summary in history.list(project_id, item_id) if history.delete(project_id, item_id, summary["id"]))
+        return {"deleted": deleted}
 
     # ---- the loop ----------------------------------------------------------
 
