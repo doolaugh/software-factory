@@ -26,6 +26,7 @@ import math
 import re
 import shutil
 import threading
+import time
 from pathlib import Path
 from typing import Protocol
 
@@ -231,3 +232,19 @@ class LocalHistory:
             path.with_suffix(".tmp").unlink(missing_ok=True)
             shutil.rmtree(path.with_suffix(".images"), ignore_errors=True)
         return there
+
+
+def expire(history: History, days: int, now: float | None = None) -> int:
+    """Remove the archived conversations not touched for `days` days, and return how many that was.
+    A conversation is touched when a message is added to it (`active_at`); renaming it does not count.
+    `days` of 0 or less removes nothing. Only archived conversations are looked at: the store does not
+    hold a chat's current conversation, which therefore never expires here, however old it is."""
+    if days <= 0:
+        return 0
+    before = (time.time() if now is None else now) - days * 86400
+    removed = 0
+    for project_id, item_id in history.scopes():
+        for summary in history.list(project_id, item_id):
+            if summary["active_at"] < before and history.delete(project_id, item_id, summary["id"]):
+                removed += 1
+    return removed

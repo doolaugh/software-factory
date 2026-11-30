@@ -654,6 +654,22 @@ class AssistantApi:
         self._save_config(assistant_model_id=model_id)
         return self._assistant_model()
 
+    def assistant_set_history_days(self, days) -> int:
+        """Keep archived conversations for this many days after their last message; 0 keeps them all.
+        The rule is applied when the app starts (_assistant_expire_history), not here."""
+        if not isinstance(days, int) or isinstance(days, bool) or not 0 <= days <= 3650:
+            raise ValueError("Give a number of days between 1 and 3650, or turn it off.")
+        self._save_config(assistant_history_days=days)
+        return days
+
+    def _assistant_expire_history(self) -> int:
+        """Remove the archived conversations older than the saved number of days, and return how many.
+        Without the setting (missing, 0, or not a number) nothing is removed."""
+        days = self._assistant_settings().get("assistant_history_days")
+        if not isinstance(days, (int, float)) or isinstance(days, bool):
+            days = 0
+        return chat_history.expire(chat_history.LocalHistory(CHATS), days)
+
     def assistant_reveal(self, project_id: str) -> None:
         workspace = self._assistant_workspace(project_id)
         if not workspace.exists():

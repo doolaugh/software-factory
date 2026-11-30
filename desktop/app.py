@@ -122,6 +122,14 @@ class Api(FactoryApi, SetupApi, AssistantApi):
         except Exception:  # noqa: BLE001 - the app opens regardless; setup looks again when it is opened
             pass
 
+        def expire_history() -> None:   # archived Assistant conversations past their days, if the rule is on
+            try:
+                self._assistant_expire_history()
+            except Exception:  # noqa: BLE001 - the app opens regardless; the check runs again at the next start
+                pass
+
+        threading.Thread(target=expire_history, daemon=True).start()
+
     # ---- config -----------------------------------------------------------
 
     def _config(self) -> dict:
