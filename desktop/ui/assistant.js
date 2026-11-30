@@ -720,8 +720,8 @@
   /** Whether the rows can be opened now, and the line that says why not. A conversation is not switched away
       from while the assistant answers or a command waits for an OK (A.running is true in both), and one click
       opens once. Renaming, deleting and clearing change the history only, so they are not held back; Clear
-      history is off when the chat has nothing to clear, whatever a search shows of it. Called whenever the list or a row of it is drawn, and when
-      a poll changes A.running under an open view. */
+      history is off when the chat has nothing to clear, whatever a search shows of it. Called whenever the
+      list or a row of it is drawn, and when a poll changes A.running under an open view. */
   function syncHistory() {
     const note = $("#as-history-note"), list = $("#as-history-list"), clear = $("#as-history-clear");
     if (!note || !list) return;
@@ -866,7 +866,7 @@
 
   /** Show the past conversations that have what is in the search box, each with the excerpt it was found by.
       The rows on screen stay until the answer is there. Answers can come back in another order than they were
-      asked for: only the one to the latest question is shown. */
+      asked for: only the one to the latest question is shown, and only while the box still says what it asked. */
   async function searchHistory() {
     const H = A.history, query = H.query;
     clearTimeout(H.timer);
@@ -875,7 +875,7 @@
     const asked = ++H.asked;
     let found = [], error = "";
     try { found = (await api().assistant_history_search(A.project, query, A.item)).conversations || []; } catch (e) { error = errMsg(e) || "The history couldn't be searched."; }
-    if (asked !== H.asked || !H.open) return;
+    if (asked !== H.asked || !H.open || query !== H.query) return;   // or more was typed since: that is searched for after its pause
     H.list = found; H.error = error;
     renderHistory();
   }

@@ -961,6 +961,26 @@ def test_an_earlier_answer_that_arrives_late_does_not_replace_a_later_one(browse
     page.close()
 
 
+def test_an_answer_to_less_than_the_box_says_now_is_not_shown_while_the_rest_waits_for_its_pause(browser):
+    page = open_chat(browser)
+    open_history(page, rows=3)
+    page.evaluate("() => { window.slow.zebra = new Promise((done) => { window.release = done; }); }")
+    page.fill(SEARCH, "zebra")
+    page.wait_for_function("window.searched.length === 1")
+    # More is typed, and the answer to what was there before comes at once: it is not what the box says.
+    assert page.evaluate("""() => new Promise((done) => {
+      const box = document.querySelector("#as-history-search");
+      box.value = "zebra crossing"; box.dispatchEvent(new Event("input", { bubbles: true }));
+      window.release();
+      setTimeout(() => done([window.searched.length, document.querySelectorAll("#as-history-view [data-history-open]").length,
+                             !!document.querySelector("#as-history-view .as-history-empty")]), 50);
+    })""") == [1, 3, False]
+    page.wait_for_function("document.querySelector('#as-history-view .as-history-empty')")
+    assert page.evaluate(SEEN)["text"] == NO_MATCH.format("zebra crossing")
+    assert page.evaluate("window.searched") == [["demo", "zebra", ""], ["demo", "zebra crossing", ""]]
+    page.close()
+
+
 def test_an_answer_that_arrives_after_the_box_was_emptied_or_the_view_closed_is_dropped(browser):
     page = open_chat(browser)
     open_history(page, rows=3)
