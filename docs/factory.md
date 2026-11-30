@@ -298,9 +298,34 @@ default; a runtime with no saved default, such as one deployed before this
 existed, uses the `BEDROCK_MODEL_ID` it was deployed with, and its model can
 only be changed by updating the deployment.
 
-The model pickers (setup's, **Default model** in Settings, a project's
-**Model** in its Configuration tab, and the chat's) group what they list by
-provider, in the order the list arrives:
+The model can be a Claude model or an OpenAI GPT model that Bedrock serves:
+either can be chosen as the default for agents, for one project, and for the
+chat. The model pickers (setup's, **Default model** in Settings, a project's
+**Model** in its Configuration tab, and the chat's) all offer the same list,
+read live from Bedrock for the factory's region:
+
+- Every Claude model from 4.5 on, most capable family first and newest first
+  within a family.
+- Every OpenAI GPT model that takes both text and images, newest version
+  first. Text-only models are left out because agents and the chat send
+  screenshots. The `gpt-oss` models are left out by name, later ones
+  included: the `gpt-oss-safeguard` ones are classifiers, which label text
+  rather than do an agent's work, and the others are OpenAI's open-weight
+  models, not the GPT line the pickers are for. One of them can still be
+  typed under **Other model id…**.
+- A model is listed by the id it is called with: the inference profile for
+  the region's geography (`us.`, `eu.`, `apac.`), else the global one (marked
+  "global routing"), else the model's own id where Bedrock runs it on demand.
+  A model with none of these in the region is not listed, since there is no
+  way to call it from there, and one Bedrock calls legacy is marked
+  "(legacy)".
+
+Being listed means Bedrock offers the model in the region, not that your
+account may call it. Access to a model, a GPT one included, is enabled in the
+Bedrock console; until then a call to it is refused. The default stays Claude
+Sonnet 5 until you choose another.
+
+The pickers group what they list by provider, in the order the list arrives:
 
 - The Claude models come first. Setup shows them in a group for each family
   (Claude Opus, Claude Sonnet and so on), with a note on what the family is
@@ -760,24 +785,6 @@ Per project, all adjustable in its config (`factory/config.py:DEFAULTS`):
 ```
 factory/                shared by the Lambdas, the sandbox, and the CLI
   store.py                DynamoDB: items, the lock, slots, audit trail
-  dispatch.py             the tick: reap, sync, dispatch
-  sync.py                 tracker and pull-request events -> item changes
-  handlers.py             Lambda entrypoints (webhook, events, tick)
-  planner.py              plan validation and sub-issue creation
-  trackers/               GitHub, Jira, Linear adapters
-agent/
-  factory_run.py          the in-sandbox pipeline for one item
-  context.py              code context: ranking, import graph, API routes
-  checks.py               check detection, runner, failure reports
-  baseline.py             what the checks did before the agent started, reused between runs
-  depcache.py             the dependency cache: which installs are cacheable, and the key
-  review.py               the reviewer agent
-deploy/factory.yaml     the CloudFormation stack
-cli/factory.py          `cloudagent factory ...`
-desktop/factory_api.py  the desktop app's Factory view (UI in desktop/ui/factory.js)
-tests/                  pytest; `pip install -e '.[dev]' && pytest`
-```
-il
   dispatch.py             the tick: reap, sync, dispatch
   sync.py                 tracker and pull-request events -> item changes
   handlers.py             Lambda entrypoints (webhook, events, tick)
