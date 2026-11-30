@@ -97,13 +97,18 @@ setup wizard walks through four steps:
    the app confirms which account that is.
 2. **Requirements** - checks the AWS CLI, Docker (running, with `buildx`) and
    Bedrock model access, and says how to fix whatever is missing. Here you
-   choose the model agents use: every Claude model from 4.5 on (Fable,
-   Mythos, Opus, Sonnet, Haiku) that Bedrock offers your account in that
-   region, listed live, or any other model id. The check makes a real call to
-   it. To switch models later, choose another under **Default model** in the
-   app's Settings: it is saved in the factory and used from the next run,
-   with nothing redeployed. A project can also override the model in its own
-   Configuration tab.
+   choose the model agents use. Claude Sonnet 5 is the default. The list is
+   read live from Bedrock for that region: every Claude model from 4.5 on
+   (Fable, Mythos, Opus, Sonnet, Haiku), then the OpenAI GPT models that take
+   both text and images, since agents are sent screenshots. Each is listed by
+   the inference profile that reaches it from the region; a model with no way
+   to call it there is left out, and so are the `gpt-oss` models (open-weight
+   models and safeguard classifiers). Any other model id can be typed. Access
+   to a model is enabled in the Bedrock console, and the check makes a real
+   call to the one you chose. To switch models later, choose another under
+   **Default model** in the app's Settings: it is saved in the factory and
+   used from the next run, with nothing redeployed. A project can also
+   override the model in its own Configuration tab.
 3. **GitHub** - paste a token; it is checked with GitHub and stored in
    Secrets Manager in your account (`cloudagent/github-token`).
 4. **Deploy** - runs `deploy/deploy.sh` against that account and shows its

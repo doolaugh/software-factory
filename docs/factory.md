@@ -507,12 +507,15 @@ of an issue that is already filed, use the tracker.
 The **Assistant** tab in a project is a chat with a Bedrock model in your own
 AWS account. The model defaults to the one the agents use; change it in the
 **Model** dropdown at the top of the chat. It lists the same models as a
-project's Configuration tab: every Claude model from 4.5 on that your account
-can call in the factory's region, newest first within each family. They are
-grouped the same way too (see [The model agents use](#the-model-agents-use)):
-the Claude models, then any OpenAI models in an **OpenAI GPT** group, then
-**Other model id…**. The choice is saved as `assistant_model_id` in
-`~/.cloudagent/config.json` and applies from the next message.
+project's Configuration tab: every Claude model from 4.5 on that Bedrock
+offers in the factory's region, newest first within each family, and then
+the OpenAI GPT models that take text and images, newest first (what is left
+out, and why, is under [The model agents use](#the-model-agents-use)). They
+are grouped the same way too: the Claude models, then any OpenAI models in an
+**OpenAI GPT** group, then **Other model id…**. So a GPT model can be chosen
+for the chat as well, once access to it is enabled in the Bedrock console.
+The choice is saved as `assistant_model_id` in `~/.cloudagent/config.json`
+and applies from the next message.
 
 - **Default model** follows the agents' model again (it clears
   `assistant_model_id`).
@@ -757,6 +760,24 @@ Per project, all adjustable in its config (`factory/config.py:DEFAULTS`):
 ```
 factory/                shared by the Lambdas, the sandbox, and the CLI
   store.py                DynamoDB: items, the lock, slots, audit trail
+  dispatch.py             the tick: reap, sync, dispatch
+  sync.py                 tracker and pull-request events -> item changes
+  handlers.py             Lambda entrypoints (webhook, events, tick)
+  planner.py              plan validation and sub-issue creation
+  trackers/               GitHub, Jira, Linear adapters
+agent/
+  factory_run.py          the in-sandbox pipeline for one item
+  context.py              code context: ranking, import graph, API routes
+  checks.py               check detection, runner, failure reports
+  baseline.py             what the checks did before the agent started, reused between runs
+  depcache.py             the dependency cache: which installs are cacheable, and the key
+  review.py               the reviewer agent
+deploy/factory.yaml     the CloudFormation stack
+cli/factory.py          `cloudagent factory ...`
+desktop/factory_api.py  the desktop app's Factory view (UI in desktop/ui/factory.js)
+tests/                  pytest; `pip install -e '.[dev]' && pytest`
+```
+il
   dispatch.py             the tick: reap, sync, dispatch
   sync.py                 tracker and pull-request events -> item changes
   handlers.py             Lambda entrypoints (webhook, events, tick)

@@ -1075,6 +1075,37 @@ Things in it that aren't obvious:
   cache, and `output_tokens`. It is saved with the conversation, starts again with a new chat, and
   is returned by `assistant_open`, `assistant_poll` and `assistant_send`. The app does not show it
   yet. A call the person stops is not counted: Bedrock reports usage at the end of a stream.
+- **The model list** (`list_bedrock_models` in `setup_api.py`) is what every model picker offers:
+  the wizard's, Settings' **Default model** and a project's **Model** through `setup_models`, the
+  chat's through `assistant_models`, which return the same list. It is read live from Bedrock
+  in the configured region: the foundation models of two providers (`byProvider="Anthropic"`,
+  then `"OpenAI"`) and the system-defined inference profiles, page by page. `bedrock_models`
+  turns those into entries, with no Bedrock call of its own, so the tests give it made-up
+  summaries. Each entry is `{id, name, family, version, scope, legacy, provider}`.
+  - **Claude** (`claude_models`, `provider: "anthropic"`): the models from 4.5 on (`MIN_VERSION`),
+    most capable family first (`FAMILIES`) and newest first within a family.
+  - **OpenAI GPT** (`gpt_models`, `provider: "openai"`, `family: "gpt"`), after all the Claude
+    ones: newest version first, then by variant name. A GPT model is recognised by the shape of
+    its id, `openai.gpt-<major>[.<minor>][-<variant>]` with or without a revision such as `-v1:0`
+    at the end, and not from a list of ids, so a model released later is listed without a change
+    here. Two kinds are left out. Any id with `gpt-oss` in it, by name: that is the open-weight
+    models and the `gpt-oss-safeguard` classifiers, later ones included. And any model whose
+    `inputModalities` don't have both `TEXT` and `IMAGE`, or that doesn't say what it takes:
+    agents and the chat send screenshots, which a text-only model refuses. Claude entries are
+    not asked for their modalities.
+  - **How a model is called** is the same for both. Newer models are served only through
+    inference profiles, so `id` is the profile for the region's geography (`us.`, `eu.`,
+    `apac.`; `scope` is that prefix), else the `global.` one (`scope: "global"`, shown as
+    "global routing"), else the bare model id when the model supports `ON_DEMAND`
+    (`scope: "region"`). Only `ACTIVE` profiles count, and a model with no way to call it from
+    the region is not listed. `legacy` is Bedrock's `modelLifecycle.status == "LEGACY"`. No id
+    is listed twice.
+
+  The list says what Bedrock offers in the region, not what the account has been given access
+  to: that is enabled per model in the Bedrock console, and the check below finds out with a
+  real call. A model the list leaves out can still be used by typing its id under **Other model
+  id…**. The defaults are not part of this and stay Claude Sonnet 5 (`DEFAULT_MODEL`,
+  `model_for_region`, `store.default_model`).
 - **The check on a model for the agents** (`model_problem` in `setup_api.py`) is two Converse calls
   of one output token each. The first is a plain "hi": if it fails, Bedrock won't run the model for this account (no access, a
   wrong id, a retired model), and the message says to enable access in the Bedrock console or
