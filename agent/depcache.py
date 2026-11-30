@@ -310,7 +310,8 @@ def _save(project_id: str, key: str, frozen: Path, archive: Path) -> None:
         if packed is None:
             print(f"[factory] dependency cache not saved: the archive could not be packed, or is larger than {MAX_ARCHIVE_BYTES} bytes")
             return
-        import boto3               # here, as in `pack`: only a save needs them
+        # Here, as in `pack`: only a save needs them.
+        import boto3
 
         from factory import config, store
 
