@@ -175,6 +175,35 @@ def _aws_message(exc: Exception) -> str:
     return str(exc) or type(exc).__name__
 
 
+# A tool for the model check to send. No model has to call it; Bedrock only has to take the request.
+PROBE_TOOL = {"toolSpec": {"name": "echo", "description": "Repeat a line of text.",
+                           "inputSchema": {"json": {"type": "object", "properties": {"text": {"type": "string"}},
+                                                    "required": ["text"]}}}}
+
+
+def model_problem(region: str, model_id: str) -> tuple[str, str] | None:
+    """Ask Bedrock whether agents can use `model_id`, with two one-token Converse calls: a plain
+    one, then the same one with a tool definition. None when Bedrock takes both; otherwise
+    (what, Bedrock's error), where what is "access" (Bedrock won't run the model for this account)
+    or "tools" (it runs, and the request with a tool is refused as invalid, so the model takes no
+    tool definitions and an agent, which works through tools, could do nothing with it). The two
+    requests differ only in the tool. Anything else that fails the second call (throttling, a
+    timeout, access) is "access": it doesn't show that the model lacks tool support."""
+    request = {"modelId": model_id, "messages": [{"role": "user", "content": [{"text": "hi"}]}],
+               "inferenceConfig": {"maxTokens": 1}}
+    try:
+        client = boto3.client("bedrock-runtime", region_name=region)
+        client.converse(**request)
+    except (ClientError, BotoCoreError) as exc:
+        return "access", _aws_message(exc)[:200]
+    try:
+        client.converse(**request, toolConfig={"tools": [PROBE_TOOL]})
+    except (ClientError, BotoCoreError) as exc:
+        refused = isinstance(exc, ClientError) and exc.response.get("Error", {}).get("Code") == "ValidationException"
+        return "tools" if refused else "access", _aws_message(exc)[:200]
+    return None
+
+
 def apply_aws(profile: str, region: str) -> None:
     """Make every boto3 client in this process (and the deploy script) use
     `profile` and `region`, and drop anything cached from another account."""
@@ -310,15 +339,18 @@ class SetupApi:
 
     @staticmethod
     def _require_model(region: str, model_id: str) -> None:
-        """Raise unless Bedrock runs `model_id` for this account, by making a one-token call to it."""
+        """Raise unless agents can use `model_id` in this account. Makes two one-token calls to it
+        (`model_problem`): a plain one, which shows Bedrock runs the model here, then one with a tool
+        definition, which a model that can't work as an agent refuses."""
         if not re.fullmatch(r"[A-Za-z0-9.:/_-]{3,200}", model_id or ""):
             raise ValueError("That isn't a Bedrock model id.")
-        try:
-            boto3.client("bedrock-runtime", region_name=region).converse(
-                modelId=model_id, messages=[{"role": "user", "content": [{"text": "hi"}]}], inferenceConfig={"maxTokens": 1})
-        except (ClientError, BotoCoreError) as exc:
-            raise RuntimeError(f"Bedrock wouldn't run {model_id} in {region}: {_aws_message(exc)[:200]} "
-                               "Enable access to it in the Bedrock console, or choose another model.") from None
+        problem = model_problem(region, model_id)
+        if problem and problem[0] == "tools":
+            raise RuntimeError(f"{model_id} can't be used by agents: it doesn't accept tool definitions "
+                               f"({problem[1]}). Choose another model.")
+        if problem:
+            raise RuntimeError(f"Bedrock wouldn't run {model_id} in {region}: {problem[1]} "
+                               "Enable access to it in the Bedrock console, or choose another model.")
 
     def _save_config(self, **fields) -> None:
         try:
@@ -380,14 +412,18 @@ class SetupApi:
                            "fix": "Update Docker Desktop; buildx ships with current versions."})
 
         model_id = (model_id or "").strip() or model_for_region(region)
-        try:
-            boto3.client("bedrock-runtime", region_name=region).converse(
-                modelId=model_id, messages=[{"role": "user", "content": [{"text": "hi"}]}], inferenceConfig={"maxTokens": 1})
+        problem = model_problem(region, model_id)
+        if not problem:
             checks.append({"key": "bedrock", "label": "Bedrock model access", "ok": True, "blocking": False,
                            "detail": model_id, "fix": ""})
-        except (ClientError, BotoCoreError) as exc:
+        elif problem[0] == "tools":
             checks.append({"key": "bedrock", "label": "Bedrock model access", "ok": False, "blocking": False,
-                           "detail": _aws_message(exc)[:200],
+                           "detail": f"{model_id} doesn't accept tool definitions ({problem[1]})",
+                           "fix": "Agents work through tools, so they can't use this model. "
+                                  "Choose a different model below."})
+        else:
+            checks.append({"key": "bedrock", "label": "Bedrock model access", "ok": False, "blocking": False,
+                           "detail": problem[1],
                            "fix": f"In the AWS console, open Bedrock in {region} and enable access to the model "
                                   f"({model_id}), or choose a different model below. Agents can't run without it, "
                                   "but you can deploy first."})
