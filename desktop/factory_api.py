@@ -102,7 +102,7 @@ def _locked(method):
 
 
 class FactoryApi:
-    # Each call from the UI runs on its own thread. Two locks, never taken in the other order:
+    # Each call from the UI runs on its own thread. Two locks, taken in this order when both are:
     #   _factory_lock        one action at a time (`_locked`). Held for the whole action, tracker and code-host requests
     #                        included, so nothing that only reads takes it: the board and the panels load while an action runs.
     #   _factory_state_lock  what this process remembers between calls: the caches below, and where the factory package
