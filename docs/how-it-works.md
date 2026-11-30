@@ -1401,6 +1401,20 @@ Things in it that aren't obvious:
   requests carry no cache point. Bedrock still caches for it without being asked and reports what
   it read and wrote, which the token count below adds up. The short drafting calls
   (`_assistant_complete`) are not cached.
+- **The Assistant's conversation file.** A conversation is one JSON file (`Chat.record`, written by
+  `Chat.save` to a temporary file that then replaces it): `id`, `title`, `created_at`, `active_at`,
+  `messages`, `events` (the newest 400) and `usage`. The `id` is 32 hex characters, made once and
+  never changed. The `title` is made from the person's first message without a model call
+  (`_title`): its first non-empty line with whitespace collapsed, at most 60 characters, cut at
+  the last word boundary with "…" in place of the rest; "Untitled conversation" when that message
+  is screenshots alone. It is set once and a later message does not change it. `created_at` and
+  `active_at` are the times of the first and the newest event. None of the four is part of
+  `messages`, so what the model is sent (`Chat.outgoing`) is as it was. A file from before
+  conversations had these fields holds only `messages`, `events` and `usage`, and carries on as
+  the current conversation: `Chat.__init__` loads it as it is and fills the rest in memory, a new
+  `id`, the `title` from its first `user` event by the same rule, and the times from its first and
+  last event (the file's modification time when an event has none). Loading moves and rewrites
+  nothing, the `.images` folder stays where it is, and the fields reach the file at the next save.
 - **The Assistant's token count.** Each stream's `metadata.usage` is added to the chat's `usage`
   (`Chat.count`), with the fields the factory's counts have: `input_tokens` is all input,
   `cache_read_tokens` and `cache_write_tokens` are the part of it read from and written to the

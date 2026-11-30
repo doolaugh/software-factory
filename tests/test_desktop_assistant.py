@@ -6,6 +6,7 @@ import json
 import subprocess
 import threading
 import time
+from pathlib import Path
 
 import pytest
 from botocore.exceptions import ClientError
@@ -1995,3 +1996,182 @@ def test_what_a_claude_model_is_sent_has_not_changed(monkeypatch):
     assert [r["toolConfig"]["toolChoice"] for r in drafting.requests] == [{"tool": {"name": "draft_issue"}}, {"auto": {}}]
     assert [r["system"][0]["text"] for r in drafting.requests] == [
         "Draft an issue.", "Draft an issue.\n\nAnswer only by calling the draft_issue tool. Do not reply in text."]
+
+
+def saved(api, item_id=""):
+    """The conversation's file, as it is on disk."""
+    return json.loads(api._assistant_chat("demo", item_id).path.read_text())
+
+
+def unnumbered(record):
+    """A conversation's record without the events' version numbers, which count changes and start again when it is loaded."""
+    return {**record, "events": [{k: v for k, v in e.items() if k != "v"} for e in record["events"]]}
+
+
+def answered(api, item_id=""):
+    """Wait for the answer in a project's or an item's chat."""
+    deadline = time.time() + 20
+    while api.assistant_poll("demo", item_id=item_id)["running"]:
+        assert time.time() < deadline, "the assistant never finished"
+        time.sleep(0.02)
+
+
+def test_a_conversation_has_an_id_a_title_and_times_that_are_saved_with_it(origin, monkeypatch):
+    api = Api(origin, [[{"text": "It drops by `ROWS`."}], [{"text": "Yes."}], [{"text": "Still yes."}]])
+    moved, replace = [], Path.replace
+    monkeypatch.setattr(Path, "replace", lambda self, target: (moved.append((self.name, Path(target).name)), replace(self, target))[1])
+    started = time.time()
+    api.assistant_send("demo", "how does tetris drop pieces?")
+    finish(api)
+    first = saved(api)
+    assert sorted(first) == ["active_at", "created_at", "events", "id", "messages", "title", "usage"]
+    assert len(first["id"]) == 32 and int(first["id"], 16) >= 0 and first["title"] == "how does tetris drop pieces?"
+    assert started <= first["created_at"] <= first["active_at"] <= time.time()
+    assert (first["created_at"], first["active_at"]) == (first["events"][0]["at"], first["events"][-1]["at"])
+    chat = api._assistant_chat("demo")
+    assert unnumbered(chat.record()) == unnumbered(first)
+    assert moved == [("demo.tmp", "demo.json")] and not chat.path.with_suffix(".tmp").exists()      # written whole, then put in place
+    assert (chat.id, chat.title, chat.created_at, chat.active_at) == tuple(first[k] for k in ("id", "title", "created_at", "active_at"))
+
+    # A second message is the same conversation, later: its id, title and start stay as they were.
+    time.sleep(0.01)
+    api.assistant_send("demo", "is that the only place?")
+    finish(api)
+    second = saved(api)
+    assert (second["id"], second["title"], second["created_at"]) == (first["id"], first["title"], first["created_at"])
+    assert second["active_at"] > first["active_at"] and second["active_at"] == second["events"][-1]["at"]
+
+    # So it is after a restart, read from the file.
+    AssistantApi._assistant_chats.clear()
+    on_disk = api._assistant_chat("demo").path.read_text()
+    AssistantApi._assistant_chats.clear()
+    chat = api._assistant_chat("demo")
+    assert unnumbered(chat.record()) == unnumbered(second) and chat.path.read_text() == on_disk        # loading writes nothing
+    time.sleep(0.01)
+    api.assistant_send("demo", "sure?")
+    finish(api)
+    third = saved(api)
+    assert (third["id"], third["title"], third["created_at"]) == (first["id"], first["title"], first["created_at"])
+    assert third["active_at"] > second["active_at"]
+
+    # None of it is part of what the model is sent.
+    assert api.sent[-1][2] == [
+        {"role": "user", "content": [{"text": "how does tetris drop pieces?"}]}, {"role": "assistant", "content": [{"text": "It drops by `ROWS`."}]},
+        {"role": "user", "content": [{"text": "is that the only place?"}]}, {"role": "assistant", "content": [{"text": "Yes."}]},
+        {"role": "user", "content": [{"text": "sure?"}]}]
+    assert sorted(api.assistant_poll("demo")) == ["events", "running", "usage", "v"]
+
+    # A new chat is another conversation.
+    api.assistant_reset("demo")
+    assert api._assistant_chat("demo").id != first["id"] and api._assistant_chat("demo").title == ""
+
+
+def test_a_conversation_is_titled_by_the_start_of_its_first_message(origin):
+    title = assistant_api._title
+    assert title("how does tetris drop pieces?") == "how does tetris drop pieces?"
+    assert title("\n\n   Why  is\tthe build   red? \nIt was green yesterday.\n") == "Why is the build red?"
+    assert title("") == title("  \n\t\n") == "Untitled conversation"
+    long = " ".join(["please look at the failing checks"] * 6)[:200]
+    assert len(long) == 200 and title(long) == "please look at the failing checks please look at the…"
+    assert title("x" * 60) == "x" * 60 and title("x" * 61) == "x" * 59 + "…"          # nowhere to break: cut to fit
+    assert title("a" * 59 + " b") == "a" * 59 + "…" and title("a" * 57 + " bcd") == "a" * 57 + "…"
+    for text in (long, "word " * 40, "x" * 200, "ab " * 70):
+        assert len(title(text)) <= 60 and title(text).endswith("…") and not title(text)[:-1].endswith(" ")
+
+    # The chat takes it from the first message and keeps it.
+    api = Api(origin, [[{"text": "Looking."}], [{"text": "Done."}]])
+    api.assistant_send("demo", f"{long}\nand then tell me why")
+    finish(api)
+    assert saved(api)["title"] == "please look at the failing checks please look at the…"
+    api.assistant_send("demo", "a later message is not the title")
+    finish(api)
+    assert saved(api)["title"] == "please look at the failing checks please look at the…"
+
+    # Screenshots alone say nothing to make a title of, and a later message with words doesn't change that.
+    api.assistant_reset("demo")
+    api.script = [[{"text": "A board."}], [{"text": "The Done column."}]]
+    api.assistant_send("demo", "", images=[shot()])
+    finish(api)
+    assert saved(api)["title"] == "Untitled conversation"
+    api.assistant_send("demo", "what is wrong with this column?")
+    finish(api)
+    assert saved(api)["title"] == "Untitled conversation"
+
+
+@pytest.mark.parametrize("item_id", ["", "7"])
+def test_a_conversation_saved_before_it_had_an_id_carries_on_as_the_current_one(origin, tmp_path, item_id):
+    asked = "what is wrong with this column?\nIt was fine yesterday."
+    old = {
+        "messages": [{"role": "user", "content": [{"image": {"format": "png", "source": {"file": "0123456789ab.png"}}}, {"text": asked}]},
+                     {"role": "assistant", "content": [{"text": "The Done column is empty."}]}],
+        "events": [{"id": "aaaaaaaaaa", "type": "user", "v": 1, "at": 1_700_000_000.5, "text": asked,
+                    "images": [{"id": "0123456789ab.png", "name": "board.png"}]},
+                   {"id": "bbbbbbbbbb", "type": "text", "v": 2, "at": 1_700_000_042.25, "text": "The Done column is empty."}],
+        "usage": {"input_tokens": 120, "output_tokens": 9, "cache_read_tokens": 100, "cache_write_tokens": 0}}
+    chats = tmp_path / "chats"
+    path = chats / "demo" / "items" / "7.json" if item_id else chats / "demo.json"
+    images = path.with_suffix(".images")
+    images.mkdir(parents=True)
+    (images / "0123456789ab.png").write_bytes(PNG)
+    path.write_text(json.dumps(old))
+    before = sorted(str(p.relative_to(chats)) for p in chats.rglob("*"))
+
+    # It opens as the current conversation, with everything in it, and opening it changes nothing on disk.
+    api = Api(origin, [[{"text": "Since the last deploy."}]])
+    opened = api.assistant_open("demo", item_id)
+    assert opened["events"] == old["events"] and opened["usage"] == old["usage"] and not opened["running"]
+    assert api.assistant_image("demo", "0123456789ab.png", item_id) == f"data:image/png;base64,{PNG_BASE64}"
+    chat = api._assistant_chat("demo", item_id)
+    assert (chat.path, chat.images) == (path, images) and json.loads(path.read_text()) == old
+    assert sorted(str(p.relative_to(chats)) for p in chats.rglob("*")) == before
+    assert len(chat.id) == 32 and chat.title == "what is wrong with this column?"
+    assert (chat.created_at, chat.active_at) == (1_700_000_000.5, 1_700_000_042.25)
+    conversation_id = chat.id
+
+    # The next message continues it: the model is sent what was said before, screenshot included.
+    api.assistant_send("demo", "since when?", item_id)
+    answered(api, item_id)
+    assert api.sent[-1][2] == [
+        {"role": "user", "content": [{"image": {"format": "png", "source": {"bytes": PNG}}}, {"text": asked}]},
+        old["messages"][1], {"role": "user", "content": [{"text": "since when?"}]}]
+    events = api.assistant_open("demo", item_id)["events"]
+    assert events[:2] == old["events"] and [e["type"] for e in events[2:]] == ["user", "text"]
+
+    # From then on its file has the new fields, around what it held.
+    now = json.loads(path.read_text())
+    assert sorted(now) == ["active_at", "created_at", "events", "id", "messages", "title", "usage"]
+    assert (now["id"], now["title"], now["created_at"]) == (conversation_id, "what is wrong with this column?", 1_700_000_000.5)
+    assert now["active_at"] == now["events"][-1]["at"] > 1_700_000_042.25
+    assert now["messages"][:2] == old["messages"] and now["events"][:2] == old["events"] and len(now["messages"]) == 4
+    assert now["usage"] == old["usage"]             # the test double reports no tokens
+    assert [f.read_bytes() for f in images.iterdir()] == [PNG]
+    assert not [p for p in tmp_path.rglob("history*")]
+
+    # And it is that conversation after a restart.
+    AssistantApi._assistant_chats.clear()
+    assert unnumbered(api._assistant_chat("demo", item_id).record()) == unnumbered(now)
+
+
+def test_an_older_conversation_without_times_or_words_is_still_given_its_fields(tmp_path):
+    chats = tmp_path / "chats"
+    chats.mkdir()
+
+    # Events that carry no time: the file's own age stands in. Screenshots alone: no words for a title.
+    (chats / "demo.json").write_text(json.dumps({
+        "messages": [{"role": "user", "content": [{"image": {"format": "png", "source": {"file": "0123456789ab.png"}}}]},
+                     {"role": "assistant", "content": [{"text": "A board."}]}],
+        "events": [{"id": "aaaaaaaaaa", "type": "user", "v": 1, "text": "", "images": [{"id": "0123456789ab.png", "name": "board.png"}]},
+                   {"id": "bbbbbbbbbb", "type": "text", "v": 2, "text": "A board."}]}))
+    written = (chats / "demo.json").stat().st_mtime
+    chat = assistant_api.Chat("demo")
+    assert chat.title == "Untitled conversation" and chat.created_at == chat.active_at == written and len(chat.id) == 32
+
+    # Nothing said by the person yet (only what the app noted): the first message will name it.
+    (chats / "other.json").write_text(json.dumps({"messages": [], "events": [{"id": "cccccccccc", "type": "note", "v": 1, "at": 5.0, "text": "Stopped."}]}))
+    chat = assistant_api.Chat("other")
+    assert chat.title == "" and (chat.created_at, chat.active_at) == (5.0, 5.0)
+
+    # No file at all: a new conversation, starting now.
+    before = time.time()
+    chat = assistant_api.Chat("fresh")
+    assert chat.title == "" and before <= chat.created_at == chat.active_at <= time.time() and not chat.path.exists()

@@ -50,6 +50,8 @@ MAX_IMAGE_BYTES = 3_750_000    # Bedrock's limit for one image
 MAX_HISTORY_IMAGES = 20        # Bedrock's limit for one request; older screenshots are left out of what is sent
 IMAGE_ID = re.compile(r"[0-9a-f]{12}\.(png|jpeg|gif|webp)")
 IMAGE_GONE = "[The person attached a screenshot here. It is no longer part of the conversation.]"
+MAX_TITLE = 60                 # characters of a conversation's title
+UNTITLED = "Untitled conversation"
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", ".next", "target"}
 OPENABLE = re.compile(r"^(http://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(/\S*)?|https://github\.com/\S*)$")
 
@@ -350,6 +352,21 @@ def _read_images(images) -> list[dict]:
     return read
 
 
+def _title(text: str) -> str:
+    """A conversation's title, made from the person's first message without asking a model: its first line
+    that says anything, with whitespace collapsed, cut at a word boundary to MAX_TITLE characters at most
+    (the "…" that marks the cut included). A message of screenshots alone has no words to take."""
+    line = next((" ".join(line.split()) for line in (text or "").splitlines() if line.strip()), "")
+    if not line:
+        return UNTITLED
+    if len(line) <= MAX_TITLE:
+        return line
+    start, cut = line[:MAX_TITLE - 1], line[MAX_TITLE - 1]
+    if cut != " " and " " in start:      # the cut fell inside a word: leave that word out
+        start = start.rsplit(" ", 1)[0]
+    return start.rstrip() + "…"
+
+
 def _system_blocks(system: str, cache: bool) -> list[dict]:
     """The chat's system prompt as Bedrock takes it, in two blocks: SYSTEM, which is the same bytes in every
     call, and after it the facts that change (the checkout's state, the item's status). The cache point goes
@@ -383,7 +400,12 @@ def _shell() -> str:
 
 class Chat:
     """One project's conversation: the Bedrock message list, the events the UI
-    shows, and anything the assistant left running."""
+    shows, and anything the assistant left running.
+
+    It has an identity of its own, saved with it (record()): `id`, which never changes; `title`, the start of
+    the person's first message (_title); `created_at` and `active_at`, the times of its first and its newest
+    event. None of these is part of `messages`, so the model is never sent them. A file saved before
+    conversations had them is loaded as it is and given them in memory; they reach the file at the next save()."""
 
     def __init__(self, project_id: str, item_id: str = ""):
         self.project_id, self.item_id = project_id, item_id
@@ -395,6 +417,20 @@ class Chat:
             saved = {}
         self.messages: list[dict] = saved.get("messages", [])
         self.events: list[dict] = saved.get("events", [])
+        # The conversation's identity. A file from before it had one lacks all four, and they are worked out
+        # here from what it does hold; nothing is written until the next save().
+        self.id: str = saved.get("id") or uuid.uuid4().hex
+        title = saved.get("title")
+        if not isinstance(title, str):
+            said = next((e for e in self.events if e.get("type") == "user"), None)
+            title = _title(said.get("text") or "") if said else ""      # with nothing said yet, the next message names it
+        self.title: str = title
+        try:
+            written = self.path.stat().st_mtime
+        except OSError:
+            written = time.time()
+        self.created_at: float = saved.get("created_at") or (self.events[0].get("at") if self.events else None) or written
+        self.active_at: float = saved.get("active_at") or (self.events[-1].get("at") if self.events else None) or written
         # What the model calls of this conversation used. input_tokens is all input, cached or not; the two cache
         # counts are the part of it read from Bedrock's prompt cache and written to it (as in agent/events.py).
         self.usage: dict = {key: int((saved.get("usage") or {}).get(key) or 0)
@@ -422,6 +458,9 @@ class Chat:
         with self.lock:
             self.version += 1
             event = {"id": uuid.uuid4().hex[:10], "type": type_, "v": self.version, "at": time.time(), **fields}
+            if not self.events:
+                self.created_at = event["at"]
+            self.active_at = event["at"]
             self.events.append(event)
             return event
 
@@ -512,9 +551,17 @@ class Chat:
             while self.messages and (self.messages[0]["role"] != "user" or any("toolResult" in b for b in self.messages[0]["content"])):
                 self.messages.pop(0)
 
+    def record(self) -> dict:
+        """The conversation as it is written to disk."""
+        with self.lock:
+            return {"id": self.id, "title": self.title, "created_at": self.created_at, "active_at": self.active_at,
+                    "messages": self.messages, "events": self.events[-400:], "usage": dict(self.usage)}
+
     def save(self) -> None:
         with self.lock:
-            data = {"messages": self.messages, "events": self.events[-400:], "usage": dict(self.usage)}
+            if self.events:
+                self.active_at = self.events[-1].get("at") or self.active_at
+            data = self.record()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(data))
@@ -613,6 +660,7 @@ class AssistantApi:
             if chat.running:
                 raise RuntimeError("The assistant is still answering. Stop it first, or wait.")
             shown = chat.add_user_text(text, images)
+            chat.title = chat.title or _title(text)      # set once, by the person's first message
             chat.running, chat.stop = True, False
             chat.emit("user", text=text, **({"images": shown} if shown else {}))
         threading.Thread(target=self._assistant_run, args=(chat,), daemon=True).start()
