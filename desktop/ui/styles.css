@@ -1346,44 +1346,87 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 .as-model-note { flex-shrink: 100; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-weight: 500; color: var(--amber); white-space: nowrap; }
 /* A narrow panel takes room from the bar in this order: the checkout path (cut short, then gone), the
    dropdown and the "Other model id…" box down to their 130px floor, the "Model" label, the bar's own
-   padding. "New chat" never moves out. An item's compact bar has no model picker: there only the path
+   padding. "New chat" and History never move out. An item's compact bar has no model picker: there only the path
    gives way, in the same two steps, and the buttons after it keep their width. */
 .as-ws-slot { display: flex; min-width: 0; container: as-ws / inline-size; }   /* the spacer, with the path in it: it gets only what is left over */
 .as-ws-slot .meta-link { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 @container as-ws (max-width: 72px) { .as-ws-slot .meta-link { display: none; } }   /* too little left to say anything */
 /* These widths are the bar's content box, 40px less than the panel. A container can't restyle itself,
    so its padding and gaps are pulled in from its children. With the text box showing, each step comes
-   140px sooner, and under 400px of panel the two fields share what is left rather than push "New chat" out. */
+   140px or more sooner, and under 400px of panel the two fields share what is left rather than push "New chat" out. */
 .as-bar:not(.compact) { container: as-bar / inline-size; }
 /* "Turn into issues" gives way before the model picker does: a shorter label first, then out of a bar too
    narrow to hold it beside the picker's 130px floor. Widen the panel to get it back. */
 #as-issues { flex: none; white-space: nowrap; }
 #as-issues .as-short { display: none; }
+/* History is its word while the bar has room for the whole of "Turn into issues", and a clock from where that
+   shortens. In an item's compact bar it is always the clock, so the buttons there keep their width. It never
+   leaves the bar. It and "New chat" have no outline, so they stand closer together than the bar's gap. */
+#as-history { flex: none; margin-right: -10px; white-space: nowrap; }
+#as-history svg { display: none; }
+#as-history.on { background: var(--bg-active); color: var(--text); }
+.as-bar.compact #as-history { width: 29px; padding: 0; justify-content: center; }
+.as-bar.compact #as-history svg { display: block; }
+.as-bar.compact #as-history .as-history-label { display: none; }
 @container as-bar (max-width: 600px) {
   #as-issues .as-long { display: none; }
   #as-issues .as-short { display: inline; }
+  #as-history { width: 29px; padding: 0; justify-content: center; }
+  #as-history svg { display: block; }
+  #as-history .as-history-label { display: none; }
 }
 @container as-bar (max-width: 420px) { #as-issues { display: none; } }
 @container as-bar (max-width: 300px) {
   .as-model label, .as-model-note { display: none; }   /* the select carries aria-label="Model" */
 }
-@container as-bar (max-width: 250px) {
+@container as-bar (max-width: 270px) {
   .as-model { margin-left: -8px; }
   .as-ws-slot { margin-inline: -6px; }
   #as-reset { margin-right: -8px; }
 }
-@container as-bar (max-width: 440px) {
+/* The narrowest panel: the two buttons' own padding is the last room there is beside the dropdown's floor. */
+@container as-bar (max-width: 230px) {
+  .as-ws-slot { margin-inline: -9px; }
+  #as-history { width: 26px; }
+  #as-reset { padding: 0 6px; margin-right: -14px; }
+}
+@container as-bar (max-width: 500px) {
   .as-model:has(input:not([hidden])) :is(label, .as-model-note) { display: none; }
 }
-@container as-bar (max-width: 390px) {
+@container as-bar (max-width: 410px) {
   .as-bar:has(.as-model input:not([hidden])) .as-model { margin-left: -8px; }
   .as-bar:has(.as-model input:not([hidden])) .as-ws-slot { margin-inline: -6px; }
   .as-bar:has(.as-model input:not([hidden])) #as-reset { margin-right: -8px; }
+}
+@container as-bar (max-width: 380px) {
+  .as-bar:has(.as-model input:not([hidden])) .as-ws-slot { margin-inline: -9px; }
+  .as-bar:has(.as-model input:not([hidden])) #as-history { width: 26px; }
+  .as-bar:has(.as-model input:not([hidden])) #as-reset { padding: 0 6px; margin-right: -14px; }
 }
 @container as-bar (max-width: 359px) {
   .as-model:has(input:not([hidden])) :is(select, input) { min-width: 56px; }
 }
 .as .conversation { padding-top: 20px; }
+/* The History view (assistant.js): the chat's past conversations, in place of the conversation and the composer. */
+.as-history { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.as-history-head, .as-history-list > * { width: min(820px, 100% - 48px); margin-inline: auto; }
+.as-history-head { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 18px 0 12px; }
+.as-history-head h3 { margin: 0; min-width: 0; font: 700 17px var(--display); letter-spacing: -0.01em; }
+.as-history-head .btn { flex: none; }
+.as-history-list { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; padding-bottom: 24px; }
+.as-history-rows { flex: none; display: flex; flex-direction: column; border: 1.5px solid var(--line); border-radius: 14px; overflow: hidden; }
+.as-history-item + .as-history-item { border-top: 1.5px solid var(--line); }
+/* The title has the row to itself in a narrow panel: the date and the count go under it. */
+.as-history-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 16px; width: 100%; padding: 11px 14px; border: 0; background: var(--panel); text-align: left; font-size: 13px; }
+.as-history-row:hover { background: var(--bg-hover); }
+.as-history-row:focus-visible { outline: 2.5px solid var(--accent); outline-offset: -2.5px; }
+.as-history-item:first-child .as-history-row { border-radius: 12px 12px 0 0; }
+.as-history-item:last-child .as-history-row { border-radius: 0 0 12px 12px; }
+.as-history-item:only-child .as-history-row { border-radius: 12px; }
+.as-history-title { flex: 1 1 220px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.as-history-meta { flex: none; display: flex; gap: 6px; color: var(--text-muted); font-size: 12px; white-space: nowrap; }
+.as-history-date + .as-history-count::before { content: "·"; margin-right: 6px; color: var(--text-faint); }
+.as-history-empty { margin-block: auto; text-align: center; color: var(--text-muted); line-height: 1.6; }
 .as .composer { flex: none; }
 .as-empty { margin: 9vh auto 0; width: min(620px, 100% - 48px); display: flex; flex-direction: column; gap: 10px; text-align: center; }
 .as-empty h3 { margin: 0; font: 700 22px var(--display); letter-spacing: -0.02em; }
@@ -1486,6 +1529,8 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 .as-bar.compact > .btn { flex: none; }   /* the checkout path gives way to the buttons (.as-ws-slot), never the other way round */
 .dr-main .as .turn, .dr-main .as .composer, .dr-main .as-empty { width: calc(100% - 32px); }
 .dr-main .as .composer { margin-bottom: 14px; }
+.dr-main .as-history-head, .dr-main .as-history-list > * { width: calc(100% - 32px); }
+.dr-main .as-history-head { padding-top: 14px; }
 .dr-main .as-empty { margin-top: 5vh; }
 .dr-main .as-empty h3 { font-size: 18px; }
 .dr-main .as-chips .chip { font-size: 12.5px; text-align: left; border-radius: 14px; }

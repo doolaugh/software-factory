@@ -43,6 +43,9 @@
     attached: {},         // chat -> screenshots waiting to go with the next message: [{ name, data }], data a data URL
     attaching: Promise.resolve(),   // settles when every picked, pasted or dropped file has been read
     shots: new Map(),     // image id -> the <img> showing it, kept so re-renders don't reload it
+    // The History view, shown in place of the conversation: `list` is what assistant_history() returned (null
+    // while it loads), `error` why it didn't, `asked` counts the loads so that only the latest one is shown.
+    history: { open: false, list: null, error: "", asked: 0, scroll: null },
   };
   const chatKey = (project = A.project, item = A.item) => `${project}#${item || ""}`;
 
@@ -62,6 +65,7 @@
   // model. Bedrock takes PNG, JPEG, GIF and WebP up to 3.75 MB each; anything else the webview can
   // draw, and anything bigger (a Retina screenshot easily is), is redrawn smaller here first.
   const SHOT = { max: 4, bytes: 3_750_000, edge: 2560, types: ["image/png", "image/jpeg", "image/gif", "image/webp"] };
+  const HISTORY_ICON = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 5.7A5.5 5.5 0 1 1 2.8 9.9M2.9 2.6v3.2h3.2M8 5.2V8l1.9 1.3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   const SHOT_ICON = '<svg viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/><circle cx="5.75" cy="6.5" r="1.1" fill="currentColor"/><path d="m2.5 11.5 3.5-3 2.5 2 2-1.75 3 2.75" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>';
   const attached = (key = chatKey()) => A.attached[key] || (A.attached[key] = []);
   const dataBytes = (url) => Math.floor((url.length - url.indexOf(",") - 1) * 3 / 4);
@@ -320,9 +324,17 @@
           </div>`}
           <span class="spacer as-ws-slot">${ws}</span>
           <button class="btn btn-secondary btn-sm" id="as-issues" title="Turn into issues: draft issues from what you've discussed here. You check them before any is filed." aria-label="Turn into issues"><span class="as-long">Turn into issues</span><span class="as-short">Issues</span></button>
+          <button class="btn btn-ghost btn-sm" id="as-history" title="History: the past conversations of this chat, kept on this Mac" aria-label="History" aria-expanded="false" aria-controls="as-history-view">${HISTORY_ICON}<span class="as-history-label">History</span></button>
           <button class="btn btn-ghost btn-sm" id="as-reset">New chat</button>
         </div>
         <div class="conversation" id="as-convo"><div class="loading"><span class="spinner"></span>Loading…</div></div>
+        <section class="as-history" id="as-history-view" aria-label="History" hidden>
+          <div class="as-history-head">
+            <h3>History</h3>
+            <button type="button" class="btn btn-secondary btn-sm" id="as-history-back">Back to chat</button>
+          </div>
+          <div class="as-history-list" id="as-history-list"></div>
+        </section>
         <form class="composer" id="as-form">
           <div class="as-attached" id="as-attached" hidden></div>
           <textarea id="as-input" rows="1" placeholder="${A.item ? "Ask about this item, or ask for a fix…" : "Ask about the code, or ask to run it locally…"}"></textarea>
@@ -375,6 +387,8 @@
     $("#as-ws").onclick = () => call("assistant_reveal", A.project).catch(() => {});
     $("#as-reset").onclick = reset;
     $("#as-issues").onclick = draftIssues;
+    $("#as-history").onclick = () => (A.history.open ? closeHistory(true) : openHistory());
+    $("#as-history-back").onclick = () => closeHistory(true);
     $("#as-convo").addEventListener("click", (e) => {
       const approve = e.target.closest("[data-approve]");
       if (approve) {
@@ -592,6 +606,89 @@
     try { await call("assistant_reset", A.project, A.item); } catch { return; }
     A.events = []; A.v = 0; A.running = false; A.open.clear(); A.answered.clear();
     renderConvo(true);
+    if (A.history.open) loadHistory();   // the conversation just put away is in the list now
+  }
+
+  // ---------------------------------------------------------------- history
+  // The past conversations of this chat (the ones "New chat" put away), listed in place of the conversation
+  // and the composer. The conversation underneath keeps polling and repainting, and nothing typed is lost.
+
+  /** When a conversation was last active: a short local date, with the time when that is today. */
+  function historyDate(at) {
+    const date = new Date(at * 1000), now = new Date();
+    if (!at || Number.isNaN(date.getTime())) return "";
+    if (date.toDateString() === now.toDateString()) return date.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+    return date.toLocaleDateString(undefined, { month: "short", day: "numeric", ...(date.getFullYear() === now.getFullYear() ? {} : { year: "numeric" }) });
+  }
+
+  function historyRowHtml(c) {
+    const n = Number(c.messages) || 0, date = historyDate(c.active_at);
+    return `
+      <div class="as-history-item" role="listitem">
+        <button type="button" class="as-history-row" data-history-open="${esc(c.id)}">
+          <span class="as-history-title">${esc(c.title)}</span>
+          <span class="as-history-meta">
+            ${date ? `<span class="as-history-date" title="Last active ${esc(new Date(c.active_at * 1000).toLocaleString())}">${esc(date)}</span>` : ""}
+            <span class="as-history-count">${esc(`${n} message${n === 1 ? "" : "s"}`)}</span>
+          </span>
+        </button>
+      </div>`;
+  }
+
+  function renderHistory() {
+    const el = $("#as-history-list");
+    if (!el) return;
+    const H = A.history;
+    el.innerHTML = H.error ? `<div class="dr-note bad">${esc(H.error)}</div>`
+      : !H.list ? '<div class="loading"><span class="spinner"></span>Loading…</div>'
+      : !H.list.length ? '<p class="as-history-empty">No past conversations yet. New chat saves the current one here.</p>'
+      : `<div class="as-history-rows" role="list">${H.list.map(historyRowHtml).join("")}</div>`;
+  }
+
+  /** Read the list for the chat that is open now. An answer that comes back after the view was closed, or after
+      a later load was started, is dropped. */
+  async function loadHistory() {
+    const H = A.history, asked = ++H.asked;
+    H.list = null; H.error = "";
+    renderHistory();
+    let list = [], error = "";
+    try { list = (await api().assistant_history(A.project, A.item)).conversations || []; } catch (e) { error = errMsg(e) || "The history couldn't be read."; }
+    if (asked !== H.asked || !H.open) return;
+    H.list = list; H.error = error;
+    renderHistory();
+  }
+
+  function openHistory() {
+    const view = $("#as-history-view"), convo = $("#as-convo"), form = $("#as-form");
+    if (!view || !convo || !form) return;
+    // Where the conversation was scrolled to: a hidden element has no scroll position to come back to.
+    A.history.scroll = { top: convo.scrollTop, pinned: convo.scrollHeight - convo.scrollTop - convo.clientHeight < 80 };
+    A.history.open = true;
+    convo.hidden = form.hidden = true;
+    view.hidden = false;
+    const button = $("#as-history");
+    button.setAttribute("aria-expanded", "true");
+    button.classList.add("on");
+    loadHistory();
+  }
+
+  /** Back to the conversation, as it is now, and the composer with whatever was typed in it. `focus` puts the
+      caret back in the composer. Safe to call with the view closed or the chat's elements already gone. */
+  function closeHistory(focus = false) {
+    const H = A.history, was = H.scroll;
+    if (!H.open) return;
+    H.open = false; H.asked++; H.list = null; H.error = ""; H.scroll = null;
+    const view = $("#as-history-view"), convo = $("#as-convo"), form = $("#as-form");
+    if (!view || !convo || !form) return;
+    view.hidden = true;
+    convo.hidden = form.hidden = false;
+    $("#as-history-list").innerHTML = "";
+    const button = $("#as-history");
+    button?.setAttribute("aria-expanded", "false");
+    button?.classList.remove("on");
+    if (was) convo.scrollTop = was.pinned ? convo.scrollHeight : was.top;
+    const input = $("#as-input");
+    if (input) { autosize(input); if (focus) input.focus(); }
   }
 
   async function loadSuggestions(project) {
@@ -626,6 +723,7 @@
     A.given = opts.suggestions || null;
     A.shown = true;
     A.customModel = false;
+    closeHistory();   // the skeleton starts on the conversation, whichever chat was showing before
     const key = chatKey();
     skeleton(el);
     let info;
@@ -647,14 +745,24 @@
     loadSuggestions(project);
   }
 
-  function hide() { A.shown = false; clearTimeout(A.timer); }
+  function hide() { A.shown = false; clearTimeout(A.timer); closeHistory(); }
 
   /** Put text in the composer, e.g. from an item's "Ask the assistant" button. */
   function prefill(project, text, item = "") {
     A.drafts[chatKey(project, item)] = text;
     const input = $("#as-input");
-    if (input && A.shown && chatKey(project, item) === chatKey()) { input.value = text; autosize(input); input.focus(); }
+    if (input && A.shown && chatKey(project, item) === chatKey()) { closeHistory(); input.value = text; autosize(input); input.focus(); }
   }
+
+  // Escape in the History view goes back to the chat. It is taken here, on the way down, so that the app's own
+  // Escape (which closes the item's panel) does not run as well. A dialog or the setup wizard on top keeps its Escape.
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape" || !A.shown || !A.history.open || !$("#as-history-view")?.getClientRects().length) return;
+    if (document.querySelector(".modal:not([hidden])") || window.Setup?.isOpen?.()) return;
+    e.preventDefault();
+    e.stopPropagation();
+    closeHistory(true);
+  }, true);
 
   document.addEventListener("DOMContentLoaded", () => $("#as-issues-form")?.addEventListener("submit", fileIssues));
   if (document.readyState !== "loading") $("#as-issues-form")?.addEventListener("submit", fileIssues);

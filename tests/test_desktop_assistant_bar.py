@@ -32,17 +32,28 @@ window.CA = {
   api: () => backend, call: (name, ...args) => backend[name](...args), toast() {}, errMsg: (e) => String(e),
   ICONS: new Proxy({}, { get: () => "" }), autosize() {},
 };
+// What is on top at a point of the page: the element a click there goes to.
+window.hit = (x, y) => document.elementFromPoint(x, y)?.closest("button")?.id || "";
 """
 
-# Each part's box, or null when it takes no room; `cut` says the path ends in an ellipsis.
+# Each part's box, or null when it takes no room; `cut` says the path ends in an ellipsis. `history` also says
+# what a click in its middle lands on (`hit`), whether it shows its word or only its icon, and its name.
+HISTORY = """(box) => {
+  const el = document.querySelector("#as-history"), b = el.getBoundingClientRect(), at = box("#as-history");
+  const word = el.querySelector(".as-history-label").getBoundingClientRect(), icon = el.querySelector("svg").getBoundingClientRect();
+  return at && { ...at, hit: window.hit((b.left + b.right) / 2, (b.top + b.bottom) / 2), word: word.width > 0, icon: icon.width > 0,
+                 name: el.getAttribute("aria-label"), title: el.title };
+}"""
 MEASURE = """() => {
+  const history = """ + HISTORY + """;
   const box = (s) => {
     const el = document.querySelector(s), b = el?.getBoundingClientRect();
     return b && b.width && b.height ? { left: b.left, right: b.right, width: b.width } : null;
   };
   const ws = document.querySelector("#as-ws");
   return { height: document.querySelector(".as-bar").getBoundingClientRect().height, cut: ws.scrollWidth > ws.clientWidth,
-           label: box(".as-model label"), select: box("#as-model"), input: box("#as-model-id"), path: box("#as-ws"), reset: box("#as-reset") };
+           label: box(".as-model label"), select: box("#as-model"), input: box("#as-model-id"), path: box("#as-ws"),
+           history: history(box), reset: box("#as-reset") };
 }"""
 
 
@@ -66,10 +77,19 @@ def measure(page, width):
 
 def assert_fits(bar, width):
     """One row, in order, nothing over anything else, nothing past the panel's right edge."""
-    shown = [bar[part] for part in ("label", "select", "input", "path", "reset") if bar[part]]
+    shown = [bar[part] for part in ("label", "select", "input", "path", "history", "reset") if bar[part]]
     for left, right in zip(shown, shown[1:]):
         assert left["right"] <= right["left"] + 0.5, (width, bar)
     assert bar["reset"] and bar["reset"]["right"] <= width, (width, bar)
+    assert_history_is_there(bar, width)
+
+
+def assert_history_is_there(bar, width):
+    """History is in the bar and takes a click, as its word or as an icon that is still named."""
+    history = bar["history"]
+    assert history and history["hit"] == "as-history" and history["width"] >= 24, (width, bar)
+    assert history["word"] != history["icon"], (width, bar)
+    assert history["name"] == "History" and history["title"].startswith("History"), (width, bar)
 
 
 @pytest.mark.parametrize("scheme", ["light", "dark"])
@@ -86,6 +106,7 @@ def test_the_dropdown_keeps_its_floor_and_the_path_then_the_label_give_way(brows
         # The label goes only after the path has.
         assert bar["label"] or not bar["path"], (width, bar)
     assert bars[900]["path"] and not bars[900]["cut"] and bars[900]["label"]
+    assert bars[900]["history"]["word"] and bars[260]["history"]["icon"]   # its word with all the room, an icon in the narrowest panel
     assert any(bar["path"] and bar["cut"] for bar in bars.values())
     assert not bars[400]["path"] and not bars[260]["path"] and not bars[260]["label"]
     assert page.get_by_role("combobox", name="Model").count() == 1   # still named with its label hidden
@@ -111,13 +132,14 @@ def test_the_other_model_id_box_keeps_the_same_floor_and_new_chat_stays_in(brows
     page.close()
 
 
-# An item's compact bar: the path, any buttons after it, "New chat". No model picker.
+# An item's compact bar: the path, any buttons after it, History, "New chat". No model picker.
 ITEM_WIDTHS = [640, 520, 468, 400, 340, 300]   # the item panel; 300px is the narrowest it gets (--drawer-min)
 HIDE_AT = 72   # with this much room or less the path says nothing worth showing
 # Stands in for a second button in the bar, such as "Turn into issues": 122px wide whatever the fonts here are.
 SECOND_BUTTON = '<button class="btn btn-secondary btn-sm" id="as-issues" style="width:122px;padding:0;justify-content:center">Turn into issues</button>'
 # `inner` is the bar inside its padding, `room` what the buttons leave for the path.
 ITEM_MEASURE = """() => {
+  const history = """ + HISTORY + """;
   const box = (s) => {
     const el = document.querySelector(s), b = el?.getBoundingClientRect();
     return b && b.width && b.height ? { left: b.left, right: b.right, width: b.width, height: b.height } : null;
@@ -126,7 +148,7 @@ ITEM_MEASURE = """() => {
   const ws = document.querySelector("#as-ws");
   return { height: bar.height, inner: { left: bar.left + parseFloat(style.paddingLeft), right: bar.right - parseFloat(style.paddingRight) },
            room: document.querySelector(".as-ws-slot").getBoundingClientRect().width, cut: ws.scrollWidth > ws.clientWidth,
-           path: box("#as-ws"), second: box("#as-issues"), reset: box("#as-reset") };
+           path: box("#as-ws"), second: box("#as-issues"), history: history(box), reset: box("#as-reset") };
 }"""
 
 
@@ -143,7 +165,7 @@ def test_an_items_compact_bar_cuts_the_path_at_its_end_and_never_at_the_left(bro
     # measured both ways with a second button whose width doesn't depend on the fonts here.
     page.evaluate("() => document.querySelector('#as-issues')?.remove()")
     if second_button:
-        page.evaluate("(html) => document.querySelector('#as-reset').insertAdjacentHTML('beforebegin', html)", SECOND_BUTTON)
+        page.evaluate("(html) => document.querySelector('#as-history').insertAdjacentHTML('beforebegin', html)", SECOND_BUTTON)
     bars = {w: measure_item(page, w) for w in ITEM_WIDTHS}
     wide = bars[640]
     whole = wide["path"]["width"]
@@ -153,13 +175,15 @@ def test_an_items_compact_bar_cuts_the_path_at_its_end_and_never_at_the_left(bro
         assert inner == {"left": 12, "right": width - 12}, (width, bar)
         assert bar["height"] == wide["height"], (width, bar)
         # One row, in order, nothing over anything else, all of it inside the bar's padding.
-        shown = [bar[part] for part in ("path", "second", "reset") if bar[part]]
+        shown = [bar[part] for part in ("path", "second", "history", "reset") if bar[part]]
         for left, right in zip(shown, shown[1:]):
             assert left["right"] <= right["left"] + 0.5, (width, bar)
         assert shown[0]["left"] >= inner["left"] - 0.5, (width, bar)
+        assert_history_is_there(bar, width)
+        assert bar["history"]["icon"], (width, bar)   # an icon at every width: the compact bar's buttons don't change size
         # The buttons are where they are with all the room: full width, against the right edge.
         assert bar["reset"]["right"] == pytest.approx(inner["right"], abs=0.5), (width, bar)
-        for part in ("second", "reset"):
+        for part in ("second", "history", "reset"):
             if wide[part]:
                 assert bar[part]["width"] == wide[part]["width"], (width, bar)
                 assert width - bar[part]["right"] == pytest.approx(640 - wide[part]["right"], abs=0.5), (width, bar)

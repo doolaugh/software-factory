@@ -7,7 +7,8 @@ It serves desktop/ui/ exactly as the app does and stands in for the desktop brid
 `pywebview.api.<method>(...)` the page makes is run on the real `Api` class. Underneath that,
 nothing is real: AWS is moto's in-memory fake, GitHub and every other network call is refused,
 the tracker is in memory, and ~/.cloudagent is a throwaway folder. There is one project, "demo",
-with a few work items. Everything is forgotten when the server stops.
+with a few work items and a few past conversations in its chat's History. Everything is forgotten
+when the server stops.
 
 It is for reproducing and checking UI behavior (does this click save? does that form reload the
 page?) without an AWS account, by hand or with a script in a headless browser. Two helpers are
@@ -26,6 +27,8 @@ import os
 import sys
 import tempfile
 import threading
+import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -42,7 +45,7 @@ for name in ("AWS_PROFILE", "AWS_SESSION_TOKEN", "GITHUB_TOKEN", "CLOUDAGENT_ARN
 import boto3  # noqa: E402
 from moto import mock_aws  # noqa: E402
 
-from desktop import app, assistant_api, setup_api  # noqa: E402
+from desktop import app, assistant_api, chat_history, setup_api  # noqa: E402
 from factory import http, store, trackers  # noqa: E402
 from factory.trackers.base import DependencyError, Issue, Tracker  # noqa: E402
 
@@ -214,6 +217,61 @@ def seed() -> None:
     for n in range(1, 11):   # what the agent saw: a row of screenshots, wider than a small window
         bucket.put_object(Bucket="factory-demo", Key=f"runs/demo/102/attempt-1/screenshot-{n:02d}.png", Body=base64.b64decode(PIXEL),
                           Metadata={"page": "http://localhost:3000/login", "size": "1280x800"})
+    seed_history()
+
+
+def seed_history() -> None:
+    """Past conversations for the chat's History: four of the project's chat, one of them with a screenshot,
+    and one of the chat of the item in review. They are written as "New chat" writes them, into the
+    throwaway home folder."""
+    history = chat_history.LocalHistory(assistant_api.CHATS)
+    now = time.time()
+
+    def archive(item_id: str, ago: float, turns: list[tuple[str, str]], shot: bool = False) -> None:
+        """One conversation that ended `ago` seconds ago: what the person asked and what the assistant
+        answered, a minute apart. With `shot`, the first message has a screenshot attached."""
+        ident, started = uuid.uuid4().hex, now - ago - 60 * (2 * len(turns) - 1)
+        images, shown, attached = None, {}, []
+        if shot:
+            image_id = f"{uuid.uuid4().hex[:12]}.png"
+            images = Path(tempfile.mkdtemp(dir=HOME))
+            (images / image_id).write_bytes(base64.b64decode(PIXEL))
+            shown = {"images": [{"id": image_id, "name": "search-page.png"}]}
+            attached = [{"image": {"format": "png", "source": {"file": image_id}}}]
+        events, messages = [], []
+        for asked, answered in turns:
+            for type_, role, text in (("user", "user", asked), ("text", "assistant", answered)):
+                first = not events
+                events.append({"id": uuid.uuid4().hex[:10], "type": type_, "v": len(events) + 1, "at": started + 60 * len(events),
+                               "text": text, **(shown if first else {})})
+                messages.append({"role": role, "content": [*(attached if first else []), {"text": text}]})
+        history.save("demo", item_id, {
+            "id": ident, "title": turns[0][0].splitlines()[0][:80], "created_at": events[0]["at"], "active_at": events[-1]["at"],
+            "messages": messages, "events": events,
+            "usage": {"input_tokens": 1800 * len(turns), "output_tokens": 240 * len(turns), "cache_read_tokens": 0, "cache_write_tokens": 0},
+        }, images=images)
+
+    hour, day = 3600, 86400
+    archive("", 20 * 60, [
+        ("Why is the search page slow?", "Every keystroke runs the query again and nothing is cached. `search.py` builds the index on each request."),
+        ("Would a cache fix it?", "Mostly. Building the index once at start-up takes the request from about 900 ms to 40 ms."),
+        ("File that as an issue", "Filed as #103, \"Speed up the search page\", and handed to the agents."),
+    ], shot=True)
+    archive("", 1 * day + 2 * hour, [
+        ("Explain how this codebase is organised", "`app.py` holds the routes, `search.py` and `index.py` the search, and `tests/` one file for each."),
+    ])
+    archive("", 6 * day, [
+        ("Walk me through what pull request #5 changed", "It rewrote the README: the install steps come first, and the dead links are gone."),
+        ("Anything risky in it?", "No. It changes no code, and the checks passed."),
+    ])
+    archive("", 40 * day, [
+        ("Suggest three improvements and file the best one as an issue",
+         "A dark mode toggle, a faster search page and a changelog. The first is the smallest, so I filed it as #101."),
+    ])
+    archive("102", 3 * hour, [
+        ("What did the agent change for the login redirect?", "`after_login` now returns the page you asked for before signing in, and falls back to `/`."),
+        ("Is an external target refused?", "Yes: a target on another host is dropped, and the tests cover it."),
+    ])
 
 
 def make_handler(api: DemoApi):
