@@ -1457,3 +1457,92 @@ def test_an_items_result_whose_item_has_left_the_factory_says_so_and_stays_in_th
     assert page.evaluate("[window.items.length, window.opened, window.panels]") == [1, [["demo", PAST[0]["id"], ""]], []]
     assert page.evaluate(SEEN)["messages"] == NOW_SHOWN
     page.close()
+
+
+# ---- the whole app: the real index.html, app.js, factory.js and assistant.js, with the Python side stubbed
+
+# One project with two items. Item 2's chat has a conversation of its own and one in its history, which a search
+# from the project's chat finds; reopening it makes it item 2's current one. `window.calls` is what was asked for.
+APP_BRIDGE = """
+const item = (id, status) => ({ item_id: id, title: `Item ${id}`, status, kind: "task", blocked_by: [], plan_issues: [], priority: 3, attempts: 0,
+                                created_at: 1700000000, updated_at: 1700000000, events: [], deps: [], deps_detail: [], plan_detail: [], plan: [], artifacts: [] });
+const items = [item("1", "READY"), item("2", "IN_REVIEW")];
+const project = { id: "demo", repo_url: "https://github.com/acme/demo", tracker_type: "github", trigger_label: "agent", max_agents: 2,
+                  busy: 0, paused: false, has_backlog: false, counts: { READY: 1, IN_REVIEW: 1, FAILED: 0 } };
+const said = (id, text) => ({ id, type: "user", v: 1, at: 1700000000, text });
+const current = { "": [said("p1", "the project's own conversation")], "2": [said("i1", "what item 2 was about before")] };
+const past = [{ id: "d".repeat(32), title: "What did the agent change?", created_at: 1700000000, active_at: 1700000600, messages: 2, item_id: "2" }];
+const chat = (id) => ({ workspace: "~/work/demo", checked_out: false, events: current[id || ""] || [], v: 1, running: false, assistant_model_id: "", default_model_id: "a-model" });
+window.calls = [];
+const backend = {
+  get_settings: async () => ({ arn: "arn:aws:bedrock-agentcore:us-east-1:1:runtime/demo", region: "us-east-1", ui: {} }),
+  list_sessions: async () => [], recent_repos: async () => [],
+  check_connection: async () => ({ account: "1", runtime: { status: "READY" } }),
+  factory_overview: async () => ({ connected: true, paused: false, projects: [project], working: [], needs: [] }),
+  factory_board: async () => ({ items, hidden_done: 0 }),
+  factory_backlog: async () => ({ supported: false, issues: [] }),
+  factory_item: async (pid, id) => { window.calls.push(["factory_item", pid, id]); return items.find((i) => i.item_id === id); },
+  assistant_open: async (pid, id) => { window.calls.push(["assistant_open", pid, id || ""]); return chat(id); },
+  assistant_poll: async (pid, v) => ({ events: [], v, running: false }),
+  assistant_models: async () => ({ models: [{ id: "a-model", name: "A model" }] }),
+  assistant_history: async () => ({ conversations: [] }),
+  assistant_history_search: async (pid, query, id) => ({ conversations: id ? [] : past.map((c) => ({ ...c, excerpt: "It moved the redirect." })) }),
+  assistant_history_open: async (pid, id, of) => {
+    window.calls.push(["assistant_history_open", pid, id, of]);
+    current[of] = [said("r1", past.pop().title)];
+    return chat(of);
+  },
+};
+window.pywebview = { api: new Proxy(backend, { get: (target, name) => target[name] || (async () => ({})) }) };
+"""
+# The item panel and the chats on screen.
+APP_SEEN = """() => {
+  const drawer = document.querySelector("#f-drawer"), said = (root) => [...document.querySelectorAll(`${root} #as-convo .msg-user`)].map((m) => m.textContent.trim());
+  return {
+    tab: document.querySelector('#f-tabs > [role="tab"][aria-selected="true"]')?.dataset.ftab,
+    panel: !drawer.hidden, heading: drawer.querySelector("h3")?.textContent.trim() ?? null,
+    panelTab: drawer.querySelector('[data-drawer-tab][aria-selected="true"]')?.dataset.drawerTab ?? null,
+    picked: [...document.querySelectorAll(".f-card.active")].map((card) => card.dataset.item),
+    chats: document.querySelectorAll("#as-convo").length, inPanel: said("#f-drawer"), inTab: said("#f-body"),
+  };
+}"""
+
+
+def test_in_the_app_an_items_result_opens_that_items_panel_on_its_chat_tab(browser):
+    page = browser.new_page(viewport={"width": 1500, "height": 700})
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.add_init_script(APP_BRIDGE)
+    page.goto((UI / "index.html").as_uri())
+    page.wait_for_selector('.board .f-card[data-item="2"]')
+    page.click('#f-tabs > [role="tab"][data-ftab="assistant"]')
+    page.wait_for_selector("#f-body #as-convo .msg-user")
+    page.click("#as-history")
+    page.fill(SEARCH, "agent")
+    page.wait_for_selector("#as-history-view [data-history-open] .as-history-excerpt")
+    assert page.text_content("#as-history-view [data-history-open] .as-history-of") == "Item #2"
+    page.evaluate("() => { window.calls = []; }")
+
+    # The conversation becomes item 2's current one, and item 2's panel shows it on the Chat tab, on the board.
+    page.click("#as-history-view [data-history-open]")
+    page.wait_for_selector("#f-drawer #dr-main #as-convo .msg-user")
+    assert page.evaluate("window.calls") == [["factory_item", "demo", "2"], ["assistant_history_open", "demo", "d" * 32, "2"],
+                                             ["factory_item", "demo", "2"], ["assistant_open", "demo", "2"]]
+    assert page.evaluate(APP_SEEN) == {"tab": "board", "panel": True, "heading": "Item 2", "panelTab": "chat", "picked": ["2"],
+                                       "chats": 1, "inPanel": ["What did the agent change?"], "inTab": []}
+
+    # The project's chat is as it was left: its own conversation, with nothing of the item's in it.
+    page.click('#f-tabs > [role="tab"][data-ftab="assistant"]')
+    page.wait_for_selector("#f-body #as-convo .msg-user")
+    seen = page.evaluate(APP_SEEN)
+    assert (seen["tab"], seen["panel"], seen["chats"], seen["inTab"]) == ("assistant", False, 1, ["the project's own conversation"])
+
+    # The function on its own, from the board: that item's panel, on its Chat tab.
+    page.click('#f-tabs > [role="tab"][data-ftab="board"]')
+    page.wait_for_selector('.board .f-card[data-item="1"]')
+    page.evaluate("() => window.Factory.openItemChat('demo', '1')")
+    page.wait_for_selector("#f-drawer #dr-main #as-input")
+    seen = page.evaluate(APP_SEEN)
+    assert (seen["tab"], seen["panel"], seen["heading"], seen["panelTab"], seen["picked"], seen["chats"]) == ("board", True, "Item 1", "chat", ["1"], 1)
+    assert errors == []
+    page.close()
