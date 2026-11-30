@@ -1,12 +1,18 @@
-"""The dependency cache: which setups are covered, what is cached, the key, and the frozen copy packed and unpacked."""
+"""The dependency cache: which setups are covered, what is cached, the key, the frozen copy packed and unpacked,
+and the download of a signed link."""
 
 import hashlib
+import http.server
 import io
 import json
 import os
 import shutil
+import socket
 import subprocess
 import tarfile
+import threading
+import time
+import urllib.request
 from pathlib import Path
 
 import pytest
@@ -497,3 +503,231 @@ def test_a_member_that_would_land_outside_its_directory_is_refused(tmp_path, mem
         depcache.unpack(tmp_path / "archive.tar.gz", target, checksum)
     assert _tree(tmp_path / "restored") == {"escaped": None, "escaped/victim": "untouched\n"}
     assert (outside / "victim").stat().st_nlink == 1
+
+
+# --- the download of a signed link -----------------------------------------------------------------
+
+SIGNATURE = "c0ffee-signed-by-the-dispatcher"
+BODY = bytes(range(256)) * 20              # 5120 bytes: several chunks, once a chunk is a kilobyte
+
+
+class _Link(http.server.BaseHTTPRequestHandler):
+    """Serves the server's `body` at any path: the first `head` bytes at once, the rest when `release` is set."""
+
+    def do_GET(self):
+        site = self.server
+        if site.status != 200:
+            self.send_error(site.status)
+            return
+        try:
+            self.send_response(200)
+            if site.announce:
+                self.send_header("Content-Length", str(site.announce))
+            self.end_headers()
+            self.wfile.write(site.body[:site.head])
+            self.wfile.flush()
+            site.begun.set()
+            site.release.wait(30)
+            self.wfile.write(site.body[site.head:])
+            self.wfile.flush()
+        except OSError:                    # the download went away, as a discarded one does
+            pass
+        site.served.set()
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture
+def link(monkeypatch):
+    """A server on this machine standing in for S3. `link.url` is a signed link to `link.body`."""
+    monkeypatch.setattr(depcache, "_CHUNK", 1024)
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Link)
+    server.daemon_threads = True
+    server.body, server.status, server.announce, server.head = BODY, 200, len(BODY), 2048
+    server.begun, server.release, server.served = threading.Event(), threading.Event(), threading.Event()
+    server.release.set()                   # nothing is held back, unless a test clears it
+    server.url = f"http://127.0.0.1:{server.server_address[1]}/deps/demo/current.tar.gz?X-Amz-Signature={SIGNATURE}"
+    threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
+    yield server
+    server.release.set()
+    server.shutdown()
+    server.server_close()
+
+
+def _ended(download) -> None:
+    """Wait for the download's thread to be gone."""
+    download._thread.join(10)
+    assert not download._thread.is_alive()
+
+
+def test_a_download_gives_the_file_and_the_checksum_it_worked_out_on_the_way(tmp_path, link, monkeypatch, capsys):
+    into = tmp_path / ".depcache" / "current.tar.gz"           # beside the checkout, and not there yet
+    download = depcache.Download(link.url, into, max_bytes=len(BODY))
+    assert download.seconds == 0
+    download.start()
+    download.start()                                           # once is enough
+    monkeypatch.setattr(depcache.hashlib, "file_digest", None)                 # the file is not read again for it
+    assert download.wait(10) == (into, hashlib.sha256(BODY).hexdigest())
+    assert into.read_bytes() == BODY
+    took = download.seconds
+    assert 0 < took < 10 and download.seconds == took          # how long it took, and that is settled
+    assert download.wait(10) == (into, hashlib.sha256(BODY).hexdigest())      # asking again is the same answer
+    assert SIGNATURE not in "".join(capsys.readouterr())
+
+
+def test_start_returns_while_the_body_is_still_on_its_way(tmp_path, link):
+    link.release.clear()
+    download = depcache.Download(link.url, tmp_path / "current.tar.gz")
+    download.start()
+    assert link.begun.wait(10) and not link.served.is_set()    # the server has sent a part and is holding the rest
+    assert download.seconds > 0
+    link.release.set()
+    assert download.wait(10) == (tmp_path / "current.tar.gz", hashlib.sha256(BODY).hexdigest())
+    assert (tmp_path / "current.tar.gz").read_bytes() == BODY
+
+
+@pytest.mark.parametrize("status", [403, 404])
+def test_an_expired_link_or_a_missing_object_is_a_cache_error(tmp_path, link, status, capsys):
+    link.status = status
+    download = depcache.Download(link.url, tmp_path / "current.tar.gz")
+    download.start()
+    with pytest.raises(depcache.CacheError, match=f"HTTP {status}") as raised:
+        download.wait(10)
+    assert raised.value.__cause__ is None and raised.value.__context__ is None     # urllib's error carries the link
+    assert SIGNATURE not in str(raised.value) + "".join(capsys.readouterr())
+    assert not (tmp_path / "current.tar.gz").exists()
+
+
+@pytest.mark.parametrize("announced", [True, False])
+def test_a_body_over_the_cap_is_a_cache_error_and_leaves_no_file(tmp_path, link, announced):
+    link.announce = len(BODY) if announced else 0              # stopped when it says so, or else on the way
+    download = depcache.Download(link.url, tmp_path / "current.tar.gz", max_bytes=len(BODY) - 1)
+    download.start()
+    with pytest.raises(depcache.CacheError, match="allowed"):
+        download.wait(10)
+    _ended(download)
+    assert not (tmp_path / "current.tar.gz").exists()
+
+
+def test_a_body_cut_short_is_a_cache_error_and_leaves_no_file(tmp_path, link):
+    link.announce = len(BODY) + 100
+    download = depcache.Download(link.url, tmp_path / "current.tar.gz")
+    download.start()
+    with pytest.raises(depcache.CacheError, match=f"{len(BODY)} of {len(BODY) + 100} bytes"):
+        download.wait(10)
+    assert not (tmp_path / "current.tar.gz").exists()
+
+
+@pytest.mark.parametrize("url", ["http://127.0.0.1:{port}/current.tar.gz?X-Amz-Signature=" + SIGNATURE,       # nobody listens there
+                                 "deps/demo/current.tar.gz?X-Amz-Signature=" + SIGNATURE,                     # urllib quotes this one back
+                                 "http://127.0.0.1:{port}/cur rent.tar.gz?X-Amz-Signature=" + SIGNATURE])     # and http.client this one
+def test_a_link_that_cannot_be_fetched_is_a_cache_error_that_does_not_quote_it(tmp_path, url, capsys):
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", 0))                           # bound and not listening: connecting to it is refused
+        download = depcache.Download(url.format(port=taken.getsockname()[1]), tmp_path / "current.tar.gz")
+        download.start()
+        with pytest.raises(depcache.CacheError) as raised:
+            download.wait(10)
+    assert SIGNATURE not in str(raised.value) + "".join(capsys.readouterr())
+    assert not (tmp_path / "current.tar.gz").exists()
+
+
+def test_discarding_a_download_in_flight_does_not_wait_for_it_and_leaves_no_file(tmp_path, link):
+    link.release.clear()
+    into = tmp_path / "current.tar.gz"
+    download = depcache.Download(link.url, into)
+    download.start()
+    assert link.begun.wait(10)
+    until = time.monotonic() + 10
+    while not into.exists() and time.monotonic() < until:
+        time.sleep(0.01)
+    assert into.exists()                                       # it is being written, and the rest is not coming yet
+
+    before = time.monotonic()
+    download.discard()
+    download.discard()
+    assert time.monotonic() - before < 5 and not link.served.is_set()
+    assert not into.exists()
+    with pytest.raises(depcache.CacheError, match="discarded"):
+        download.wait(10)                                      # and nothing to wait for either
+    took = download.seconds
+
+    link.release.set()                                         # the rest arrives after all: the thread stops, and writes nothing
+    _ended(download)
+    assert not into.exists() and download.seconds == took
+    with pytest.raises(depcache.CacheError, match="discarded"):
+        download.wait(10)
+
+
+def test_a_download_discarded_before_the_server_answers_never_makes_the_file(tmp_path, monkeypatch):
+    answer = threading.Event()
+
+    class Response(io.BytesIO):
+        headers = {}
+
+    def urlopen(url, timeout):
+        answer.wait(10)
+        return Response(BODY)
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    download = depcache.Download("https://bucket.example/current.tar.gz", tmp_path / "current.tar.gz")
+    download.start()
+    download.discard()
+    answer.set()
+    _ended(download)
+    assert not (tmp_path / "current.tar.gz").exists()
+
+
+def test_a_download_can_be_discarded_before_it_starts_and_after_it_ends(tmp_path, link):
+    never = depcache.Download(link.url, tmp_path / "never.tar.gz")
+    with pytest.raises(depcache.CacheError, match="never started"):
+        never.wait(1)
+    never.discard()
+    never.start()                                              # too late: nothing is fetched
+    with pytest.raises(depcache.CacheError, match="discarded"):
+        never.wait(1)
+    assert not link.begun.is_set() and not (tmp_path / "never.tar.gz").exists() and never.seconds == 0
+
+    whole = depcache.Download(link.url, tmp_path / "whole.tar.gz")
+    whole.start()
+    assert whole.wait(10)[0].read_bytes() == BODY
+    whole.discard()
+    whole.discard()
+    assert not (tmp_path / "whole.tar.gz").exists()
+    with pytest.raises(depcache.CacheError, match="discarded"):
+        whole.wait(1)
+
+
+def test_a_stalled_download_is_a_cache_error_when_the_wait_runs_out_and_is_given_up(tmp_path, link, capsys):
+    link.release.clear()
+    into = tmp_path / "current.tar.gz"
+    download = depcache.Download(link.url, into)
+    download.start()
+    assert link.begun.wait(10)
+    before = time.monotonic()
+    with pytest.raises(depcache.CacheError, match="not finished after 0.2 seconds"):
+        download.wait(0.2)
+    assert 0.2 <= time.monotonic() - before < 5
+    assert not into.exists()
+    with pytest.raises(depcache.CacheError, match="not finished after 0.2 seconds"):
+        download.wait(10)                                      # it is over: this doesn't wait ten seconds more
+    assert time.monotonic() - before < 5
+
+    link.release.set()
+    _ended(download)
+    assert not into.exists()
+    with pytest.raises(depcache.CacheError, match="not finished after 0.2 seconds"):
+        download.wait(10)
+    assert SIGNATURE not in "".join(capsys.readouterr())
+
+
+def test_a_connection_that_goes_silent_ends_the_thread_by_itself(tmp_path, link, monkeypatch):
+    monkeypatch.setattr(depcache, "_SILENCE_SECONDS", 0.3)
+    link.release.clear()
+    download = depcache.Download(link.url, tmp_path / "current.tar.gz")
+    download.start()
+    with pytest.raises(depcache.CacheError, match="timed out"):
+        download.wait(10)
+    _ended(download)
+    assert not (tmp_path / "current.tar.gz").exists() and 0.3 <= download.seconds < 10

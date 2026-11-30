@@ -220,6 +220,111 @@ def test_the_model_picker_lists_claude_from_4_5_on_with_the_right_profile():
     # Outside the US the geography's profile wins, and the global one fills in where there is none.
     eu = setup_api.claude_models(foundation, profiles, "eu-west-1")
     assert eu[0]["id"] == "global.anthropic.claude-fable-5-2"
+    assert {m["provider"] for m in got + eu} == {"anthropic"}
+
+
+def gpt(model_id, name="", inputs=("TEXT", "IMAGE"), **more):
+    """A foundation model summary as Bedrock lists one of OpenAI's."""
+    return {"modelId": model_id, "providerName": "OpenAI", "inputModalities": list(inputs), **({"modelName": name} if name else {}), **more}
+
+
+CLAUDE = [
+    {"modelId": "anthropic.claude-sonnet-4-5-20250929-v1:0", "modelName": "Claude Sonnet 4.5", "modelLifecycle": {"status": "LEGACY"}},
+    {"modelId": "anthropic.claude-sonnet-5", "modelName": "Claude Sonnet 5"},                 # no inputModalities: not asked of Claude
+    {"modelId": "anthropic.claude-fable-5-2", "modelName": "Claude Fable 5.2", "inputModalities": ["TEXT"]},
+]
+OPENAI = [
+    gpt("openai.gpt-5.4", "GPT-5.4", modelLifecycle={"status": "LEGACY"}),
+    gpt("openai.gpt-6.2", "GPT-6.2"),                                                         # only a global profile
+    gpt("openai.gpt-6.2-sol"),                                                                # no name: built from the id
+    gpt("openai.gpt-6.2-mini-v1:0"),
+    gpt("openai.gpt-7.3-nova", "GPT-7.3 Nova"),
+    gpt("openai.gpt-7", "GPT-7", inferenceTypesSupported=["ON_DEMAND"]),                      # no profile, called by its own id
+    gpt("openai.gpt-6.1", "GPT-6.1"),                                                         # no profile, no on-demand
+    gpt("openai.gpt-6.3", "GPT-6.3"),                                                         # its only profile is not active
+    gpt("openai.gpt-6.2-text", "GPT-6.2 Text", inputs=("TEXT",)),                             # takes no images
+    {"modelId": "openai.gpt-6.4", "modelName": "GPT-6.4"},                                    # says nothing of what it takes
+    gpt("openai.gpt-oss-120b-1:0", "gpt-oss-120b"),
+    gpt("openai.gpt-oss-safeguard-20b", "GPT OSS Safeguard 20B"),
+    gpt("openai.gpt-oss-safeguard-7.1-max", "GPT OSS Safeguard 7.1 Max"),                     # a later one, with a version number
+    gpt("openai.sora-3", "Sora 3"),
+]
+PROFILES = [{"inferenceProfileId": f"{scope}.{m}", "status": "ACTIVE"} for scope in ("us", "global") for m in (
+    "anthropic.claude-sonnet-4-5-20250929-v1:0", "anthropic.claude-sonnet-5", "anthropic.claude-fable-5-2",
+    "openai.gpt-5.4", "openai.gpt-6.2-sol", "openai.gpt-6.2-mini-v1:0", "openai.gpt-7.3-nova", "openai.gpt-6.2-text", "openai.gpt-6.4",
+    "openai.gpt-oss-120b-1:0", "openai.gpt-oss-safeguard-20b", "openai.gpt-oss-safeguard-7.1-max", "openai.sora-3")] + [
+    {"inferenceProfileId": "global.openai.gpt-6.2", "status": "ACTIVE"},
+    {"inferenceProfileId": "us.openai.gpt-6.3", "status": "DEPRECATED"}]
+
+
+def test_the_model_picker_lists_gpt_models_after_the_claude_ones():
+    got = setup_api.bedrock_models(OPENAI + CLAUDE, PROFILES, "us-east-1")
+    claude = setup_api.claude_models(CLAUDE, PROFILES, "us-east-1")
+    # The Claude part is what it was without OpenAI's models, whatever a Claude summary says of its input.
+    assert got[:3] == claude and [m["id"] for m in claude] == [
+        "us.anthropic.claude-fable-5-2", "us.anthropic.claude-sonnet-5", "us.anthropic.claude-sonnet-4-5-20250929-v1:0"]
+    assert [m["provider"] for m in got] == ["anthropic"] * 3 + ["openai"] * 6
+    # Then GPT, newest version first and by variant within a version. The geography's profile is preferred, then
+    # the global one, then the model's own id where it can be called on demand.
+    assert [(m["id"], m["name"], m["version"], m["scope"]) for m in got[3:]] == [
+        ("us.openai.gpt-7.3-nova", "GPT-7.3 Nova", "7.3", "us"),
+        ("openai.gpt-7", "GPT-7", "7", "region"),
+        ("global.openai.gpt-6.2", "GPT-6.2", "6.2", "global"),
+        ("us.openai.gpt-6.2-mini-v1:0", "GPT 6.2 Mini", "6.2", "us"),
+        ("us.openai.gpt-6.2-sol", "GPT 6.2 Sol", "6.2", "us"),
+        ("us.openai.gpt-5.4", "GPT-5.4", "5.4", "us"),
+    ]
+    assert got[4] == {"id": "openai.gpt-7", "name": "GPT-7", "family": "gpt", "version": "7", "scope": "region", "legacy": False, "provider": "openai"}
+    assert {m["family"] for m in got[3:]} == {"gpt"} and [m["legacy"] for m in got[3:]] == [False] * 5 + [True]
+    # Left out: no way to call it (6.1, and 6.3 whose profile is not active), no image input (6.2-text, 6.4),
+    # everything gpt-oss, and what is not a GPT model.
+    listed = " ".join(m["id"] for m in got)
+    assert not any(left_out in listed for left_out in ("gpt-6.1", "gpt-6.3", "gpt-6.2-text", "gpt-6.4", "gpt-oss", "sora"))
+    # Elsewhere there are only the global profiles to call them through.
+    eu = setup_api.bedrock_models(OPENAI + CLAUDE, PROFILES, "eu-west-1")
+    assert [m["id"] for m in eu[3:]] == ["global.openai.gpt-7.3-nova", "openai.gpt-7", "global.openai.gpt-6.2",
+                                         "global.openai.gpt-6.2-mini-v1:0", "global.openai.gpt-6.2-sol", "global.openai.gpt-5.4"]
+    assert {m["scope"] for m in eu[3:]} == {"global", "region"}
+
+
+def test_gpt_oss_is_left_out_by_name_and_not_for_what_it_lacks():
+    """An open-weight model or a safeguard classifier is not listed even with a profile, image input and a version number."""
+    oss = [m for m in OPENAI if "gpt-oss" in m["modelId"]]
+    assert len(oss) == 3 and all({"TEXT", "IMAGE"} <= set(m["inputModalities"]) for m in oss)
+    assert all(any(p["inferenceProfileId"] == f"us.{m['modelId']}" for p in PROFILES) for m in oss)
+    assert setup_api.bedrock_models(oss, PROFILES, "us-east-1") == []
+    # The same summaries under a name without gpt-oss are listed: the name is what leaves them out.
+    renamed = [{**m, "modelId": m["modelId"].replace("gpt-oss-safeguard-", "gpt-")} for m in oss[2:]]
+    profile = [{"inferenceProfileId": f"us.{renamed[0]['modelId']}"}]
+    assert [m["id"] for m in setup_api.bedrock_models(renamed, profile, "us-east-1")] == ["us.openai.gpt-7.1-max"]
+
+
+class ListedBedrock:
+    """Bedrock's model listing. Like the other fakes it ignores the provider it is asked for, and it pages the profiles."""
+
+    def __init__(self):
+        self.providers = []
+
+    def list_foundation_models(self, byProvider=None, **_):
+        self.providers.append(byProvider)
+        return {"modelSummaries": CLAUDE + OPENAI}
+
+    def list_inference_profiles(self, nextToken=None, **_):
+        half = len(PROFILES) // 2
+        return {"inferenceProfileSummaries": PROFILES[half:]} if nextToken else {"inferenceProfileSummaries": PROFILES[:half], "nextToken": "more"}
+
+
+def test_setup_lists_both_providers_models_once_each_and_keeps_claude_as_the_default(api, monkeypatch):
+    bedrock = ListedBedrock()
+    monkeypatch.setattr(setup_api.boto3, "client", lambda service, **_: bedrock)
+    api._save_config(region="us-east-1")
+    got = api.setup_models()
+    assert bedrock.providers == ["Anthropic", "OpenAI"]
+    assert got["error"] == "" and got["models"] == setup_api.bedrock_models(CLAUDE + OPENAI, PROFILES, "us-east-1")
+    ids = [m["id"] for m in got["models"]]
+    assert len(ids) == len(set(ids)) == 9 and ids[0] == "us.anthropic.claude-fable-5-2" and ids[-1] == "us.openai.gpt-5.4"
+    # Listing GPT models changes no default.
+    assert got["current"] == setup_api.model_for_region("us-east-1") == setup_api.DEFAULT_MODEL == "us.anthropic.claude-sonnet-5"
 
 
 def test_running_setup_again_starts_from_the_deployed_model(api, monkeypatch):

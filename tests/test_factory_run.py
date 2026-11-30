@@ -551,6 +551,52 @@ def test_trimming_the_conversation_also_drops_the_thinking_bound_to_it():
     assert overflow.messages[0]["content"] == [{"text": "step 0"}] and not has_thinking(overflow.messages)
 
 
+def test_a_conversation_without_thinking_is_left_as_it_is_and_trimmed_as_the_library_trims_it():
+    """A GPT model's answers hold no thinking blocks (measured): there is nothing to remove, and the window is the library's own."""
+    import copy
+    from types import SimpleNamespace
+
+    from strands.agent.conversation_manager import SlidingWindowConversationManager
+
+    from agent.coding_agent import ThinkingSafeWindow, strip_thinking
+
+    def conversation(turns, result="calc.py"):
+        messages = []
+        for n in range(turns):
+            messages += [{"role": "user", "content": [{"text": f"step {n}"}]},
+                         {"role": "assistant", "content": [{"toolUse": {"toolUseId": f"call-{n}", "name": "look", "input": {}}}]},
+                         {"role": "user", "content": [{"toolResult": {"toolUseId": f"call-{n}", "status": "success", "content": [{"text": result}]}}]},
+                         {"role": "assistant", "content": [{"text": f"did {n}"}]}]
+        return messages
+
+    # Nothing to strip: every message is the object it was, with the content it had. Also one with no content at all.
+    messages = conversation(3) + [{"role": "assistant", "content": []}, {"role": "user"}]
+    same, contents = copy.deepcopy(messages), [message.get("content") for message in messages]
+    assert strip_thinking(messages) is None and messages == same
+    assert all(message.get("content") is content for message, content in zip(messages, contents))
+    strip_thinking([])
+
+    def managed(window, messages, error=None, apply=True):
+        agent = SimpleNamespace(messages=copy.deepcopy(messages))
+        window.apply_management(agent) if apply else window.reduce_context(agent, error)
+        return agent.messages
+
+    for pin in (0, 1):
+        ours, theirs = (lambda: ThinkingSafeWindow(window_size=8, pin_first=pin)), (lambda: SlidingWindowConversationManager(window_size=8, pin_first=pin))
+        fits = conversation(2)
+        assert managed(ours(), fits) == fits                                             # within the window: untouched
+        trimmed = managed(ours(), conversation(5))                                       # past it: cut where the library cuts, nothing else
+        assert trimmed == managed(theirs(), conversation(5)) and len(trimmed) < 20
+        assert [message["content"] for message in trimmed[-8:]] == [message["content"] for message in conversation(5)[-8:]]
+        # An overflow: old tool results are shortened, or the oldest turn goes, as the library decides.
+        long = conversation(3, result="x" * 5000)
+        overflow = RuntimeError("the context is too long")
+        assert managed(ours(), long, overflow, apply=False) == managed(theirs(), long, overflow, apply=False) != long
+        # Asked to reduce a conversation too short to cut: nothing happens, and nothing is raised.
+        short = conversation(1)[:1]
+        assert managed(ours(), short, apply=False) == managed(theirs(), short, apply=False)
+
+
 def _answer(messages, prompt, calls):
     """Append one prompt and the agent's answer to it, shaped like a coding run: `calls` tool calls, each
     with its thinking and its result, then the reply."""
@@ -699,6 +745,198 @@ def test_every_agent_caches_its_prompt_and_keeps_doing_so_when_asked_to_stream_l
         assert coding_agent._ask_for_less(picky, refusal, [])
         assert picky.model is not before and cached(picky.model)
         assert picky.model.get_config().get("additional_request_fields") == coding_agent.LIVE_STREAM_FIELDS[level]
+
+
+OPAQUE_ARN = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/k3xq9d2mzp7a"
+GPT_IDS = ("openai.gpt-6.2-sol", "us.openai.gpt-6.2-sol", "global.openai.gpt-5.4",
+           "arn:aws:bedrock:us-east-1::foundation-model/openai.gpt-6.2-sol",
+           "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.openai.gpt-6.2-sol")
+
+
+def test_the_provider_is_read_from_the_model_id_and_only_an_id_naming_another_one_changes_what_is_sent():
+    from agent.coding_agent import provider_of, takes_claude_fields
+
+    assert [provider_of(model_id) for model_id in GPT_IDS] == ["openai"] * len(GPT_IDS)
+    for model_id in ("anthropic.claude-old", "us.anthropic.claude-sonnet-5", "eu.anthropic.claude-sonnet-5", "apac.anthropic.claude-sonnet-5",
+                     "global.anthropic.claude-fable-5-2", "US.Anthropic.Claude-Sonnet-5", "jp.anthropic.claude-sonnet-5",
+                     "xx.anthropic.claude-sonnet-5",                       # a geography this code has not heard of
+                     "arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-sonnet-5",
+                     "arn:aws:bedrock:eu-west-1:123456789012:inference-profile/eu.anthropic.claude-sonnet-5"):
+        assert provider_of(model_id) == "anthropic" and takes_claude_fields(model_id), model_id
+    assert provider_of("eu.openai.gpt-5.4") == provider_of("apac.openai.gpt-5.4") == "openai"
+    assert provider_of("meta.llama3-70b-instruct-v1:0") == "meta" and provider_of("us.amazon.nova-lite-v1:0") == "amazon"
+    assert not any(takes_claude_fields(model_id) for model_id in (*GPT_IDS, "meta.llama3-70b-instruct-v1:0", "us.amazon.nova-lite-v1:0"))
+    # A name that says nothing about the model behind it: no provider, and asked as it always was.
+    for model_id in (OPAQUE_ARN, "arn:aws:bedrock:us-east-1:123456789012:provisioned-model/abc123", "m", "us", ""):
+        assert provider_of(model_id) is None and takes_claude_fields(model_id), model_id
+
+
+def test_claude_is_asked_exactly_as_before_and_a_gpt_model_is_sent_nothing_only_claude_takes():
+    """Claude's own request fields were sent to every model, and Bedrock had to refuse them before a model of
+    another provider was asked properly. `global.openai.gpt-5.4` does not even refuse them (measured): it ran
+    silent on the short timeout."""
+    from types import SimpleNamespace
+
+    from botocore.config import Config
+    from strands import tool
+    from strands.models import BedrockModel
+    from strands.models.model import CacheConfig
+
+    from agent import coding_agent
+
+    @tool
+    def look() -> str:
+        """Look at the code."""
+        return "calc.py"
+
+    def request(model_id, model=None):
+        """The request an agent on this model sends for its first prompt (or the one `model` would send in its place)."""
+        agent = coding_agent.build_agent(model_id, tools=[look], system_prompt="Be brief.", quiet=True)
+        messages = [{"role": "user", "content": [{"text": "Resolve this issue."}]}]
+        sent = (model or agent.model).format_request(messages, agent.tool_registry.get_all_tool_specs(), [{"text": agent.system_prompt}])
+        return agent.model, sent
+
+    # Claude: the model this function built before it knew of providers, written out here in full.
+    live = {"thinking": {"type": "adaptive", "display": "summarized"}, "anthropic_beta": ["fine-grained-tool-streaming-2025-05-14"]}
+    before = BedrockModel(model_id="us.anthropic.claude-sonnet-5", boto_client_config=Config(read_timeout=120, connect_timeout=10),
+                          cache_config=CacheConfig(strategy="auto"), additional_request_fields=live)
+    model, sent = request("us.anthropic.claude-sonnet-5")
+    assert model.get_config() == before.get_config() == coding_agent.bedrock_model("us.anthropic.claude-sonnet-5").get_config()
+    assert model.get_config()["additional_request_fields"] == live and model.get_config()["cache_config"] == CacheConfig(strategy="auto")
+    assert model.get_config()["max_tokens"] > coding_agent.FALLBACK_MAX_TOKENS
+    assert (model.client.meta.config.read_timeout, model.client.meta.config.connect_timeout) == (120, 10)
+    assert sent == request("us.anthropic.claude-sonnet-5", before)[1]
+    assert sent["additionalModelRequestFields"] == live and str(sent).count("cachePoint") == 2
+
+    # GPT, however the id is written and whatever level is asked for: nothing of Claude's, no cache point (Bedrock
+    # caches these models by itself), a connection that waits, and an output limit.
+    for model_id in GPT_IDS:
+        model, sent = request(model_id)
+        config = model.get_config()
+        assert "additional_request_fields" not in config and "additionalModelRequestFields" not in sent, model_id
+        assert not any(word in str(sent) for word in ("thinking", "anthropic_beta", "cachePoint")), model_id
+        assert model.client.meta.config.read_timeout == coding_agent.QUIET_READ_TIMEOUT_SECONDS == 900
+        assert sent["inferenceConfig"]["maxTokens"] == config["max_tokens"] >= coding_agent.FALLBACK_MAX_TOKENS
+        assert sent["toolConfig"]["tools"][0]["toolSpec"]["name"] == "look" and sent["modelId"] == model_id
+        for level in (0, 1, 2):
+            assert coding_agent.bedrock_model(model_id, level).get_config() == config
+    # A GPT model the library has no data on gets the same output limit as any other such model.
+    assert coding_agent.bedrock_model("us.openai.gpt-not-released-yet").get_config()["max_tokens"] == coding_agent.FALLBACK_MAX_TOKENS
+
+    # An id that names no provider is asked for everything, as it always was, and stepped down when it refuses:
+    # with the words Bedrock really used for `us.openai.gpt-6.2-sol`.
+    hidden = SimpleNamespace(model=coding_agent.bedrock_model(OPAQUE_ARN), messages=[{"role": "user", "content": [{"text": "doubled"}]}])
+    assert hidden.model.get_config()["additional_request_fields"] == live and hidden.model.client.meta.config.read_timeout == 120
+    refusal = RuntimeError("An error occurred (ValidationException) when calling the ConverseStream operation: "
+                           "The model returned the following errors: Unknown parameter: 'anthropic_beta'.")
+    for level in (1, 2):
+        assert coding_agent._ask_for_less(hidden, refusal, []) and hidden.messages == []
+        assert hidden.model.get_config().get("additional_request_fields") == coding_agent.LIVE_STREAM_FIELDS[level]
+    assert hidden.model.client.meta.config.read_timeout == 900 and not coding_agent._ask_for_less(hidden, refusal, [])
+
+
+# What Bedrock answered when `global.openai.gpt-5.4` was sent a cache point (measured): not a validation error.
+NO_CACHE_POINTS = "You invoked an unsupported model or your request did not allow prompt caching. See the documentation for more information."
+
+
+def test_a_model_that_refuses_cache_points_is_asked_again_without_them_and_the_run_goes_on(monkeypatch):
+    """The real agent loop on a GPT model, with Bedrock's answers scripted: a request that holds a cache point is
+    refused as Bedrock refuses it, any other gets a tool call and then a reply."""
+    from types import SimpleNamespace
+
+    from botocore.exceptions import ClientError
+    from strands import tool
+    from strands.models.model import CacheConfig
+
+    from agent import coding_agent
+    from agent.events import client_events, new_usage
+
+    @tool
+    def look() -> str:
+        """Look at the code."""
+        return "calc.py"
+
+    requests, build = [], coding_agent.bedrock_model
+
+    def scripted(*args, **kwargs):
+        """A model whose calls never leave this process, also when the step-down builds a new one."""
+        model = build(*args, **kwargs)
+        model.client.converse_stream = converse_stream
+        return model
+
+    def converse_stream(**request):
+        requests.append(request)
+        if "cachePoint" in str(request):
+            raise ClientError({"Error": {"Code": "AccessDeniedException", "Message": NO_CACHE_POINTS}}, "ConverseStream")
+        answered = any("toolResult" in block for block in request["messages"][-1]["content"])
+        block = [{"contentBlockDelta": {"delta": {"text": "done"}, "contentBlockIndex": 0}}] if answered else [
+            {"contentBlockStart": {"start": {"toolUse": {"toolUseId": f"call-{len(requests)}", "name": "look"}}, "contentBlockIndex": 0}},
+            {"contentBlockDelta": {"delta": {"toolUse": {"input": "{}"}}, "contentBlockIndex": 0}}]
+        return {"stream": iter([{"messageStart": {"role": "assistant"}}, *block, {"contentBlockStop": {"contentBlockIndex": 0}},
+                                {"messageStop": {"stopReason": "end_turn" if answered else "tool_use"}},
+                                {"metadata": {"usage": {"inputTokens": 80, "outputTokens": 18, "totalTokens": 98}, "metrics": {"latencyMs": 1}}}])}
+
+    monkeypatch.setattr(coding_agent, "bedrock_model", scripted)
+
+    async def ask(agent, prompt):
+        usage, said = new_usage(), []
+        async for event in coding_agent.stream(agent, prompt):
+            said += [e["type"] if e["type"] != "text" else e["text"] for e in client_events(event, usage)]
+        return said, usage
+
+    agent = coding_agent.build_agent("global.openai.gpt-5.4", tools=[look], system_prompt="Be brief.", quiet=True)
+    assert asyncio.run(ask(agent, "Hello."))[0] == ["tool_call", "tool_result", "done"] and len(requests) == 2     # as the library is: no points, no refusal
+    # The pinned library places no cache point for a GPT model. One that did would send what this configuration sends.
+    agent.model.update_config(cache_config=CacheConfig(strategy="anthropic"))
+    del requests[:], agent.messages[:]
+
+    said, usage = asyncio.run(ask(agent, "Resolve this issue."))
+    assert said == ["tool_call", "tool_result", "done"]                                # nothing repeated to the caller
+    assert ["cachePoint" in str(request) for request in requests] == [True, False, False]
+    assert [message["role"] for message in agent.messages] == ["user", "assistant", "user", "assistant"]     # the prompt is there once
+    assert agent.messages[0]["content"] == [{"text": "Resolve this issue."}]
+    assert requests[1]["messages"] == [{"role": "user", "content": [{"text": "Resolve this issue."}]}]
+    config = agent.model.get_config()
+    assert "cache_config" not in config and "additional_request_fields" not in config
+    assert config["max_tokens"] == requests[1]["inferenceConfig"]["maxTokens"] and agent.model.client.meta.config.read_timeout == 900
+    assert usage == {"input_tokens": 160, "output_tokens": 36, "cache_read_tokens": 0, "cache_write_tokens": 0}     # the refused call cost nothing
+    # The run continues on that model: the next prompt is not refused, and nothing is rebuilt.
+    model = agent.model
+    assert asyncio.run(ask(agent, "The checks failed."))[0] == ["tool_call", "tool_result", "done"]
+    assert agent.model is model and len(requests) == 5 and not any("cachePoint" in str(request) for request in requests[1:])
+
+    # The same through `invoke`, for a refusal that comes as a validation error.
+    class Refusing:
+        def __init__(self, model_id, error):
+            self.model, self.messages, self.error, self.calls = build(model_id), [], error, 0
+
+        async def invoke_async(self, prompt):
+            self.calls += 1
+            self.messages.append({"role": "user", "content": [{"text": prompt}]})      # as the library does before calling the model
+            if self.model.get_config().get("cache_config"):
+                raise RuntimeError(self.error) from ValueError("inner")
+            return "ok"
+
+    validation = ("An error occurred (ValidationException) when calling the ConverseStream operation: "
+                  "messages.0.content.1: cachePoint is not supported by this model")
+    agent = Refusing("us.openai.gpt-6.2-sol", validation)
+    assert asyncio.run(coding_agent.invoke(agent, "go")) == "ok" and agent.calls == 2 and len(agent.messages) == 1
+    assert "cache_config" not in agent.model.get_config()
+
+    # Claude takes cache points, and an id that names no provider is treated as Claude: there the error is not
+    # worked around. Nor is any other error, on any model.
+    denied = f"An error occurred (AccessDeniedException) when calling the ConverseStream operation: {NO_CACHE_POINTS}"
+    for model_id, error in (("us.anthropic.claude-sonnet-5", denied), (OPAQUE_ARN, validation),
+                            ("us.openai.gpt-6.2-sol", "An error occurred (ThrottlingException) when calling the ConverseStream operation: slow down"),
+                            ("us.openai.gpt-6.2-sol", "An error occurred (AccessDeniedException) when calling the ConverseStream operation: "
+                                                      "User is not authorized to perform: bedrock:InvokeModelWithResponseStream")):
+        agent = Refusing(model_id, error)
+        with pytest.raises(RuntimeError) as raised:
+            asyncio.run(coding_agent.invoke(agent, "go"))
+        assert str(raised.value) == error and agent.calls == 1 and agent.model.get_config()["cache_config"] == CacheConfig(strategy="auto")
+    # A model already without cache points has nothing left to give up.
+    bare = SimpleNamespace(model=build("us.openai.gpt-6.2-sol", cache=False), messages=[])
+    assert not coding_agent._ask_for_less(bare, RuntimeError(denied), []) and not coding_agent._ask_for_less(bare, RuntimeError(validation), [])
 
 
 def test_every_model_gets_an_output_limit_and_a_cut_off_response_does_not_fail_the_run(monkeypatch):
@@ -1098,6 +1336,43 @@ def test_cached_tokens_count_as_input_once_and_are_also_recorded_apart():
     old = {"input_tokens": 50, "output_tokens": 5}
     count_usage(old, CACHED_CALL)
     assert total_tokens(old) == 14987 and old["cache_read_tokens"] == 14887
+
+
+def test_a_gpt_models_tokens_are_counted_once_however_its_report_holds_the_cached_ones():
+    """What Bedrock reported for calls to `us.openai.gpt-6.2-sol` and `global.openai.gpt-5.4` (measured), and what a
+    provider that counts cached tokens the way OpenAI's own API does would report for the same call."""
+    from agent.events import client_events, count_usage, new_usage, total_tokens
+
+    def counted(*reports):
+        usage = new_usage()
+        for report in reports:
+            assert list(client_events({"event": {"metadata": {"usage": report}}}, usage)) == []
+        return usage
+
+    # No cache fields at all: the two calls of one tool-using turn, as the stream reported them.
+    plain = counted({"inputTokens": 80, "outputTokens": 18, "totalTokens": 98}, {"inputTokens": 120, "outputTokens": 15, "totalTokens": 135})
+    assert plain == {"input_tokens": 200, "output_tokens": 33, "cache_read_tokens": 0, "cache_write_tokens": 0} and total_tokens(plain) == 233
+    # Cache fields that are there and zero say the same.
+    zero = counted({"inputTokens": 13, "outputTokens": 5, "totalTokens": 18, "cacheReadInputTokens": 0, "cacheWriteInputTokens": 0})
+    assert zero == {"input_tokens": 13, "output_tokens": 5, "cache_read_tokens": 0, "cache_write_tokens": 0}
+    # Bedrock caches a GPT model's prompt by itself, and reports it as it does for Claude: cached tokens outside
+    # `inputTokens`, inside `totalTokens`. A 5,240-token prompt, written to the cache and then read from it.
+    wrote = counted({"inputTokens": 2, "outputTokens": 5, "totalTokens": 5245, "cacheReadInputTokens": 0, "cacheWriteInputTokens": 5238})
+    assert wrote == {"input_tokens": 5240, "output_tokens": 5, "cache_read_tokens": 0, "cache_write_tokens": 5238}
+    outside = counted({"inputTokens": 282, "outputTokens": 5, "totalTokens": 5245, "cacheReadInputTokens": 4958, "cacheWriteInputTokens": 0})
+    assert outside == {"input_tokens": 5240, "output_tokens": 5, "cache_read_tokens": 4958, "cache_write_tokens": 0}
+    # The same call with the cached tokens inside `inputTokens`: the total is input plus output, and it counts the same.
+    inside = {"inputTokens": 5240, "outputTokens": 5, "totalTokens": 5245, "cacheReadInputTokens": 4958}
+    assert inside["totalTokens"] == inside["inputTokens"] + inside["outputTokens"]
+    assert counted(inside) == outside and total_tokens(counted(inside)) == 5245
+    assert counted({**inside, "cacheWriteInputTokens": 0}) == outside
+    # Mixed over one run, every token is still counted once.
+    run = counted({"inputTokens": 80, "outputTokens": 18, "totalTokens": 98}, inside,
+                  {"inputTokens": 282, "outputTokens": 5, "totalTokens": 5245, "cacheReadInputTokens": 4958, "cacheWriteInputTokens": 0})
+    assert total_tokens(run) == 98 + 5245 + 5245 and run["cache_read_tokens"] == 2 * 4958 and run["cache_write_tokens"] == 0
+    usage = new_usage()
+    count_usage(usage, {})                                        # a report with nothing in it adds nothing
+    assert usage == new_usage()
 
 
 def test_a_run_counts_cached_tokens_toward_its_budget_and_records_them_apart(project, monkeypatch):

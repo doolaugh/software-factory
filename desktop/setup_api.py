@@ -94,23 +94,57 @@ def _is_deploy(pid: int, name: str) -> bool:
 FAMILIES = ("fable", "mythos", "opus", "sonnet", "haiku")          # shown in this order, most capable first
 MIN_VERSION = (4, 5)
 _CLAUDE = re.compile(r"anthropic\.claude-(haiku|sonnet|opus|fable|mythos)-(\d+)(?:-(\d{1,2}))?(?=$|[-:.])")
+# openai.gpt-<major>[.<minor>][-<variant>], with or without a trailing revision (-v1:0, -v1, -1:0, :0).
+_GPT = re.compile(r"openai\.gpt-(\d+)(?:\.(\d+))?(?=$|[-:])")
+_REVISION = re.compile(r"(?:-v\d+(?::\d+)?|-\d+:\d+|:\d+)$")
+GPT_EXCLUDED = "gpt-oss"            # the open-weight models and the gpt-oss-safeguard classifiers: not for agents or the chat
+GPT_INPUT = {"TEXT", "IMAGE"}       # agents and the chat send screenshots
 
 
 def _geo(region: str) -> str:
     return {"us": "us", "eu": "eu", "ap": "apac"}.get(region.split("-")[0], "us")
 
 
-def claude_models(foundation: list[dict], profiles: list[dict], region: str) -> list[dict]:
-    """Claude models from 4.5 on that this account can call in `region`, one entry per
-    model: {id, name, family, version, legacy, scope}. Newer models are only served
-    through inference profiles, so `id` is the profile for the region's geography,
-    else the global one, else the bare model id when it can be called on demand."""
+def _profiles_by_model(profiles: list[dict]) -> dict[str, dict]:
+    """The active inference profiles, as {model id: {scope: profile id}}."""
     by_model: dict[str, dict] = {}
     for p in profiles:
         if p.get("status", "ACTIVE") != "ACTIVE":
             continue
         scope, _, base = p["inferenceProfileId"].partition(".")
         by_model.setdefault(base, {})[scope] = p["inferenceProfileId"]
+    return by_model
+
+
+def _how_to_call(m: dict, by_model: dict[str, dict], region: str) -> tuple[str, str] | None:
+    """(id, scope) to call the foundation model `m` with from `region`: the inference profile
+    for the region's geography, else the global one, else the bare model id when it can be
+    called on demand. None when there is no way to call it."""
+    ids = by_model.get(m["modelId"], {})
+    if ids.get(_geo(region)):
+        return ids[_geo(region)], _geo(region)
+    if ids.get("global"):
+        return ids["global"], "global"
+    if "ON_DEMAND" in (m.get("inferenceTypesSupported") or []):
+        return m["modelId"], "region"
+    return None
+
+
+def _unique(entries: list[dict]) -> list[dict]:
+    """`entries` in order, with the first of each id and without the sort key."""
+    seen, unique = set(), []
+    for x in entries:
+        if x["id"] not in seen:
+            seen.add(x["id"]); x.pop("_v", None); unique.append(x)
+    return unique
+
+
+def claude_models(foundation: list[dict], profiles: list[dict], region: str) -> list[dict]:
+    """Claude models from 4.5 on that this account can call in `region`, one entry per
+    model: {id, name, family, version, scope, legacy, provider: "anthropic"}. Newer models
+    are only served through inference profiles, so `id` is the profile for the region's
+    geography, else the global one, else the bare model id when it can be called on demand."""
+    by_model = _profiles_by_model(profiles)
     out = []
     for m in foundation:
         found = _CLAUDE.match(m["modelId"])
@@ -119,32 +153,60 @@ def claude_models(foundation: list[dict], profiles: list[dict], region: str) -> 
         family, major, minor = found.group(1), int(found.group(2)), int(found.group(3) or 0)
         if (major, minor) < MIN_VERSION:
             continue
-        ids = by_model.get(m["modelId"], {})
-        if ids.get(_geo(region)):
-            model_id, scope = ids[_geo(region)], _geo(region)
-        elif ids.get("global"):
-            model_id, scope = ids["global"], "global"
-        elif "ON_DEMAND" in (m.get("inferenceTypesSupported") or []):
-            model_id, scope = m["modelId"], "region"
-        else:
+        how = _how_to_call(m, by_model, region)
+        if not how:
             continue                                  # no way to call it from this region
         version = f"{major}.{minor}" if found.group(3) else f"{major}"
-        out.append({"id": model_id, "name": m.get("modelName") or f"Claude {family.title()} {version}",
-                    "family": family, "version": version, "scope": scope,
-                    "legacy": (m.get("modelLifecycle") or {}).get("status") == "LEGACY", "_v": (major, minor)})
+        out.append({"id": how[0], "name": m.get("modelName") or f"Claude {family.title()} {version}",
+                    "family": family, "version": version, "scope": how[1],
+                    "legacy": (m.get("modelLifecycle") or {}).get("status") == "LEGACY",
+                    "provider": "anthropic", "_v": (major, minor)})
     out.sort(key=lambda x: (FAMILIES.index(x["family"]), tuple(-n for n in x["_v"])))
-    seen, unique = set(), []
-    for x in out:
-        if x["id"] not in seen:
-            seen.add(x["id"]); x.pop("_v"); unique.append(x)
-    return unique
+    return _unique(out)
 
 
-def list_claude_models(region: str) -> list[dict]:
-    """claude_models() for `region`, listed live from Bedrock: what every model picker in
+def gpt_models(foundation: list[dict], profiles: list[dict], region: str) -> list[dict]:
+    """OpenAI GPT models that this account can call in `region` and that take text and
+    images, one entry per model: {id, name, family: "gpt", version, scope, legacy,
+    provider: "openai"}, newest version first and then by variant name. `id` is chosen as
+    for Claude. Any id with "gpt-oss" in it is left out, and so is a model whose
+    `inputModalities` lack TEXT or IMAGE."""
+    by_model = _profiles_by_model(profiles)
+    out = []
+    for m in foundation:
+        if GPT_EXCLUDED in m["modelId"].lower():
+            continue
+        found = _GPT.match(m["modelId"])
+        if not found or not GPT_INPUT <= set(m.get("inputModalities") or []):
+            continue
+        how = _how_to_call(m, by_model, region)
+        if not how:
+            continue                                  # no way to call it from this region
+        major, minor = int(found.group(1)), int(found.group(2) or 0)
+        version = f"{major}.{minor}" if found.group(2) else f"{major}"
+        variant = _REVISION.sub("", m["modelId"][found.end():]).strip("-")
+        built = " ".join(["GPT", version] + [word.title() for word in variant.split("-") if word])
+        out.append({"id": how[0], "name": m.get("modelName") or built, "family": "gpt", "version": version,
+                    "scope": how[1], "legacy": (m.get("modelLifecycle") or {}).get("status") == "LEGACY",
+                    "provider": "openai", "_v": (-major, -minor, variant)})
+    out.sort(key=lambda x: x["_v"])
+    return _unique(out)
+
+
+def bedrock_models(foundation: list[dict], profiles: list[dict], region: str) -> list[dict]:
+    """What every model picker in the app offers, from Bedrock's foundation model summaries
+    and inference profiles: claude_models(), then gpt_models(). Each entry has `provider`
+    ("anthropic" or "openai"), and no id is listed twice."""
+    return _unique(claude_models(foundation, profiles, region) + gpt_models(foundation, profiles, region))
+
+
+def list_bedrock_models(region: str) -> list[dict]:
+    """bedrock_models() for `region`, listed live from Bedrock: what every model picker in
     the app offers. Raises ClientError or BotoCoreError when Bedrock can't be read."""
     bedrock = boto3.client("bedrock", region_name=region)
-    foundation = bedrock.list_foundation_models(byProvider="Anthropic")["modelSummaries"]
+    foundation = []
+    for provider in ("Anthropic", "OpenAI"):
+        foundation += bedrock.list_foundation_models(byProvider=provider)["modelSummaries"]
     profiles, token = [], None
     while True:
         page = bedrock.list_inference_profiles(typeEquals="SYSTEM_DEFINED", maxResults=1000,
@@ -153,7 +215,7 @@ def list_claude_models(region: str) -> list[dict]:
         token = page.get("nextToken")
         if not token:
             break
-    return claude_models(foundation, profiles, region)
+    return bedrock_models(foundation, profiles, region)
 
 
 def model_for_region(region: str) -> str:
@@ -368,13 +430,14 @@ class SetupApi:
     # ---- model ---------------------------------------------------------------
 
     def setup_models(self) -> dict:
-        """The Claude models (4.5 and later) the agents can use in the configured region,
-        for the wizard's picker. Listed live from Bedrock; empty with an error if it can't be read."""
+        """The models the agents can use in the configured region, for the wizard's picker:
+        Claude (4.5 and later), then OpenAI GPT (setup_api.bedrock_models). Listed live from
+        Bedrock; empty with an error if it can't be read."""
         config = self._config()
         region = config.get("region") or "us-west-2"
         current = config.get("model_id") or model_for_region(region)
         try:
-            models = list_claude_models(region)
+            models = list_bedrock_models(region)
         except (ClientError, BotoCoreError) as exc:
             return {"region": region, "current": current, "models": [], "error": _aws_message(exc)[:200]}
         return {"region": region, "current": current, "models": models, "error": ""}

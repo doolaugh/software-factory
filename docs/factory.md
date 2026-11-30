@@ -298,9 +298,34 @@ default; a runtime with no saved default, such as one deployed before this
 existed, uses the `BEDROCK_MODEL_ID` it was deployed with, and its model can
 only be changed by updating the deployment.
 
-The model pickers (setup's, **Default model** in Settings, a project's
-**Model** in its Configuration tab, and the chat's) group what they list by
-provider, in the order the list arrives:
+The model can be a Claude model or an OpenAI GPT model that Bedrock serves:
+either can be chosen as the default for agents, for one project, and for the
+chat. The model pickers (setup's, **Default model** in Settings, a project's
+**Model** in its Configuration tab, and the chat's) all offer the same list,
+read live from Bedrock for the factory's region:
+
+- Every Claude model from 4.5 on, most capable family first and newest first
+  within a family.
+- Every OpenAI GPT model that takes both text and images, newest version
+  first. Text-only models are left out because agents and the chat send
+  screenshots. The `gpt-oss` models are left out by name, later ones
+  included: the `gpt-oss-safeguard` ones are classifiers, which label text
+  rather than do an agent's work, and the others are OpenAI's open-weight
+  models, not the GPT line the pickers are for. One of them can still be
+  typed under **Other model id…**.
+- A model is listed by the id it is called with: the inference profile for
+  the region's geography (`us.`, `eu.`, `apac.`), else the global one (marked
+  "global routing"), else the model's own id where Bedrock runs it on demand.
+  A model with none of these in the region is not listed, since there is no
+  way to call it from there, and one Bedrock calls legacy is marked
+  "(legacy)".
+
+Being listed means Bedrock offers the model in the region, not that your
+account may call it. Access to a model, a GPT one included, is enabled in the
+Bedrock console; until then a call to it is refused. The default stays Claude
+Sonnet 5 until you choose another.
+
+The pickers group what they list by provider, in the order the list arrives:
 
 - The Claude models come first. Setup shows them in a group for each family
   (Claude Opus, Claude Sonnet and so on), with a note on what the family is
@@ -492,6 +517,15 @@ keep, change or remove them before filing. Nothing is filed until you press
 instead. If the model can't be reached the form opens with your words as the
 description, and **Write it myself** opens the same form without a draft. The Assistant chat can file issues the same way, and always asks
 before it does.
+Drafting works on whichever model the Assistant uses (see "Asking about the
+code"), an OpenAI GPT model that Bedrock serves included, and the draft you
+get has the same parts. The app asks the model to answer in a fixed form (a
+forced tool call). A model that refuses that, of any provider, is asked a
+second time in plain words to answer in that form, and for the rest of the
+app session only that way; the first draft on such a model takes one more
+request, and nothing else differs. If the second request fails as well, the
+form opens with your words as the description, as it does when the model
+can't be reached.
 Under its description the form has a **Depends on** field, on a tracker whose
 dependency links the factory can set (GitHub, Jira, Linear). Type a number or
 part of a title to choose the issues the new one waits for, among the
@@ -507,12 +541,15 @@ of an issue that is already filed, use the tracker.
 The **Assistant** tab in a project is a chat with a Bedrock model in your own
 AWS account. The model defaults to the one the agents use; change it in the
 **Model** dropdown at the top of the chat. It lists the same models as a
-project's Configuration tab: every Claude model from 4.5 on that your account
-can call in the factory's region, newest first within each family. They are
-grouped the same way too (see [The model agents use](#the-model-agents-use)):
-the Claude models, then any OpenAI models in an **OpenAI GPT** group, then
-**Other model id…**. The choice is saved as `assistant_model_id` in
-`~/.cloudagent/config.json` and applies from the next message.
+project's Configuration tab: every Claude model from 4.5 on that Bedrock
+offers in the factory's region, newest first within each family, and then
+the OpenAI GPT models that take text and images, newest first (what is left
+out, and why, is under [The model agents use](#the-model-agents-use)). They
+are grouped the same way too: the Claude models, then any OpenAI models in an
+**OpenAI GPT** group, then **Other model id…**. So a GPT model can be chosen
+for the chat as well, once access to it is enabled in the Bedrock console.
+The choice is saved as `assistant_model_id` in `~/.cloudagent/config.json`
+and applies from the next message.
 
 - **Default model** follows the agents' model again (it clears
   `assistant_model_id`).
@@ -523,6 +560,24 @@ the Claude models, then any OpenAI models in an **OpenAI GPT** group, then
   the model in use and **Other model id…**, so an id can be typed.
 
 The chat in an item's drawer uses the same model and has no picker of its own.
+
+The chat and the issue drafts are not tied to Claude. They also work on an
+OpenAI GPT model that Bedrock serves, such as `us.openai.gpt-6.2-sol`: type
+its id under **Other model id…**. The tools, the approvals, Stop, screenshots
+and the issue drafts work the same way. What differs:
+
+- **Prompt caching.** The chat marks its requests so that Bedrock can read
+  the unchanged part from its cache. A model that refuses those marks (the GPT
+  model above does) is asked again without them, before anything is shown,
+  and is not sent them again until the app restarts. You may notice a slightly
+  slower first answer; no error reaches the chat. Whether such a model's
+  input is cached is then up to Bedrock and the model.
+- **Reasoning.** Some models send their reasoning along with the answer. The
+  chat shows and keeps what the model says and does, not its reasoning.
+- **Screenshots** are sent to any model. One that takes no images refuses the
+  message; the chat says so and leaves the screenshots out of the
+  conversation so that your next message goes through.
+- **Drafting issues** is described under "Describing work in your own words".
 
 Code is changed in one place only: by an agent in a cloud sandbox, where the
 project's checks and the reviewer agent run before anything is published. The

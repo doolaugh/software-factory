@@ -5,7 +5,8 @@ Every run installs the project's dependencies into a fresh sandbox before anythi
 commands and the sandbox they run in, so it can be kept in S3 under a key made from exactly those
 and unpacked by a later run with the same key. `plan` is the part without side effects: it decides
 whether a checkout's setup is covered, which directories hold the result, and the key. The rest is
-what happens on the sandbox's own disk: `freeze`, `pack` and `unpack`. S3 is not here.
+what happens on the sandbox's own disk: `freeze`, `pack` and `unpack`, and `Download`, which fetches
+an archive through a link someone else signed. S3 itself is not here.
 
     cached   Node: the root `node_modules`, for `npm ci` and `pnpm install --frozen-lockfile`.
              After a restore the install need not run.
@@ -32,6 +33,13 @@ what happens on the sandbox's own disk: `freeze`, `pack` and `unpack`. S3 is not
     unpack   only an archive whose SHA-256 is the expected one is opened. No member is written
              outside its directory. If anything goes wrong, a half-restored `node_modules` is
              removed and `CacheError` says so: the caller installs as usual.
+    download a run is handed a signed, short-lived link to its project's current archive before
+             it knows its own key. `Download` starts fetching it at once, on a thread of its own
+             beside the clone, straight to a file outside the checkout, with the SHA-256 worked
+             out on the way and a stop at `MAX_ARCHIVE_BYTES`. The run then either takes the file
+             (`wait`) or throws it away (`discard`), and neither a slow nor a failed transfer
+             holds it up: every failure is a `CacheError`. The link is a credential, and is never
+             in a message.
 
 Best effort throughout. Without an image id (an older deployment), or for a setup that isn't
 covered, `plan` returns None and the installs just run, as they did before there was a cache.
@@ -45,11 +53,17 @@ import re
 import shutil
 import stat
 import tarfile
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
 VERSION = 1               # of what an archive holds and how the key is made: change it and every old entry is never found again
 MAX_ARCHIVE_BYTES = 1 << 30    # 1 GiB. A larger archive is not kept: nothing is cached for that key.
+# How long a run waits for its download before it installs as usual. A bound on a transfer that has
+# stalled, not a measure of a good one.
+DOWNLOAD_TIMEOUT_SECONDS = 300
+_SILENCE_SECONDS = 60          # a connection that sends nothing for this long has failed: the thread doesn't hang on it for ever
 
 # Left out of the frozen copy, by top-level name: what build tools write there are not dependencies.
 _EXCLUDED = {"node_modules": frozenset({".cache"})}
@@ -60,7 +74,8 @@ _CHUNK = 1 << 20
 
 
 class CacheError(Exception):
-    """An archive could not be unpacked. Nothing of `node_modules` is left behind: install as usual."""
+    """An archive could not be downloaded or unpacked. No file, and nothing of `node_modules`, is left
+    behind: install as usual."""
 
 
 # The Node installs whose result is the lockfile's and nothing else's, and the lockfile each reads.
@@ -381,3 +396,134 @@ def _directory(root: str, below: list[str], real: set[str], mode: int | None = N
             if not stat.S_ISDIR(os.lstat(path).st_mode):
                 raise CacheError(f"refused to unpack into {path}: not a directory") from None
         real.add(path)
+
+
+class Download:
+    """A signed link's body on its way to the file `into`, on a thread of its own.
+
+    `start` returns at once. `wait` gives the file and its SHA-256 once it is all there; `discard`
+    drops it, whether or not it has arrived. `seconds` is how long the transfer took, or has taken
+    so far. `into` is outside the checkout (the clone needs an empty directory) and is replaced if
+    it exists. A failed, oversized or discarded download leaves no file."""
+
+    def __init__(self, url: str, into: Path, max_bytes: int = MAX_ARCHIVE_BYTES):
+        self.into, self.max_bytes = into, max_bytes
+        self._url = url                    # a credential: it goes to urlopen and nowhere else
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()      # the file is created, removed and given a verdict under it, never read or written
+        self._stop = threading.Event()     # nobody wants the file any more
+        self._done = threading.Event()     # there is a verdict: `_sha256`, or `_error`
+        self._sha256: str | None = None
+        self._error: str | None = None
+        self._started: float | None = None
+        self._ended: float | None = None
+
+    def start(self) -> None:
+        """Begin the transfer in the background. Once: a second call does nothing, nor does one after `discard`."""
+        with self._lock:
+            if self._thread or self._stop.is_set():
+                return
+            self._started = time.monotonic()
+            self._thread = threading.Thread(target=self._run, name="depcache-download", daemon=True)
+        self._thread.start()
+
+    def wait(self, timeout: float = DOWNLOAD_TIMEOUT_SECONDS) -> tuple[Path, str]:
+        """The file and its SHA-256 (hex), once the transfer has ended; at most `timeout` seconds.
+
+        Raises CacheError when there is no file to use: the server refused (403 or 404 for a link
+        that expired or an object that is gone), the network failed, more than `max_bytes` came,
+        it was discarded, or it has not ended in time. That last one gives it up as well."""
+        if not self._thread and not self._done.is_set():
+            raise CacheError("the dependency cache was not downloaded: the download was never started")
+        if not self._done.wait(timeout):
+            self._give_up(f"it had not finished after {timeout:g} seconds")
+        with self._lock:
+            error, sha256 = self._error, self._sha256
+        if error or not sha256:
+            raise CacheError(f"the dependency cache was not downloaded: {error}")
+        return self.into, sha256
+
+    def discard(self) -> None:
+        """Drop the download: the thread stops at its next chunk, and the file, whole or partial, is removed.
+
+        Returns at once, whatever the transfer is doing. Safe at any time and more than once."""
+        self._give_up("it was discarded")
+
+    @property
+    def seconds(self) -> float:
+        """How long the transfer took, or has taken so far. 0 before `start`."""
+        if self._started is None:
+            return 0.0
+        return (time.monotonic() if self._ended is None else self._ended) - self._started
+
+    def _give_up(self, why: str) -> None:
+        with self._lock:
+            self._stop.set()
+            self._sha256, self._error = None, self._error or why
+            if self._started is not None and self._ended is None:
+                self._ended = time.monotonic()
+            discard(self.into)             # the thread may still have it open: what it writes from here on goes nowhere
+        self._done.set()
+
+    def _run(self) -> None:
+        """The thread. Nothing is raised out of it: what went wrong is kept for `wait`."""
+        sha256 = error = None
+        try:
+            try:
+                sha256 = self._transfer()
+            except Exception as problem:  # noqa: BLE001 - whatever it is, `wait` says so and the run installs as usual
+                error = _problem(problem)
+            with self._lock:
+                if not self._stop.is_set():        # given up on meanwhile: that verdict stands, and the file is gone already
+                    self._sha256, self._error, self._ended = sha256, error, time.monotonic()
+                    if error:
+                        discard(self.into)
+        finally:
+            self._done.set()
+
+    def _transfer(self) -> str | None:
+        """Stream the body to the file: its SHA-256, or None when the download was given up on."""
+        import urllib.request              # here, not at the top, as `subprocess` is in `pack`
+
+        digest, size = hashlib.sha256(), 0
+        with urllib.request.urlopen(self._url, timeout=_SILENCE_SECONDS) as response:  # noqa: S310 - an https link the dispatcher signed
+            announced = response.headers.get("Content-Length")
+            length = int(announced) if announced else None
+            if length is not None and length > self.max_bytes:
+                raise CacheError(f"the archive is {length} bytes, more than the {self.max_bytes} allowed")
+            with self._lock:               # with `_give_up`: either it sees the file and removes it, or the file is never made
+                if self._stop.is_set():
+                    return None
+                self.into.parent.mkdir(parents=True, exist_ok=True)
+                out = open(self.into, "wb")
+            with out:
+                while chunk := response.read(_CHUNK):
+                    if self._stop.is_set():
+                        return None
+                    size += len(chunk)
+                    if size > self.max_bytes:
+                        raise CacheError(f"the archive is more than the {self.max_bytes} bytes allowed")
+                    out.write(chunk)
+                    digest.update(chunk)
+        if length is not None and size != length:      # http.client doesn't say so itself when the body is read in pieces
+            raise CacheError(f"the connection closed after {size} of {length} bytes")
+        return digest.hexdigest()
+
+
+def _problem(error: Exception) -> str:
+    """What went wrong with a transfer, in words that cannot hold the link.
+
+    Some of urllib's and http.client's messages quote the URL they were given, so only those known
+    not to are passed on; of the rest, the kind of error is all that is said."""
+    import urllib.error
+
+    if isinstance(error, CacheError):
+        return str(error)
+    if isinstance(error, urllib.error.HTTPError):
+        error.close()
+        return f"HTTP {error.code}"        # 403: the link expired. 404: nothing is stored there.
+    if isinstance(error, urllib.error.URLError):
+        return f"the link could not be reached: {error.reason}"
+    if isinstance(error, OSError):         # a timeout, a connection reset, a disk that is full
+        return str(error) or type(error).__name__
+    return f"the transfer failed ({type(error).__name__})"
