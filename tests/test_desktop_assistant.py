@@ -42,8 +42,6 @@ def origin(tmp_path):
 
 
 class Api(AssistantApi):
-    _factory_lock = threading.RLock()
-
     def __init__(self, repo_url, script):
         self.settings, self.script, self.sent = {"region": "us-west-2"}, list(script), []
         self.project = {"id": "demo", "repo_url": str(repo_url), "base_branch": "main"}
