@@ -1505,14 +1505,16 @@ Things in it that aren't obvious:
   The page reaches the store through six methods of `AssistantApi` (the section `history` of
   `desktop/assistant_api.py`). Each takes the project and, last, `item_id` (`""` for the project's
   chat), and works on the archived conversations of that one chat: the project's list never holds
-  an item's conversations, and an item's never another item's. The first five work on the history
+  an item's conversations, and an item's never another item's. The one exception is a search from
+  the project's chat, which also finds the conversations of the project's work items ("Item
+  results", below). The first five work on the history
   alone; the sixth, `assistant_history_open`, makes an archived conversation the current one
   again and is described after them.
 
   | Method | What it does |
   | --- | --- |
   | `assistant_history(project_id, item_id="")` | `{"conversations": [...]}`: the store's `list`, newest first by `active_at`, each with `id`, `title`, `created_at`, `active_at`, `messages` (how many were said) and `item_id` |
-  | `assistant_history_search(project_id, query, item_id="")` | `{"conversations": [...]}`: the store's `search` of that chat alone (never `items=True`), each result with its `excerpt`. An empty query is the whole list, each with the excerpt `""` |
+  | `assistant_history_search(project_id, query, item_id="")` | `{"conversations": [...]}`: the store's `search`, each result with its `excerpt` and its `item_id`. From the project's chat (`item_id == ""`) with a query that has a word in it, it is `search(project_id, query, "", items=True)`: the project's own conversations and those of every work item of the project, newest first. From an item's chat it is that item's alone. An empty query is the whole list of that chat (never an item's from the project's), each with the excerpt `""` |
   | `assistant_history_rename(project_id, conversation_id, title, item_id="")` | Sets the title and returns the conversation's summary. Whitespace in the title is collapsed and trimmed, and it must then be 1 to 120 characters: `ValueError("Give the conversation a title.")` otherwise. The record is loaded, given the title and saved, without `images`, so the screenshots stay where they are, and `active_at` is not changed, so the conversation keeps its place in the list |
   | `assistant_history_delete(project_id, conversation_id, item_id="")` | Removes the conversation's file and its `.images` folder. Returns nothing |
   | `assistant_history_clear(project_id, item_id="")` | Deletes every archived conversation of that chat and returns `{"deleted": n}`. From the project's chat that is the project chat's history only; an item's history is cleared from that item's chat |
@@ -1526,6 +1528,29 @@ Things in it that aren't obvious:
   current conversation, makes a `Chat` or takes `Chat.lock` or `_assistant_lock`, so the history
   is listed and searched while the chat is answering ("What waits for what", below). They ask
   nothing: confirming a delete or a clear is the UI's job.
+
+  **Item results.** Each work item has its own chat with its own history, and the project's list
+  does not mix them in; search may offer them. A result of `assistant_history_search` from the
+  project's chat with a non-empty `item_id` is a conversation of that item's chat, and every call
+  about it carries that `item_id`, not the open chat's `""`: an item's conversation is renamed,
+  deleted and reopened in the item's history, and is never opened in the project's chat. The
+  History view (`desktop/ui/assistant.js`) shows such a row with a chip naming the item, written
+  as the board writes ids ("Item #12"; `pastItem` gives the item id a row's calls take). Opening
+  one (`openItemPast`) first asks `factory_item(project, item_id)`: if that fails the item is no
+  longer in the factory, the person is told that it is no longer on the board, and nothing else
+  is called, so the conversation stays in the history. Otherwise it calls
+  `assistant_history_open(project, id, item_id)`, the swap described below in the item's chat
+  (the item's current conversation is archived to the item's history and the chosen one becomes
+  current there; refused, with its message shown, while that item's chat is busy), and then
+  `window.Factory.openItemChat(project, item_id)` (`desktop/ui/factory.js`), which is `openItem`
+  followed by `setDrawerTab("chat")`: the item's panel opens on its Chat tab and `assistant_open`
+  for the item returns the reopened conversation. The page has one chat on screen at a time (the
+  project's and an item's use the same element ids), so from the Assistant tab `openItemChat`
+  goes to the Board tab before it opens the panel. What `assistant_history_open` returned is not
+  merged into the project's chat, whose current conversation and history are not touched. **Clear
+  history** in the project's chat is still `assistant_history_clear(project)`, the project chat's
+  history only, and the number it asks about is the length of `assistant_history(project)`, so
+  item results are not counted.
 
   **Reopening.** `assistant_history_open(project_id, conversation_id, item_id="")` makes an
   archived conversation the chat's current one, so that it is shown in full and the next message

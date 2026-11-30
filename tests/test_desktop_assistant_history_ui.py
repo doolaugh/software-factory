@@ -1,5 +1,6 @@
 """The chat's History view: the real styles.css and assistant.js in a headless Chromium with the app's bridge
-stubbed, as a project's chat and as a work item's. Skipped where Playwright has no browser to run."""
+stubbed, as a project's chat and as a work item's; and, for a work item's conversation that a search in the
+project's chat found, the whole app. Skipped where Playwright has no browser to run."""
 
 import json
 from pathlib import Path

@@ -679,10 +679,13 @@ under them, a short excerpt of what was said around the first match (the start
 of the conversation when only the title matches). When no conversation has
 every word the view says **No past conversation matches** and what you typed.
 Empty the box and the whole list is back. A result is reopened, renamed and
-deleted like any other row. The search covers the chat that is open: the
-project's past conversations in the Assistant tab, that item's in an item's
-chat. It runs on this Mac, over the conversations kept there: what you type in
-the box is not sent anywhere.
+deleted like any other row. In an item's chat the search covers that item's
+past conversations only. In the Assistant tab it covers the project's and, with
+them, those of every work item of the project, so something you discussed on
+an item is found from there too. A result from an item's chat carries a small
+label naming the item, such as **Item #12**; the list itself, with the box
+empty, never shows an item's conversations. The search runs on this Mac, over
+the conversations kept there: what you type in the box is not sent anywhere.
 
 Click a past conversation to reopen it. The conversation you were in is saved
 to the history first, as **New chat** saves it (anything the assistant left
@@ -695,6 +698,18 @@ answering or a command is waiting for your OK: the rows are then greyed out
 and a line above them says why. Go back to the chat, stop the assistant or
 answer the request, and the rows can be used again as soon as it has finished.
 
+A result labelled with an item is that item's conversation, and it opens in
+that item's chat, never in the project's. Click it and it becomes the item's
+current conversation (the one the item's chat had is saved to the item's
+history first), and the app goes to the board and opens the item's panel on
+its **Chat** tab, where it is shown. The project's own conversation and
+history are left as they are. If that item's chat is answering or waiting for
+your OK, the conversation is not opened and a message says why. If the item is
+no longer in the factory, there is no chat to open it in: a message says the
+item is no longer on the board, and the conversation stays in the history.
+Renaming or deleting such a result from the Assistant tab renames or deletes
+it in the item's history.
+
 Beside each past conversation are two small buttons. **Rename** (the pencil)
 turns its title into a text box holding the title: Enter, or clicking anywhere
 else, saves what you typed, and Escape puts the old title back. A title can be
@@ -706,7 +721,9 @@ conversation of that chat at once: the project's from the project's chat, that
 item's from an item's chat. It tells you how many that is and asks before it
 does anything; with no past conversations it is greyed out. A search does not
 narrow it: with only some conversations shown it still counts, and deletes,
-all of that chat's. Deleting, one
+all of that chat's. Nor does a search widen it: the items' conversations that
+a search in the Assistant tab shows are not counted and not deleted, and an
+item's history is cleared from that item's chat. Deleting, one
 conversation or all of them, removes the conversation and its screenshots from
 this Mac for good: there is no undo, and nothing they can be brought back
 from. The conversation you are in is never one of them, and renaming, deleting
