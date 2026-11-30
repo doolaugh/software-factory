@@ -626,7 +626,7 @@
     return `
       <div class="as-history-item" role="listitem">
         <button type="button" class="as-history-row" data-history-open="${esc(c.id)}">
-          <span class="as-history-title">${esc(c.title)}</span>
+          <span class="as-history-title" title="${esc(c.title)}">${esc(c.title)}</span>
           <span class="as-history-meta">
             ${date ? `<span class="as-history-date" title="Last active ${esc(new Date(c.active_at * 1000).toLocaleString())}">${esc(date)}</span>` : ""}
             <span class="as-history-count">${esc(`${n} message${n === 1 ? "" : "s"}`)}</span>

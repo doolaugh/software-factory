@@ -646,6 +646,18 @@ that was put away. All of a project's
 chats share one checkout, so let one finish before starting another that
 switches branches.
 
+**History**, at the top of the chat between **Turn into issues** and **New
+chat**, lists the conversations that were put away. It is the word in a wide
+panel and a clock icon in a narrow one and in an item's chat. The list takes
+the place of the conversation and the box you type in, and shows for each past
+conversation its title (the start of your first message), the date it was last
+active (with the time when that is today) and how many messages it has, the one
+that was active most recently first. **Back to chat**, the History button again
+or Escape returns to the current conversation, with whatever you had typed
+still in the box. An item's chat has its own history: History there lists that
+item's past conversations only, and the project's chat lists the project's.
+Past conversations are kept on this Mac only and are never uploaded.
+
 **Turn into issues**, at the top of the chat, reads the conversation and drafts
 the issues it adds up to: one per change that can ship as its own pull request,
 leaving out ideas you rejected and work already on the board. Nothing is filed

@@ -171,3 +171,33 @@ def test_clicking_a_notification_opens_the_item_it_was_about(demo):
         return { title: $("#f-drawer h3").innerText, asked: (await demo.calls()).filter((c) => c.name === "notification_clicked").length };
     """, wait_seconds=1, timeout_seconds=40)
     assert returned(report) == {"title": "Fix the login redirect", "asked": 2}
+
+
+def test_the_demo_chats_have_past_conversations_in_their_history(demo):
+    report = browser.check_page(demo, """
+        const rows = () => $$("#as-history-view [data-history-open]").map((row) => ({
+            title: $(".as-history-title", row).textContent, date: $(".as-history-date", row).textContent, count: $(".as-history-count", row).textContent }));
+        await until(() => $('#f-project-list [data-project="demo"]'), "the demo project").then((row) => row.click());
+        await until(() => $('[data-ftab="assistant"]'), "the Assistant tab").then((tab) => tab.click());
+        await until(() => $("#as-history"), "the History button").then((button) => button.click());
+        await until(() => rows().length, "the project's past conversations");
+        const project = rows(), listed = (await demo.calls()).filter((c) => c.name === "assistant_history").pop();
+        const shot = await pywebview.api.assistant_history_search("demo", "search page slow");
+
+        // A work item's chat has its own.
+        await until(() => $('[data-ftab="board"]'), "the Board tab").then((tab) => tab.click());
+        await until(() => $('.f-card[data-item="102"]'), "the item in review").then((card) => card.click());
+        await until(() => $('[data-drawer-tab="chat"]'), "the item's Chat tab").then((tab) => tab.click());
+        await until(() => $("#dr-main #as-history"), "the item's History button").then((button) => button.click());
+        await until(() => rows().length, "the item's past conversations");
+        return { project, item: rows(), args: listed.args, found: shot.conversations.length,
+                 failed: (await demo.calls()).filter((c) => !c.ok).map((c) => c.name + ": " + c.error) };
+    """, wait_seconds=1, timeout_seconds=40)
+    seen = returned(report)
+    assert [row["title"] for row in seen["project"]] == ["Why is the search page slow?", "Explain how this codebase is organised",
+                                                         "Walk me through what pull request #5 changed",
+                                                         "Suggest three improvements and file the best one as an issue"]   # newest first
+    assert [row["count"] for row in seen["project"]] == ["6 messages", "2 messages", "4 messages", "2 messages"]
+    assert all(row["date"] for row in seen["project"]) and seen["args"][:2] == ["demo", ""] and seen["found"] == 1
+    assert seen["item"] == [{"title": "What did the agent change for the login redirect?", "date": seen["item"][0]["date"], "count": "4 messages"}]
+    assert seen["failed"] == [] and "Uncaught errors" not in report
