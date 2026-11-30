@@ -1445,7 +1445,9 @@ Things in it that aren't obvious:
   saves it here (`_assistant_archive`, above; `_assistant_history()` is the store, a
   `LocalHistory` on the chat's state directory, one instance for as long as that directory is the
   same so that its summaries are kept). An item's conversation goes under that item, the
-  project's under `project`. Nothing lists or reopens them in the app yet. The store keeps
+  project's under `project`. The app has no History view yet and nothing reopens a conversation;
+  the calls that view will make to list, search, rename and delete them are there
+  (`assistant_history` and the four beside it, at the end of this bullet). The store keeps
   conversations that are over as files on the person's machine, one conversation per file, beside
   the chat's own files in `~/.cloudagent/assistant/`:
 
@@ -1498,6 +1500,29 @@ Things in it that aren't obvious:
   conversation), with `ValueError` otherwise, so no path leaves the directory. The store takes no
   lock of the chat (`Chat.lock`, `_assistant_lock`) and does not import `assistant_api`. It uses
   the standard library only: nothing is stored in S3 or sent anywhere.
+
+  The page reaches the store through five methods of `AssistantApi` (the section `history` of
+  `desktop/assistant_api.py`). Each takes the project and, last, `item_id` (`""` for the project's
+  chat), and works on the archived conversations of that one chat: the project's list never holds
+  an item's conversations, and an item's never another item's.
+
+  | Method | What it does |
+  | --- | --- |
+  | `assistant_history(project_id, item_id="")` | `{"conversations": [...]}`: the store's `list`, newest first by `active_at`, each with `id`, `title`, `created_at`, `active_at`, `messages` (how many were said) and `item_id` |
+  | `assistant_history_search(project_id, query, item_id="")` | `{"conversations": [...]}`: the store's `search` of that chat alone (never `items=True`), each result with its `excerpt`. An empty query is the whole list, each with the excerpt `""` |
+  | `assistant_history_rename(project_id, conversation_id, title, item_id="")` | Sets the title and returns the conversation's summary. Whitespace in the title is collapsed and trimmed, and it must then be 1 to 120 characters: `ValueError("Give the conversation a title.")` otherwise. The record is loaded, given the title and saved, without `images`, so the screenshots stay where they are, and `active_at` is not changed, so the conversation keeps its place in the list |
+  | `assistant_history_delete(project_id, conversation_id, item_id="")` | Removes the conversation's file and its `.images` folder. Returns nothing |
+  | `assistant_history_clear(project_id, item_id="")` | Deletes every archived conversation of that chat and returns `{"deleted": n}`. From the project's chat that is the project chat's history only; an item's history is cleared from that item's chat |
+
+  A project or item id that does not match the patterns of `_assistant_chat` (the same check,
+  `_assistant_ids`) or a conversation id that is not `[0-9a-f]{32}` is a `ValueError` before any
+  file is looked at. Renaming or deleting a conversation that is not in that chat's history (one
+  already deleted, or one of another chat) is
+  `ValueError("That conversation is no longer in the history.")`. None of the five touches the
+  current conversation, makes a `Chat` or takes `Chat.lock` or `_assistant_lock`, so the history
+  is listed and searched while the chat is answering ("What waits for what", below). They ask
+  nothing: confirming a delete or a clear is the UI's job. Tested in
+  `tests/test_desktop_assistant_history.py`.
 - **History retention.** Archived conversations are kept until the person deletes them, unless
   `assistant_history_days` is set in `~/.cloudagent/config.json` (the file that holds
   `assistant_model_id`). It is off by default: a missing key, 0, or a value that is not a number
@@ -1611,6 +1636,16 @@ seconds while a button's action is still running. `FactoryApi` has two locks for
   included. The switch does not wait for a running action.
 - The order is always action lock, then state lock. Nothing takes the action lock while holding the
   state lock.
+- **The chat's history takes no lock of the chat.** `AssistantApi` has locks of its own:
+  `Chat.lock`, held while a conversation's events change and while it is saved, and
+  `_assistant_lock`, held while the current chats are looked up and while "New chat" archives one.
+  Listing and searching the history (`assistant_history`, `assistant_history_search`) take neither
+  and make no `Chat`: they read the archived conversations' files, which no current conversation
+  writes, so they return while the chat is answering or being archived. Renaming, deleting and
+  clearing (`assistant_history_rename`, `assistant_history_delete`, `assistant_history_clear`)
+  take neither as well. The store (`LocalHistory`) has a short lock of its own for its cache of
+  summaries and for the moment a file is written or removed, never held while a conversation is
+  read or parsed.
 
 ### The Claude Code connector
 
