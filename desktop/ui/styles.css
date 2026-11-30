@@ -1494,6 +1494,10 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 .f-hand { display: inline-flex; align-items: center; white-space: nowrap; padding: 3px 10px; border-radius: 999px; background: var(--accent); color: var(--on-accent); font: 700 11.5px/18px var(--font); }
 .f-hand:hover { background: var(--accent-2); }
 .f-card-foot .f-hand { max-width: 100%; justify-content: center; overflow: hidden; }   /* never wider than its card: where its text has no room for the padding beside it, the padding gives way */
+/* An action under way (actionBtn in factory.js). The pill is not a button, so it can't be disabled: it says so with aria-busy. */
+.f-hand[aria-busy] { cursor: default; opacity: 0.75; }
+.f-hand[aria-busy]:hover { background: var(--accent); }
+.f-hand .spinner { flex: none; width: 10px; height: 10px; margin-right: 6px; border-color: color-mix(in srgb, var(--on-accent) 30%, transparent); border-top-color: var(--on-accent); }   /* the spinner's own colours would not show on the pill's */
 .dr-ref { display: inline-flex; align-items: center; gap: 5px; padding: 0; border: 0; background: none; cursor: pointer; }
 .dr-ref svg { width: 12px; height: 12px; opacity: .6; }
 .dr-ref:hover { color: var(--accent-ink); }
