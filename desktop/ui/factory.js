@@ -145,12 +145,14 @@
    *  read from F.busy every time it is drawn, never kept on the element, so it survives the view being painted
    *  again and a panel being closed and reopened. Busy, it is disabled and shows a spinner with `busy`, a short
    *  word for what is happening, in place of `html`; `off` disables it as it is (something else is under way).
+   *  A control that stands for more than one action takes a list of keys, and is busy while any of them is.
    *  `attrs` holds what routes its click, and stays while it is busy: an element that can't be disabled (the
    *  pill on a backlog card) still hands its click to the action, where act() ignores it. */
   function actionBtn(key, { cls, html, busy = "", attrs = "", off = false, tag = "button" }) {
-    const on = F.busy.has(key);
+    const keys = [].concat(key);
+    const on = keys.some((k) => F.busy.has(k));
     const disabled = !on && !off ? "" : tag === "button" ? " disabled" : ' aria-disabled="true"';
-    return `<${tag} class="${cls}" ${attrs} data-act="${esc(key)}"${on ? ' aria-busy="true"' : ""}${disabled}>${on ? `<span class="spinner"></span>${busy}` : html}</${tag}>`;
+    return `<${tag} class="${cls}" ${attrs} data-act="${esc(keys.join(" "))}"${on ? ' aria-busy="true"' : ""}${disabled}>${on ? `<span class="spinner"></span>${busy}` : html}</${tag}>`;
   }
 
   // Where action buttons are drawn, and what paints each again.
@@ -165,7 +167,7 @@
    *  one is left alone. `held` (keyboardAt) is where the keyboard was when the action started; a repaint
    *  replaces that element, so the keyboard goes back to it when it has ended up nowhere. */
   function redrawAction(key, held) {
-    const shown = `[data-act="${CSS.escape(key)}"]`;
+    const shown = `[data-act~="${CSS.escape(key)}"]`;
     for (const [view, draw] of ACTION_VIEWS) if ($(shown, $(view))) draw();
     if (!held || (document.activeElement && document.activeElement !== document.body)) return;
     const el = $(held);
@@ -854,13 +856,14 @@
   // Open issues in the tracker that nobody has handed to the agents yet. They are the
   // board's first column, so the whole life of an issue reads left to right.
   /** The key a backlog issue's hand-off runs under: the panel's "Plan as PRD" has its own, so that the button
-   *  pressed is the one that says so. An issue is only ever handed over one way at a time (backlogAction). */
+   *  pressed is the one that says so. An issue is only ever handed over one way at a time (backlogAction).
+   *  Issue ids have no spaces in them, which is what lets actionBtn() list several keys on one element. */
   const handKey = (id, prd = false) => `${prd ? "plan" : "hand"}:${id}`;
 
   /** "Hand to agents" (for a PRD, "Plan it") on a backlog issue's card and on its row in "See all". It sits
    *  inside the button that opens the issue, so it is not a button itself. */
   function handPillHtml(i) {
-    return actionBtn(handKey(i.id, F.busy.has(handKey(i.id, true))), {
+    return actionBtn([handKey(i.id), handKey(i.id, true)], {
       tag: "span", cls: "f-hand", attrs: `data-backlog="hand" data-id="${esc(i.id)}" title="${i.prd ? "A planning agent breaks it into sub-tasks" : "Queue it for an agent now"}"`,
       html: i.prd ? "Plan it" : "Hand to agents", busy: "Handing over…",
     });
