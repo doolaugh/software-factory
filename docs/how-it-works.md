@@ -679,8 +679,8 @@ on the manifests, the commands and the sandbox, so it can be kept in S3 and unpa
 run. `agent/depcache.py` holds the decisions: `plan(root, setup, source, project)` takes what
 `checks.load` returned and answers with the key, the directories that hold the result, and the
 setup commands that need not run after a restore. Or with `None`: this setup is not cached. It
-reads the manifests and the environment and writes nothing. Storing and restoring an archive are
-separate from it.
+reads the manifests and the environment and writes nothing. Making an archive and unpacking one
+are separate functions, at the end of this section; the S3 part is not written yet.
 
 **The key** is the first 40 hex characters of a SHA-256 over:
 
@@ -743,6 +743,36 @@ that is behind costs one download, never a wrong package.
 
 A repository with both ecosystems gets both: `node_modules` and the installer caches in one plan,
 with only the Node install in `skip_on_hit`.
+
+**The frozen copy, packing and unpacking.** The cache is saved in the background, after the
+installs, while the agent is already working. By then the agent may be installing more packages,
+and build tools write into `node_modules`. So what is saved is not the working directories but a
+copy of them made in an instant. These are local operations in `agent/depcache.py`; nothing calls
+them yet, and S3 is not involved.
+
+- `freeze(plan, into)` makes a hard-link copy of each of the plan's directories that exists, at
+  `into/<name>`. Hard links, because they take no time and no space: the copy is new directories
+  with new names for the same files. A package added later, a file deleted and a file replaced
+  (written new, then renamed over the old one, which is how installers do it) are not in the copy.
+  **The caveat:** a file rewritten in place is the same file under both names, so that change does
+  reach the copy. Links are kept as links and never followed (pnpm and `node_modules/.bin` are
+  made of them). `node_modules/.cache` is left out: build tools keep their caches there, and they
+  are not dependencies. `into` has to be on the same filesystem and outside the checkout (beside
+  the workspace). If hard links can't be made, or there is nothing to copy, it returns `None` and
+  leaves nothing behind. There is no slow real copy instead.
+- `pack(frozen, archive)` runs `tar` into `gzip -1` under `nice -n 19` (and `ionice -c3` where
+  there is one): fast compression at the lowest priority, so the run doesn't feel it. It returns
+  the archive's SHA-256 and size. An archive over `depcache.MAX_ARCHIVE_BYTES` (1 GiB) is not
+  kept: packing stops when it gets there, the file is deleted and the answer is `None`. The same
+  if tar fails, which includes tar seeing a file change while it reads it.
+- `unpack(archive, plan, sha256)` **checks the checksum first.** A file whose SHA-256 is not the
+  expected one is never opened as an archive. Then each top-level name goes into its directory:
+  `node_modules` replaces one that is there, the installer caches are merged into and keep the
+  files they already have. A member with an absolute path, a `..`, a top-level name the plan
+  doesn't have, or a path that passes through a link is refused, so nothing is written outside
+  those directories. Any failure raises `CacheError` and removes the `node_modules` it had begun,
+  so the caller can install as usual.
+- `discard(...)` removes a frozen copy or an archive.
 
 ## 11. Leaving the sandbox: publishing
 
@@ -1209,6 +1239,7 @@ rules:
 | Sandbox idle / lifetime | 15 min / 8 h | `deploy/create_runtime.py` |
 | History kept | 90 days | `EVENT_TTL_DAYS` |
 | Baseline results kept | 7 days | `baseline.TTL_DAYS` |
+| Dependency cache archive, at most | 1 GiB (larger is not cached) | `depcache.MAX_ARCHIVE_BYTES` |
 
 Every project setting has a default in `factory/config.py` and can be overridden per project.
 

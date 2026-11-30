@@ -3,9 +3,9 @@
 Every run installs the project's dependencies into a fresh sandbox before anything else happens
 (the setup commands from `checks.load`). What that produces depends only on the manifests, the
 commands and the sandbox they run in, so it can be kept in S3 under a key made from exactly those
-and unpacked by a later run with the same key. This module is the part without side effects: it
-decides whether a checkout's setup is covered, which directories hold the result, and the key.
-Storing and restoring are not here.
+and unpacked by a later run with the same key. `plan` is the part without side effects: it decides
+whether a checkout's setup is covered, which directories hold the result, and the key. The rest is
+what happens on the sandbox's own disk: `freeze`, `pack` and `unpack`. S3 is not here.
 
     cached   Node: the root `node_modules`, for `npm ci` and `pnpm install --frozen-lockfile`.
              After a restore the install need not run.
@@ -22,19 +22,46 @@ Storing and restoring are not here.
              what such a command writes. Neither are `yarn`, `npm install` without a lockfile
              (the result isn't determined by the files), or Node workspaces (nested
              `node_modules` are not handled).
+    freeze   the cache is saved while the agent is already working, so what is saved is a copy
+             made in an instant: hard links, beside the workspace. Packages installed, files
+             deleted and files replaced (written new, then renamed) afterwards are not in it. A
+             file rewritten in place is: both names are the same file. `node_modules/.cache` is
+             left out, build tools write there.
+    pack     tar and gzip at level 1, at the lowest CPU and disk priority, so the run doesn't
+             feel it. An archive over `MAX_ARCHIVE_BYTES` is dropped.
+    unpack   only an archive whose SHA-256 is the expected one is opened. No member is written
+             outside its directory. If anything goes wrong, a half-restored `node_modules` is
+             removed and `CacheError` says so: the caller installs as usual.
 
 Best effort throughout. Without an image id (an older deployment), or for a setup that isn't
 covered, `plan` returns None and the installs just run, as they did before there was a cache.
 """
 
+import gzip
 import hashlib
 import json
 import os
 import re
+import shutil
+import stat
+import tarfile
 from dataclasses import dataclass
 from pathlib import Path
 
 VERSION = 1               # of what an archive holds and how the key is made: change it and every old entry is never found again
+MAX_ARCHIVE_BYTES = 1 << 30    # 1 GiB. A larger archive is not kept: nothing is cached for that key.
+
+# Left out of the frozen copy, by top-level name: what build tools write there are not dependencies.
+_EXCLUDED = {"node_modules": frozenset({".cache"})}
+# Restored whole: one that is there is removed first, and a failed restore leaves none. The others
+# (the installers' caches) are merged into, and what they already hold stays.
+_REPLACED = frozenset({"node_modules"})
+_CHUNK = 1 << 20
+
+
+class CacheError(Exception):
+    """An archive could not be unpacked. Nothing of `node_modules` is left behind: install as usual."""
+
 
 # The Node installs whose result is the lockfile's and nothing else's, and the lockfile each reads.
 _NODE_INSTALLS = {"npm ci": "package-lock.json", "pnpm install --frozen-lockfile": "pnpm-lock.yaml"}
@@ -142,3 +169,215 @@ def plan(root: Path, setup: list[str], source: str, project: dict | None = None)
     files = [[name, digest] for name in names if (digest := _digest(root / name))]
     parts = [VERSION, image, list(setup), files]
     return Plan(hashlib.sha256(json.dumps(parts).encode()).hexdigest()[:40], paths, list(node))
+
+
+def discard(*paths: Path) -> None:
+    """Remove a frozen copy or an archive. One that isn't there is fine."""
+    for path in paths:
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path, ignore_errors=True)
+        else:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
+
+def freeze(plan: Plan, into: Path) -> Path | None:
+    """A hard-link copy of the plan's directories, each at `into/<name>`: `into`, or None.
+
+    It takes no space and almost no time, and later changes to the directories don't reach it,
+    except a file rewritten in place. Links stay links, they are not followed. `into` is replaced
+    if it exists; it has to be on the directories' filesystem and outside all of them. None when
+    there is nothing to copy or hard links can't be made, and then nothing is left at `into`:
+    there is no falling back to a real copy."""
+    sources = {name: path for name, path in plan.paths.items() if path.is_dir()}
+    if any(into.resolve().is_relative_to(path.resolve()) for path in sources.values()):
+        return None                # it would be copying itself, and clearing `into` would be clearing what it copies
+    discard(into)
+    try:
+        for name, source in sources.items():
+            into.mkdir(parents=True, exist_ok=True)
+            _link_tree(source, into / name, _EXCLUDED.get(name, frozenset()))
+    except OSError:                # another filesystem, a file that went away meanwhile: no copy, not half of one
+        sources = {}
+    if not sources:
+        discard(into)
+        return None
+    return into
+
+
+def _link_tree(source: Path, target: Path, excluded: frozenset) -> None:
+    """Recreate the directories and links of `source` at `target`, and hard-link every other file."""
+    pending = [(str(source), str(target), excluded)]
+    while pending:
+        here, there, skipped = pending.pop()
+        os.mkdir(there)
+        # The owner can always write: the copy has to be removable, and so does what is unpacked from it.
+        os.chmod(there, stat.S_IMODE(os.stat(here).st_mode) | 0o700)
+        with os.scandir(here) as entries:
+            for entry in entries:
+                if entry.name in skipped:
+                    continue
+                to = os.path.join(there, entry.name)
+                if entry.is_symlink():
+                    os.symlink(os.readlink(entry.path), to)
+                elif entry.is_dir(follow_symlinks=False):
+                    pending.append((entry.path, to, frozenset()))
+                else:
+                    os.link(entry.path, to, follow_symlinks=False)
+
+
+def pack(frozen: Path, archive: Path, max_bytes: int = MAX_ARCHIVE_BYTES) -> dict | None:
+    """Pack the frozen copy into `archive` (tar, gzip): `{"sha256": hex, "bytes": n}`, or None.
+
+    Fast rather than small (gzip level 1), and at the lowest priority: the agent is working on the
+    same machine. None, and no file, when the archive would be larger than `max_bytes` (packing
+    stops there) or tar fails."""
+    import subprocess              # here, not at the top: importing this module starts nothing and pulls in little
+
+    low = ["nice", "-n", "19"]
+    if shutil.which("ionice"):
+        low += ["ionice", "-c3", "-t"]         # idle disk priority too; -t: run anyway where that can't be set
+    digest, size, done = hashlib.sha256(), 0, False
+    tar = squeeze = None
+    try:
+        names = sorted(os.listdir(frozen))
+        if names:
+            tar = subprocess.Popen([*low, "tar", "-C", str(frozen), "-cf", "-", "--", *names],
+                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            squeeze = subprocess.Popen([*low, "gzip", "-1"], stdin=tar.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            tar.stdout.close()                 # gzip holds the pipe now: tar is told when gzip goes away
+            with open(archive, "wb") as out:
+                while size <= max_bytes and (chunk := squeeze.stdout.read(_CHUNK)):
+                    out.write(chunk)
+                    digest.update(chunk)
+                    size += len(chunk)
+            done = size <= max_bytes and squeeze.wait() == 0 and tar.wait() == 0
+    except OSError:
+        pass
+    finally:
+        for process in (squeeze, tar):
+            if process:
+                if process.poll() is None:
+                    process.kill()
+                process.wait()
+        if squeeze:
+            squeeze.stdout.close()
+    if not done:
+        discard(archive)
+        return None
+    return {"sha256": digest.hexdigest(), "bytes": size}
+
+
+def unpack(archive: Path, plan: Plan, sha256: str) -> None:
+    """Unpack `archive` into the plan's directories, if its SHA-256 is `sha256`.
+
+    `node_modules` is replaced; the installers' caches are merged into, and a file they already
+    have stays. Every member lands inside the directory of its top-level name: an absolute path,
+    a `..`, an unknown top-level name or a path through a link is refused. Links in the archive
+    are recreated as they are and never followed, and nothing is written over what is already
+    there: a path the archive names twice fails. Files belong to whoever unpacks.
+
+    Raises CacheError for the wrong checksum (nothing is touched then) and for anything that goes
+    wrong after it, with no `node_modules` left half restored."""
+    try:
+        with open(archive, "rb") as file:
+            found = hashlib.file_digest(file, "sha256").hexdigest()
+    except OSError as error:
+        raise CacheError(f"{archive} can't be read: {error}") from error
+    if found != sha256:
+        raise CacheError(f"{archive} is not the archive that was stored: its SHA-256 is {found}, expected {sha256}")
+
+    roots: dict[str, str] = {}             # top-level name -> the directory being filled
+    real: set[str] = set()                 # directories below them known to be directories, not links
+    try:
+        with gzip.open(archive) as stream, tarfile.open(fileobj=stream, mode="r:") as tar:
+            while (member := tar.next()) is not None:
+                tar.members.clear()        # tarfile keeps every member it has read; nothing here looks one up again
+                _restore(tar, member, plan, roots, real)
+            while stream.read(_CHUNK):     # to the end of the file: gzip checks its own checksum there, tar stops before it
+                pass
+    except Exception as error:             # whatever it is, the caller's answer is the same: install as usual
+        discard(*(Path(root) for name, root in roots.items() if name in _REPLACED))
+        if isinstance(error, CacheError):
+            raise
+        raise CacheError(f"{archive} could not be unpacked: {error or type(error).__name__}") from error
+
+
+def _restore(tar: tarfile.TarFile, member: tarfile.TarInfo, plan: Plan, roots: dict[str, str], real: set[str]) -> None:
+    """Write one archive member to disk."""
+    name, below = _member_path(member.name, plan)
+    if name not in roots:
+        roots[name] = _root(name, plan.paths[name])
+        real.add(roots[name])
+    if not below:
+        if not member.isdir():
+            raise CacheError(f"refused archive member {member.name!r}: not a directory")
+        return
+    target = os.path.join(roots[name], *below)
+    _directory(roots[name], below[:-1], real)
+    if member.isdir():
+        _directory(roots[name], below, real, member.mode)
+    elif name not in _REPLACED and os.path.lexists(target):
+        pass                               # merging: what the installer already has stays
+    elif member.issym():
+        os.symlink(member.linkname, target)
+    elif member.islnk():
+        of, linked = _member_path(member.linkname, plan)
+        if of != name or not linked:
+            raise CacheError(f"refused archive member {member.name!r}: a hard link to {member.linkname!r}")
+        _directory(roots[name], linked[:-1], real)
+        os.link(os.path.join(roots[name], *linked), target, follow_symlinks=False)
+    elif member.isreg():
+        try:
+            with open(target, "xb") as out:
+                shutil.copyfileobj(tar.extractfile(member), out, _CHUNK)
+                if out.tell() != member.size:
+                    raise CacheError(f"archive member {member.name!r} is cut short")
+                os.chmod(out.fileno(), member.mode & 0o777)
+                os.utime(out.fileno(), (member.mtime, member.mtime))
+        except BaseException:
+            discard(Path(target))          # half a file in an installer's cache is worse than none
+            raise
+    # Anything else (a device, a pipe) is not a dependency and is left out.
+
+
+def _member_path(name: str, plan: Plan) -> tuple[str, list[str]]:
+    """An archive member's top-level name and its path below that; CacheError for one that belongs nowhere."""
+    parts = [part for part in name.split("/") if part not in ("", ".")]
+    if name.startswith("/") or ".." in parts or not parts or parts[0] not in plan.paths:
+        raise CacheError(f"refused archive member {name!r}: it is not inside one of {', '.join(plan.paths)}")
+    return parts[0], parts[1:]
+
+
+def _root(name: str, path: Path) -> str:
+    """The directory an archive's top-level name is unpacked into, made ready."""
+    if name in _REPLACED:
+        discard(path)
+        path.mkdir(parents=True)
+        return str(path)
+    path.mkdir(parents=True, exist_ok=True)
+    return os.path.realpath(path)
+
+
+def _directory(root: str, below: list[str], real: set[str], mode: int | None = None) -> None:
+    """Make sure `root/<below>` is a directory with only directories on the way, creating what is missing.
+
+    A link in the way is refused: what the archive says is below it would be written wherever it points."""
+    path = os.path.join(root, *below)
+    if path in real:
+        return
+    path = root
+    for at, part in enumerate(below, 1):
+        path = os.path.join(path, part)
+        if path in real:
+            continue
+        try:
+            os.mkdir(path)
+            if mode is not None and at == len(below):
+                os.chmod(path, mode & 0o777 | 0o700)
+        except FileExistsError:
+            if not stat.S_ISDIR(os.lstat(path).st_mode):
+                raise CacheError(f"refused to unpack into {path}: not a directory") from None
+        real.add(path)
