@@ -223,7 +223,9 @@ def seed() -> None:
 def seed_history() -> None:
     """Past conversations for the chat's History: four of the project's chat, one of them with a screenshot,
     and one of the chat of the item in review. They are written as "New chat" writes them, into the
-    throwaway home folder."""
+    throwaway home folder. For the History's search, some words were said in them and are in no title:
+    "index" in two of the project's, so a search for it shows two results with their excerpts, and
+    "external" in the item's."""
     history = chat_history.LocalHistory(assistant_api.CHATS)
     now = time.time()
 

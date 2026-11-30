@@ -201,3 +201,46 @@ def test_the_demo_chats_have_past_conversations_in_their_history(demo):
     assert all(row["date"] for row in seen["project"]) and seen["args"][:2] == ["demo", ""] and seen["found"] == 1
     assert seen["item"] == [{"title": "What did the agent change for the login redirect?", "date": seen["item"][0]["date"], "count": "4 messages"}]
     assert seen["failed"] == [] and "Uncaught errors" not in report
+
+
+def test_a_search_in_the_demos_history_finds_what_was_said_and_shows_an_excerpt_of_it(demo):
+    report = browser.check_page(demo, """
+        const rows = () => $$("#as-history-view [data-history-open]").map((row) => ({
+            title: $(".as-history-title", row).textContent, date: $(".as-history-date", row).textContent, excerpt: $(".as-history-excerpt", row)?.textContent ?? null }));
+        const type = async (box, text) => {   // a key at a time, faster than the box waits before it searches
+            for (const key of text) { box.value += key; box.dispatchEvent(new Event("input", { bubbles: true })); await sleep(10); }
+        };
+        await until(() => $('#f-project-list [data-project="demo"]'), "the demo project").then((row) => row.click());
+        await until(() => $('[data-ftab="assistant"]'), "the Assistant tab").then((tab) => tab.click());
+        await until(() => $("#as-history"), "the History button").then((button) => button.click());
+        await until(() => rows().length === 4, "the project's past conversations");
+        const box = $("#as-history-search"), focused = document.activeElement === box;
+        await demo.reset();
+        await type(box, "index");
+        await until(() => rows().length === 2 && rows().every((row) => row.excerpt), "the results for index");
+        const project = rows(), searched = (await demo.calls()).filter((c) => c.name === "assistant_history_search").map((c) => c.args);
+
+        // A work item's chat searches its own.
+        await until(() => $('[data-ftab="board"]'), "the Board tab").then((tab) => tab.click());
+        await until(() => $('.f-card[data-item="102"]'), "the item in review").then((card) => card.click());
+        await until(() => $('[data-drawer-tab="chat"]'), "the item's Chat tab").then((tab) => tab.click());
+        await until(() => $("#dr-main #as-history"), "the item's History button").then((button) => button.click());
+        await until(() => rows().length === 1, "the item's past conversations");
+        await demo.reset();
+        await type($("#dr-main #as-history-search"), "External");
+        await until(() => rows().length === 1 && rows()[0].excerpt, "the result for external");
+        const item = rows(), asked = (await demo.calls()).filter((c) => c.name === "assistant_history_search").map((c) => c.args);
+        await type($("#dr-main #as-history-search"), " index");
+        await until(() => !rows().length, "no result");
+        return { focused, project, searched, item, asked, none: $("#dr-main .as-history-empty").textContent,
+                 failed: (await demo.calls()).filter((c) => !c.ok).map((c) => c.name + ": " + c.error) };
+    """, wait_seconds=1, timeout_seconds=40)
+    seen = returned(report)
+    assert seen["focused"] and seen["searched"] == [["demo", "index", ""]]
+    # The word is in what was said, not in a title: each result shows where.
+    assert [row["title"] for row in seen["project"]] == ["Why is the search page slow?", "Explain how this codebase is organised"]
+    assert all("index" in row["excerpt"] and "index" not in row["title"].lower() and row["date"] for row in seen["project"]), seen["project"]
+    assert seen["asked"] == [["demo", "External", "102"]]
+    assert [row["title"] for row in seen["item"]] == ["What did the agent change for the login redirect?"] and "external" in seen["item"][0]["excerpt"]
+    assert seen["none"] == "No past conversation matches “External index”."
+    assert seen["failed"] == [] and "Uncaught errors" not in report
