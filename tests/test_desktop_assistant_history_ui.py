@@ -24,6 +24,12 @@ PAST = [
 DATES = ["Jun 3, 2:14 PM", "Jun 2", "Dec 24, 2024"]   # today with its time, this year, another year
 COUNTS = ["12 messages", "1 message", "2 messages"]
 ITEM_PAST = [{"id": "d" * 32, "title": "What did the agent change?", "created_at": 1748950000, "active_at": 1748953800, "messages": 4, "item_id": "7"}]
+# Past conversations of other work items of the project: what a search from the project's chat finds as well,
+# each with the item it belongs to. One item's id is a number, the other's is not.
+OTHERS = [
+    {"id": "e" * 32, "title": "Why does the redirect drop the page?", "created_at": 1748960100, "active_at": 1748961000, "messages": 6, "item_id": "12"},
+    {"id": "f" * 32, "title": "Is it rebuilt on every deploy?", "created_at": 1748690000, "active_at": 1748700000, "messages": 3, "item_id": "PROJ-4"},
+]
 EMPTY = "No past conversations yet. New chat saves the current one here."
 # What was said in each of them, as far as assistant_history_search() looks: the stub finds a conversation by the
 # words of its title and of this, and this is the `excerpt` it answers with. One is markup, to be shown as text.
@@ -32,6 +38,8 @@ SAID = {
     "b" * 32: "<b onmouseover=window.pwned=2>Bold</b> & the index is in `index.py`",
     "c" * 32: "`app.py` holds the routes, and `tests/` has one file for each.",
     "d" * 32: "`after_login` now returns the page you asked for before signing in.",
+    "e" * 32: "The redirect reads the index before anything is cached.",
+    "f" * 32: "Yes: a deploy drops the index and builds it again.",
 }
 # What assistant_history_open() returns: what assistant_open() does, for the conversation that was reopened.
 SHOT = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
@@ -54,13 +62,21 @@ BUSY = ("The assistant is still answering, or a command is waiting for your OK. 
 # `window.searched` is every assistant_history_search call's arguments. It answers with the conversations of
 # `window.past` that have every word of the query in their title or in SAID, each with its `excerpt`, as they are
 # when it is asked; the answer to a query that `window.slow` has a promise for waits for it, and one that is
-# `window.broken` fails.
+# `window.broken` fails. Asked from the project's chat for something, it also looks through `window.others`, the
+# past conversations of the project's work items (none, unless a test says so), and answers newest first.
+# `window.items` is every factory_item call's arguments: it fails when `window.missing` is set, as it does for an
+# item that is no longer in the factory. `window.panels` is the arguments of every window.Factory.openItemChat
+# call, `window.told` what toast() was given, and `window.steps` the order those three and assistant_history_open
+# were called in.
 BRIDGE = """
 window.searched = []; window.slow = {}; window.broken = "";
+window.others = () => []; window.items = []; window.missing = false; window.panels = []; window.told = []; window.steps = [];
 const found = (project, query, item) => {
   const words = query.toLowerCase().split(/\\s+/).filter(Boolean);
   const has = (c) => words.every((w) => `${c.title} ${SAID[c.id] || ""}`.toLowerCase().includes(w));
-  return window.past(project, item).filter(has).map((c) => ({ ...c, excerpt: words.length ? SAID[c.id] || c.title : "" }));
+  const looked = [...window.past(project, item), ...(!item && words.length ? window.others(project) : [])];
+  if (looked.some((c) => c.item_id !== looked[0].item_id)) looked.sort((a, b) => b.active_at - a.active_at);
+  return looked.filter(has).map((c) => ({ ...c, excerpt: words.length ? SAID[c.id] || c.title : "" }));
 };
 window.asked = []; window.polls = 0; window.escaped = 0;
 window.opened = []; window.pictures = []; window.sent = []; window.toasts = [];
@@ -88,7 +104,7 @@ const backend = {
     return { conversations };
   },
   assistant_history_open: async (project, id, item) => {
-    window.opened.push([project, id, item]);
+    window.opened.push([project, id, item]); window.steps.push("open");
     if (window.holdOpen) await window.holdOpen;
     if (window.refuse) throw new Error(window.refuse);
     return REOPENED;
@@ -96,7 +112,7 @@ const backend = {
   assistant_history_rename: async (project, id, title, item) => {
     window.renamed.push([project, id, title, item]);
     if (window.refuse) throw new Error(window.refuse);
-    return { ...window.past(project, item).find((c) => c.id === id), title };
+    return { ...[...window.past(project, item), ...window.others(project)].find((c) => c.id === id), title };
   },
   assistant_history_delete: async (project, id, item) => {
     window.deleted.push([project, id, item]);
@@ -113,10 +129,16 @@ const backend = {
     return { events: [...REOPENED.events, { id: "p4", type: "user", v: 4, at: 1748964600, text }], v: 4, running: false };
   },
   factory_board: async () => ({ items: [] }),
+  factory_item: async (project, id) => {
+    window.items.push([project, id]); window.steps.push("item");
+    if (window.missing) throw new Error(`There's no item '${id}' in '${project}'.`);
+    return { item_id: id, title: `Item ${id}`, status: "IN_REVIEW" };
+  },
 };
+window.Factory = { openItemChat: (project, id) => { window.panels.push([project, id]); window.steps.push("panel"); } };
 window.CA = {
   $: (s) => document.querySelector(s), esc: (s) => String(s).replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`),
-  api: () => backend, errMsg: (e) => e?.message || String(e), toast() {},
+  api: () => backend, errMsg: (e) => e?.message || String(e), toast(text) { window.told.push(text); window.steps.push("told"); },
   call: async (name, ...args) => { try { return await backend[name](...args); } catch (e) { window.toasts.push(e.message); throw e; } },
   ICONS: new Proxy({}, { get: () => "" }), autosize() {},
   confirmDialog: async (asked) => { window.confirms.push(asked); return window.answer; },
@@ -140,6 +162,7 @@ SEEN = """() => {
       off: row.disabled && row.getAttribute("aria-disabled") === "true",
       title: text(row, ".as-history-title"), date: text(row, ".as-history-date"), count: text(row, ".as-history-count"),
       excerpt: text(row, ".as-history-excerpt"),   // what a search found it by; null in the plain list
+      of: text(row, ".as-history-of"),             // the work item it belongs to, on a result from another chat; else null
     })),
     text: document.querySelector("#as-history-list").innerText.trim(),
     spinner: !!view.querySelector(".loading .spinner"), error: text(view, ".dr-note.bad"),
@@ -155,7 +178,7 @@ def open_chat(browser, item="", scheme="light", width=900):
     page.clock.set_fixed_time(NOW)
     page.set_content(f'<body style="margin:0"><div id="host" class="tab-panel" style="height:400px;width:{width}px"></div>')
     page.add_style_tag(path=str(UI / "styles.css"))
-    page.add_script_tag(content=f"const ITEM = {json.dumps(item)}, INFO = {json.dumps(INFO)}, PAST = {json.dumps(PAST)}, ITEM_PAST = {json.dumps(ITEM_PAST)}, SAID = {json.dumps(SAID)}, "
+    page.add_script_tag(content=f"const ITEM = {json.dumps(item)}, INFO = {json.dumps(INFO)}, PAST = {json.dumps(PAST)}, ITEM_PAST = {json.dumps(ITEM_PAST)}, OTHERS = {json.dumps(OTHERS)}, SAID = {json.dumps(SAID)}, "
                                 f"REOPENED = {json.dumps(REOPENED)}, SHOT = {json.dumps(SHOT)};{BRIDGE}")
     page.add_script_tag(path=str(UI / "assistant.js"))
     page.evaluate("(item) => window.Assistant.show('demo', document.querySelector('#host'), { item })", item)
@@ -1260,4 +1283,177 @@ def test_an_items_chat_searches_that_items_conversations_only(browser):
     page.click(delete_of(ITEM_PAST[0]))
     page.wait_for_function("window.deleted.length === 1")
     assert calls(page) == [[["demo", "d" * 32, "The redirect", "7"]], [["demo", "d" * 32, "7"]], [], [["demo", "d" * 32, "7"]]]
+    page.close()
+
+
+# ---- a search from the project's chat also finds the conversations of its work items
+
+ALL_ITEMS = "() => { window.others = () => [...OTHERS, ...ITEM_PAST]; }"   # three items have past conversations
+FOUND = [OTHERS[0], PAST[0], PAST[1], OTHERS[1]]   # what "index" finds from the project's chat, newest first
+OF = ["Item #12", None, None, "Item PROJ-4"]       # whose each is: an item's id as the board writes it
+GONE = "Item #7 is no longer on the board, so its chat can't be opened. The conversation stays in the history."
+
+
+def search_items(page, query, found):
+    """In the project's chat with those items' conversations there: open the History view and search for `query`."""
+    page.evaluate(ALL_ITEMS)
+    open_history(page, rows=3)
+    page.fill(SEARCH, query)
+    return shown(page, found)
+
+
+@pytest.mark.parametrize("width", [900, 300])
+def test_an_items_conversation_found_from_the_projects_chat_says_which_item_it_is_of(browser, width):
+    page = open_chat(browser, width=width)
+    page.evaluate(ALL_ITEMS)
+    seen = open_history(page, rows=3)
+    # The list is the project's own conversations, and none of them says whose it is.
+    assert [row["id"] for row in seen["rows"]] == [c["id"] for c in PAST] and all(row["of"] is None for row in seen["rows"])
+    page.fill(SEARCH, "index")
+    seen = shown(page, FOUND)
+    assert page.evaluate("window.searched") == [["demo", "index", ""]]
+    assert [row["of"] for row in seen["rows"]] == OF
+    assert [(row["title"], row["excerpt"]) for row in seen["rows"]] == [(c["title"], SAID[c["id"]]) for c in FOUND]
+    assert all(row["tag"] == "BUTTON" and row["focusable"] for row in seen["rows"])
+
+    # The label is a small chip in the row: after the title and before the date where there is room, and inside the panel.
+    boxes = page.evaluate("""() => [...document.querySelectorAll("#as-history-view [data-history-open]")].filter((row) => row.querySelector(".as-history-of")).map((row) => {
+      const box = (el) => { const b = el.getBoundingClientRect(); return { left: b.left, right: b.right, top: b.top, bottom: b.bottom }; };
+      const of = row.querySelector(".as-history-of"), style = getComputedStyle(of);
+      return { row: box(row), of: box(of), title: box(row.querySelector(".as-history-title")), date: box(row.querySelector(".as-history-date")),
+               excerpt: box(row.querySelector(".as-history-excerpt")), size: parseFloat(style.fontSize), titleSize: parseFloat(getComputedStyle(row.querySelector(".as-history-title")).fontSize),
+               chip: style.backgroundColor !== getComputedStyle(row).backgroundColor && parseFloat(style.borderRadius) > 0 };
+    })""")
+    assert len(boxes) == 2
+    for box in boxes:
+        row, of = box["row"], box["of"]
+        assert row["left"] <= of["left"] and of["right"] <= row["right"] + 0.5 and row["top"] <= of["top"] and of["bottom"] <= box["excerpt"]["top"] + 0.5, boxes
+        assert box["chip"] and box["size"] < box["titleSize"], boxes
+        if width == 900:   # on the title's line, between it and the date
+            assert box["title"]["right"] <= of["left"] + 0.5 and of["right"] <= box["date"]["left"] + 0.5 and of["top"] < box["title"]["bottom"], boxes
+    assert page.evaluate("document.querySelector('#host').scrollWidth") <= width
+
+    # With the box emptied it is the project's list again.
+    page.fill(SEARCH, "")
+    seen = shown(page, PAST, found=False)
+    assert all(row["of"] is None for row in seen["rows"])
+    page.close()
+
+
+def test_an_items_chat_finds_its_own_only_and_does_not_label_them(browser):
+    page = open_chat(browser, item="7")
+    page.evaluate(ALL_ITEMS)
+    seen = open_history(page, rows=1)
+    assert [row["of"] for row in seen["rows"]] == [None]
+    page.fill(SEARCH, "signing")
+    seen = shown(page, ITEM_PAST)
+    assert [row["of"] for row in seen["rows"]] == [None]
+    page.fill(SEARCH, "index")   # what other items' conversations have, and the project's
+    page.wait_for_function("document.querySelector('#as-history-view .as-history-empty')")
+    assert page.evaluate("window.searched") == [["demo", "signing", "7"], ["demo", "index", "7"]]
+    page.close()
+
+
+def test_renaming_and_deleting_an_items_result_change_that_items_history_and_clear_history_leaves_it(browser):
+    page = open_chat(browser)
+    search_items(page, "index", FOUND)
+    twelve, proj4 = OTHERS
+
+    # Rename: the call names the item the conversation is of, and the row keeps its place and its label.
+    page.click(rename_of(twelve))
+    assert page.evaluate(LISTED)[0]["editing"] == twelve["title"]
+    assert page.text_content(f'#as-history-view [data-history-item="{twelve["id"]}"] .as-history-of') == "Item #12"
+    page.keyboard.type("The redirect and the index")
+    page.keyboard.press("Enter")
+    page.wait_for_function("window.renamed.length === 1")
+    page.wait_for_timeout(50)
+    assert calls(page) == [[["demo", twelve["id"], "The redirect and the index", "12"]], [], [], []]
+    seen = page.evaluate(SEEN)
+    assert [(row["id"], row["of"]) for row in seen["rows"]] == [(c["id"], of) for c, of in zip(FOUND, OF)]
+    assert [row["title"] for row in seen["rows"]] == ["The redirect and the index"] + [c["title"] for c in FOUND[1:]]
+
+    # Delete: the same, and the row goes.
+    page.click(delete_of(proj4))
+    shown(page, FOUND[:3])
+    assert page.evaluate("window.confirms[0].body") == f'"{proj4["title"]}" and its screenshots are removed from this Mac and cannot be brought back.'
+    assert page.evaluate("window.deleted") == [["demo", proj4["id"], "PROJ-4"]]
+
+    # Clear history is about the project's own conversations: an item's result was never counted, deleted or not.
+    page.evaluate("() => { window.answer = false; }")
+    page.click(CLEAR)
+    page.wait_for_function("window.confirms.length === 2")
+    assert page.evaluate("window.confirms[1].body").startswith("This deletes all 3 past conversations of this project ")
+    page.evaluate("() => { window.answer = true; }")
+    page.click(delete_of(PAST[1]))     # one of the project's own is one fewer
+    shown(page, FOUND[:2])
+    assert page.evaluate("window.deleted")[1:] == [["demo", PAST[1]["id"], ""]]
+    page.click(CLEAR)
+    page.wait_for_function("window.cleared.length === 1")
+    seen = shown(page, FOUND[:1])      # the item's result stays: its history was not cleared
+    assert page.evaluate("window.confirms[3].body").startswith("This deletes all 2 past conversations of this project ")
+    assert page.evaluate("window.cleared") == [["demo", ""]] and page.is_disabled(CLEAR)
+    assert (seen["rows"][0]["id"], seen["rows"][0]["of"]) == (twelve["id"], "Item #12")
+    assert page.evaluate("[window.opened, window.toasts, window.told]") == [[], [], []]
+    page.close()
+
+
+def test_a_click_on_an_items_result_reopens_it_in_that_items_chat_and_opens_the_items_panel(browser):
+    page = open_chat(browser)
+    seen = search_items(page, "signing", ITEM_PAST)
+    assert [row["of"] for row in seen["rows"]] == ["Item #7"]
+    page.evaluate("() => { window.holdOpen = new Promise((done) => { window.release = done; }); }")
+    page.click(row_of(ITEM_PAST[0]))
+    page.wait_for_function("window.opened.length === 1")
+    # One click opens once: the rows are off until the answer is there.
+    assert all(row["off"] for row in page.evaluate(SEEN)["rows"])
+    page.click(row_of(ITEM_PAST[0]), force=True)
+    page.evaluate("window.release()")
+    page.wait_for_function("window.panels.length === 1")
+    page.wait_for_timeout(50)
+    # The item is looked up, the conversation is reopened as that item's, and then the item's panel is asked for.
+    assert page.evaluate("window.steps") == ["item", "open", "panel"]
+    assert page.evaluate("[window.items, window.opened, window.panels]") == [[["demo", "7"]], [["demo", ITEM_PAST[0]["id"], "7"]], [["demo", "7"]]]
+    # The project's chat is as it was: what the call returned is the item's conversation, and is not shown here.
+    assert page.evaluate("[window.pictures, window.toasts, window.told, window.sent]") == [[], [], [], []]
+    page.click("#as-history-back")
+    seen = page.evaluate(SEEN)
+    assert seen["convo"] and seen["form"] and seen["messages"] == WAS
+    page.close()
+
+
+def test_an_items_chat_that_is_busy_refuses_and_the_result_stays_where_it_is(browser):
+    page = open_chat(browser)
+    search_items(page, "signing", ITEM_PAST)
+    page.evaluate("(why) => { window.refuse = why; }", BUSY)
+    page.click(row_of(ITEM_PAST[0]))
+    page.wait_for_function("window.toasts.length === 1")
+    seen = shown(page, ITEM_PAST)   # read again, and it is still there
+    assert page.evaluate("[window.toasts, window.opened, window.panels]") == [[BUSY], [["demo", ITEM_PAST[0]["id"], "7"]], []]
+    assert seen["view"] and seen["rows"][0]["of"] == "Item #7" and not seen["rows"][0]["off"] and page.input_value(SEARCH) == "signing"
+    page.click("#as-history-back")
+    assert page.evaluate(SEEN)["messages"] == WAS
+    page.close()
+
+
+def test_an_items_result_whose_item_has_left_the_factory_says_so_and_stays_in_the_history(browser):
+    page = open_chat(browser)
+    search_items(page, "signing", ITEM_PAST)
+    page.evaluate("() => { window.missing = true; }")
+    page.click(row_of(ITEM_PAST[0]))
+    page.wait_for_function("window.told.length === 1")
+    page.wait_for_timeout(50)
+    assert page.evaluate("window.told") == [GONE]
+    # Nothing was opened, here or there, and nothing was taken out of the history.
+    assert page.evaluate("[window.items, window.opened, window.panels, window.deleted, window.toasts]") == [[["demo", "7"]], [], [], [], []]
+    seen = page.evaluate(SEEN)
+    assert seen["view"] and [(row["id"], row["of"], row["off"]) for row in seen["rows"]] == [(ITEM_PAST[0]["id"], "Item #7", False)]
+    assert page.evaluate("window.searched.length") == 1 and page.input_value(SEARCH) == "signing"
+
+    # One of the project's own opens here as before, and no item is looked up for it.
+    page.fill(SEARCH, "keystroke")
+    shown(page, PAST[:1])
+    page.click(row_of(PAST[0]))
+    page.wait_for_function("document.querySelector('#as-history-view').hidden")
+    assert page.evaluate("[window.items.length, window.opened, window.panels]") == [1, [["demo", PAST[0]["id"], ""]], []]
+    assert page.evaluate(SEEN)["messages"] == NOW_SHOWN
     page.close()

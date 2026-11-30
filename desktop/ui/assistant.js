@@ -45,8 +45,10 @@
     shots: new Map(),     // image id -> the <img> showing it, kept so re-renders don't reload it
     // The History view, shown in place of the conversation: `list` is the rows it shows (null while they load):
     // what assistant_history() returned, or with a `query` in the search box what assistant_history_search()
-    // found for it. `total` is how many past conversations the chat has, found or not (null while that is not
-    // known): what Clear history deletes. `error` is why the rows couldn't be read, `asked` counts the reads so
+    // found for it. In the project's chat that search also finds conversations of the project's work items: such
+    // a row has the item's id as its `item_id`, and is renamed, deleted and opened in that item's chat (pastItem).
+    // `total` is how many past conversations the chat has, found or not (null while that is not known): what
+    // Clear history deletes, so an item's result is not counted. `error` is why the rows couldn't be read, `asked` counts the reads so
     // that only the latest one is shown, and `timer` is the pause before a search for what is being typed.
     // `opening` holds the chats that have an assistant_history_open call in flight. `renaming` is the id of the
     // conversation whose title is a text box, and `saving` the ids whose new title is on its way to the backend.
@@ -652,12 +654,19 @@
     return date.toLocaleDateString(undefined, { month: "short", day: "numeric", ...(date.getFullYear() === now.getFullYear() ? {} : { year: "numeric" }) });
   }
 
+  /** The chat a past conversation belongs to, as the item id the history calls take: its own `item_id` when a
+      search in the project's chat found it in a work item's history, and otherwise the chat that is open. */
+  const pastItem = (c) => String(c?.item_id || A.item || "");
+
   /** The part of a row that opens the conversation: its title, date and count, and under them the excerpt a
-      search found it by. While it is renamed (A.history.renaming) it is not a button, and the title is a text
+      search found it by. One of a work item's chat, found from the project's, says which item between the
+      title and the date. While it is renamed (A.history.renaming) it is not a button, and the title is a text
       box holding `c.title`. */
   function historyOpenHtml(c) {
     const n = Number(c.messages) || 0, date = historyDate(c.active_at);
-    const meta = `
+    const of = pastItem(c) !== A.item ? `
+          <span class="f-chip as-history-of" title="From this work item's chat. It opens there.">Item ${esc(ref(c.item_id))}</span>` : "";
+    const meta = `${of}
           <span class="as-history-meta">
             ${date ? `<span class="as-history-date" title="Last active ${esc(new Date(c.active_at * 1000).toLocaleString())}">${esc(date)}</span>` : ""}
             <span class="as-history-count">${esc(`${n} message${n === 1 ? "" : "s"}`)}</span>
@@ -742,8 +751,9 @@
       into the history first, so nothing is lost and nothing is asked. If it refuses, call() has said why and
       the view stays as it is. */
   async function openPast(id) {
-    const H = A.history, key = chatKey();
+    const H = A.history, key = chatKey(), c = pastById(id);
     if (!H.open || A.running || H.opening.has(key)) return;
+    if (c && pastItem(c) !== A.item) return openItemPast(c);   // a work item's: in that item's chat, never in this one
     H.opening.add(key);
     syncHistory();
     let info = null;
@@ -765,6 +775,27 @@
     schedule();
   }
 
+  /** Open a work item's past conversation that a search in the project's chat found. It becomes the current
+      conversation of that item's chat (the backend puts the one that was current there into the item's history
+      first), and the item's panel opens on its Chat tab to show it. The project's own conversation and history
+      are not touched. An item that is no longer in the factory has no chat to open it in: the person is told,
+      and the conversation stays in the history. If the backend refuses (that item's chat is busy), call() has
+      said why. */
+  async function openItemPast(c) {
+    const H = A.history, key = chatKey(), project = A.project, item = pastItem(c);
+    H.opening.add(key);
+    syncHistory();
+    let there = true, opened = false;
+    try { await api().factory_item(project, item); } catch { there = false; }
+    if (!there) toast(`Item ${ref(item)} is no longer on the board, so its chat can't be opened. The conversation stays in the history.`, "error");
+    else try { await call("assistant_history_open", project, c.id, item); opened = true; } catch { /* call() has said why */ }
+    H.opening.delete(key);
+    if (key !== chatKey() || !A.shown) return;   // the person has gone elsewhere: it is in the item's chat when they open that
+    if (!opened) return void (H.open && (there ? loadHistory() : syncHistory()));   // refused: it may be gone, so read what is there again
+    window.Factory?.openItemChat?.(project, item);   // leaves this chat, and with it this view
+    if (A.shown && H.open && key === chatKey()) loadHistory(true);   // still here: the conversation is not in the history any more
+  }
+
   /** Rename: the row's title becomes a text box holding it, with the caret in it. */
   function startRename(id) {
     const H = A.history, c = pastById(id);
@@ -781,7 +812,7 @@
       the row shows it at once, and goes back to the old one if the backend refuses (call() says why). `focus`
       leaves the keyboard on the row's Rename button, for an Enter or an Escape. */
   async function endRename(save, focus = false) {
-    const H = A.history, id = H.renaming, c = pastById(id), key = chatKey();
+    const H = A.history, id = H.renaming, c = pastById(id), key = chatKey(), project = A.project;
     if (!id) return;
     const title = save ? ($("#as-history-list .as-history-edit")?.value || "").trim().replace(/\s+/g, " ") : "";
     H.renaming = null;
@@ -792,7 +823,7 @@
     if (!changed) return;
     H.saving.add(id);
     let summary = null;
-    try { summary = await call("assistant_history_rename", A.project, id, title, A.item); } catch { /* call() has said why */ }
+    try { summary = await call("assistant_history_rename", project, id, title, pastItem(c)); } catch { /* call() has said why */ }
     H.saving.delete(id);
     if (key !== chatKey() || !H.open) return;
     const at = H.list ? H.list.findIndex((x) => x.id === id) : -1;
@@ -803,7 +834,7 @@
 
   /** Delete one past conversation, after asking. The row goes once the backend has removed it. */
   async function deletePast(id) {
-    const H = A.history, c = pastById(id), key = chatKey(), project = A.project, item = A.item;
+    const H = A.history, c = pastById(id), key = chatKey(), project = A.project, item = pastItem(c);
     if (!H.open || !c) return;
     const sure = await window.CA.confirmDialog({
       title: "Delete this conversation?",
@@ -817,7 +848,7 @@
     if (!gone) return loadHistory();   // what is on screen was out of date: read it again
     if (!H.list) return;               // being read again: that list is without it
     H.list = H.list.filter((x) => x.id !== id);
-    if (H.total) H.total--;            // one fewer in the history, whether a search shows all of it or not
+    if (H.total && item === A.item) H.total--;   // one fewer in this chat's history, whether a search shows all of it or not; an item's result was never counted
     if (H.renaming === id) H.renaming = null;
     if (!H.list.length) return renderHistory();   // the last one: the empty state, or that nothing else matches
     pastRow(id)?.remove();
@@ -825,7 +856,8 @@
   }
 
   /** Delete every past conversation of this chat, after asking with how many that is: all of them, not only
-      the ones a search shows. The current conversation is not one of them. */
+      the ones a search shows. The current conversation is not one of them, and neither are the work items'
+      conversations a search in the project's chat shows: those rows stay. */
   async function clearHistory() {
     const H = A.history, n = H.total || 0, key = chatKey(), project = A.project, item = A.item;
     if (!H.open || !n) return;
@@ -841,7 +873,7 @@
     if (!cleared) return loadHistory();   // some may be gone: show what is left
     H.asked++;                            // a list that was being read meanwhile is out of date
     clearTimeout(H.timer);                // and there is nothing left to search
-    H.list = []; H.total = 0; H.error = "";
+    H.list = (H.list || []).filter((c) => pastItem(c) !== item); H.total = 0; H.error = "";
     renderHistory();
   }
 

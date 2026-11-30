@@ -1441,6 +1441,8 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 .as-history-tools .btn { width: 29px; padding: 0; }
 .as-history-tools .btn:focus-visible { outline-offset: -2.5px; }
 .as-history-title { flex: 1 1 220px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+/* Which work item's chat a result of the project's search is from: a chip between the title and the date. A long id is cut short. */
+.as-history-of { flex: none; display: inline-block; max-width: 100%; color: var(--text-muted); font-size: 11.5px; }
 .as-history-meta { flex: none; display: flex; gap: 6px; color: var(--text-muted); font-size: 12px; white-space: nowrap; }
 .as-history-date + .as-history-count::before { content: "·"; margin-right: 6px; color: var(--text-faint); }
 /* What a search found the conversation by: under the title and the date, two lines of it at most. */

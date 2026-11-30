@@ -1799,6 +1799,17 @@
     renderDrawer();
   }
 
+  /** Open an item's panel on its Chat tab: for a past conversation of that item's chat, found by a search in
+   *  the project's Assistant tab and made the item's current one again. The Assistant tab's chat makes way
+   *  first: there is one chat on screen at a time (the two use the same element ids), and the panel belongs
+   *  with the board, where its item is. */
+  function openItemChat(pid, id) {
+    if (pid !== F.project) selectProject(pid);
+    else if (F.tab === "assistant") setTab("board");
+    openItem(pid, id);
+    setDrawerTab("chat");
+  }
+
   /** Release a plan's sub-tasks (all, or `only` these). The tracker is written to and read back for
    *  each one, which takes a few seconds: the buttons say so meanwhile, and the result is what
    *  was really queued, not what was asked for. */
@@ -2891,6 +2902,8 @@
     accounts(el) { return renderAccountList(el); },
     /** Something outside the board filed or changed work: reload it now. */
     refresh() { return F.active ? refresh() : undefined; },
+    /** Show an item's chat: its panel, on the Chat tab. */
+    openItemChat,
     /** Keep the sidebar badge fresh while the Tasks side is showing. */
     async peek() {
       try {
