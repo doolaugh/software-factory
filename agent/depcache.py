@@ -4,9 +4,11 @@ Every run installs the project's dependencies into a fresh sandbox before anythi
 (the setup commands from `checks.load`). What that produces depends only on the manifests, the
 commands and the sandbox they run in, so it can be kept in S3 under a key made from exactly those
 and unpacked by a later run with the same key. `plan` is the part without side effects: it decides
-whether a checkout's setup is covered, which directories hold the result, and the key. The rest is
-what happens on the sandbox's own disk: `freeze`, `pack` and `unpack`, and `Download`, which fetches
-an archive through a link someone else signed. S3 itself is not here.
+whether a checkout's setup is covered, which directories hold the result, and the key. `freeze`,
+`pack` and `unpack` are what happens on the sandbox's own disk, and so is `Download`, which fetches
+an archive through a link someone else signed. `save` puts them together for the run that just
+installed: freeze, then pack, upload and record on the project, in the background. That upload is
+the only S3 call here.
 
     cached   Node: the root `node_modules`, for `npm ci` and `pnpm install --frozen-lockfile`.
              After a restore the install need not run.
@@ -30,6 +32,13 @@ an archive through a link someone else signed. S3 itself is not here.
              left out, build tools write there.
     pack     tar and gzip at level 1, at the lowest CPU and disk priority, so the run doesn't
              feel it. An archive over `MAX_ARCHIVE_BYTES` is dropped.
+    save     the archive goes to `deps/<project>/<key>/<sha256>.tgz` in the artifacts bucket, and
+             only once that upload has returned is it recorded as the project's `deps_cache`
+             (`key`, `sha256`, `bytes`, `at`), which is what the dispatcher signs a link to. The
+             sandbox can write under `deps/` and read nothing there, so the upload is the only S3
+             call made. The checksum is in the object's name: of two runs saving the same key
+             at once, each records the object it wrote itself, never the other's bytes. A
+             process that ends half-way has recorded nothing, and the next run saves again.
     unpack   only an archive whose SHA-256 is the expected one is opened. No member is written
              outside its directory. If anything goes wrong, a half-restored `node_modules` is
              removed and `CacheError` says so: the caller installs as usual.
@@ -283,6 +292,55 @@ def pack(frozen: Path, archive: Path, max_bytes: int = MAX_ARCHIVE_BYTES) -> dic
         discard(archive)
         return None
     return {"sha256": digest.hexdigest(), "bytes": size}
+
+
+def save(project_id: str, plan: Plan, workdir: Path) -> threading.Thread | None:
+    """Keep what the plan's directories hold now as the project's dependency cache: the thread doing it, or None.
+
+    The caller waits only for the frozen copy at `workdir` (hard links: `freeze`, and its rules for
+    where `workdir` may be). Everything slow happens in the daemon thread this starts and returns:
+    pack the copy into `<workdir>.tgz`, upload that as `deps/<project_id>/<key>/<sha256>.tgz`, and
+    only when the upload has returned write the project's `deps_cache`. The copy and the archive
+    are deleted whatever happened. Nothing is cached when the archive is over `MAX_ARCHIVE_BYTES`.
+    A failure in the thread is printed and goes no further. None when there was nothing to freeze."""
+    frozen = freeze(plan, workdir)
+    if frozen is None:
+        print("[factory] dependency cache not saved: no frozen copy of the installed dependencies could be made")
+        return None
+    thread = threading.Thread(target=_save, args=(project_id, plan.key, frozen, workdir.with_name(workdir.name + ".tgz")),
+                              name="depcache-save", daemon=True)
+    try:
+        thread.start()
+    except BaseException:
+        discard(frozen)
+        raise
+    return thread
+
+
+def _save(project_id: str, key: str, frozen: Path, archive: Path) -> None:
+    """The background part of `save`: pack, upload, record, clean up. Never raises."""
+    try:
+        packed = pack(frozen, archive, MAX_ARCHIVE_BYTES)
+        if packed is None:
+            print(f"[factory] dependency cache not saved: the archive could not be packed, or is larger than {MAX_ARCHIVE_BYTES} bytes")
+            return
+        # Here, as in `pack`: only a save needs them.
+        import boto3
+
+        from factory import config, store
+
+        # In parts when it is large, and nothing but writes: this role may not read or list `deps/`.
+        boto3.client("s3", region_name=config.REGION).upload_file(
+            str(archive), config.BUCKET_NAME, f"deps/{project_id}/{key}/{packed['sha256']}.tgz")
+        # Only now, with the whole object in place, is it the project's current cache.
+        store.update_project(project_id, deps_cache={
+            "key": key, "sha256": packed["sha256"], "bytes": packed["bytes"],
+            "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+        print(f"[factory] dependency cache saved: {packed['bytes']} bytes under key {key}")
+    except Exception as exc:  # noqa: BLE001 - the run goes on without a cache, and the next one tries again
+        print(f"[factory] dependency cache not saved: {exc or type(exc).__name__}")
+    finally:
+        discard(frozen, archive)
 
 
 def unpack(archive: Path, plan: Plan, sha256: str) -> None:

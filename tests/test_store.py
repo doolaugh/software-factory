@@ -220,3 +220,31 @@ def test_a_months_usage_keeps_cached_tokens_apart_and_reads_older_records_withou
                                                   "cache_read_tokens": 14887, "cache_write_tokens": 37}
     table.add_usage("demo", 5, 5, cache_read_tokens=3)
     assert table.get_usage("demo")["cache_read_tokens"] == 3 and table.get_usage("demo")["runs"] == 1     # this month's own record
+
+
+def test_each_thread_has_its_own_table_handle_and_a_reset_on_any_thread_replaces_them_all(table, monkeypatch):
+    """A boto3 resource can't be shared between threads, so `store.table()` gives each its own. `reset()` after a
+    change of config reaches every thread: none goes on using a handle made for the table it was pointed at before."""
+    asked, reset = threading.Event(), threading.Event()
+    seen = {}
+
+    def other_thread():
+        seen["first"] = (store.table(), store.table())
+        asked.set()
+        assert reset.wait(10)
+        seen["after"] = store.table()
+
+    thread = threading.Thread(target=other_thread)
+    thread.start()
+    assert asked.wait(10)
+    mine = store.table()
+    theirs, again = seen["first"]
+    assert mine is store.table() and theirs is again and theirs is not mine      # kept from call to call, one per thread
+    assert (theirs.name, mine.name) == ("factory-test", "factory-test")
+
+    monkeypatch.setattr(store.config, "TABLE_NAME", "factory-other")              # the config first, then the reset
+    store.reset()
+    reset.set()
+    thread.join(10)
+    assert store.table() is not mine and seen["after"] is not theirs
+    assert (store.table().name, seen["after"].name) == ("factory-other", "factory-other")

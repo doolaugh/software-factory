@@ -29,6 +29,7 @@ lists items by status in the order they should be worked.
 
 import datetime
 import os
+import threading
 import time
 import uuid
 from decimal import Decimal
@@ -91,20 +92,25 @@ def unfinished_deps(item: dict, by_id: dict) -> list[str]:
     return waiting
 
 
-_table = None
+_handles = threading.local()     # each thread's own table handle: a boto3 resource is not safe to share between threads
+_current = object()              # replaced by reset(): a handle made before that is not used again, on any thread
 
 
 def table():
-    global _table
-    if _table is None:
-        _table = boto3.resource("dynamodb", region_name=config.REGION).Table(config.TABLE_NAME)
-    return _table
+    """This thread's handle on the factory's table. A thread makes its own the first time it asks,
+    and again after `reset()`, whichever thread called that."""
+    current = _current      # read before the config: a handle built while the config is being changed is from before the reset that follows
+    if getattr(_handles, "made_for", None) is not current:
+        _handles.table = boto3.resource("dynamodb", region_name=config.REGION).Table(config.TABLE_NAME)
+        _handles.made_for = current
+    return _handles.table
 
 
 def reset() -> None:
-    """Forget the cached table handle (tests, or after changing config)."""
-    global _table
-    _table = None
+    """Forget every thread's table handle (tests, or after changing config). Change the config
+    first and call this after, so that no handle made from the old values outlives the call."""
+    global _current
+    _current = object()
 
 
 def _plain(value):

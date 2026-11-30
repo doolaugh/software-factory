@@ -34,7 +34,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 from cli import sessions
 from desktop import browser
 from desktop.factory_api import _LIMITS
-from desktop.setup_api import _aws_message, list_claude_models, model_for_region, tool_path
+from desktop.setup_api import _aws_message, list_bedrock_models, model_for_region, tool_path
 from factory import planner, secrets, store, trackers
 from factory.config import project_setting
 
@@ -578,11 +578,11 @@ class AssistantApi:
         return self._assistant_chat(project_id, item_id).since(int(since or 0))
 
     def assistant_models(self) -> dict:
-        """The Claude models the model picker offers: the list a project's Configuration
-        offers (setup_api.claude_models). Empty with an error if Bedrock can't be read."""
+        """The models the model picker offers, Claude and then OpenAI GPT: the list a project's
+        Configuration offers (setup_api.bedrock_models). Empty with an error if Bedrock can't be read."""
         region = self._assistant_settings().get("region") or "us-west-2"
         try:
-            return {"models": list_claude_models(region), "error": ""}
+            return {"models": list_bedrock_models(region), "error": ""}
         except (ClientError, BotoCoreError) as exc:
             return {"models": [], "error": _aws_message(exc)[:200]}
 
@@ -1131,9 +1131,8 @@ class AssistantApi:
         return str(exc) or type(exc).__name__
 
     def _assistant_project(self, project_id: str) -> dict:
-        with self._factory_lock:
-            self._factory()
-            return self._factory_project(project_id)
+        self._factory()     # a read: it doesn't wait for an action in the app (FactoryApi._factory_lock)
+        return self._factory_project(project_id)
 
     @staticmethod
     def _assistant_head(workspace: Path) -> str:
@@ -1406,9 +1405,8 @@ class AssistantApi:
             return json.dumps(plain(data), indent=1, default=str, sort_keys=True)
 
         stored = self._assistant_project(chat.project_id)   # read again: `project` is from the start of the turn
-        with self._factory_lock:
-            settings = store.get_settings()
-            default_model = store.default_model()
+        settings = store.get_settings()
+        default_model = store.default_model()
         keys = ("base_branch", "trigger_label", "review", "approve_before_pr", "resolve_conflicts", "auto_merge", "auto_approve_plans", "cache_dependencies", "paused", *_LIMITS)
         defaults = {key: project_setting(stored, key) for key in keys if key not in stored}
         return ("Stored project record, exactly as it is in the factory's table:\n" + show(stored)

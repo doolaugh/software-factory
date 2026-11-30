@@ -2398,3 +2398,331 @@ def test_a_response_cut_off_for_length_is_carried_on_from_and_paid_for_on_a_gpt_
     with pytest.raises(MaxTokensReachedException):
         asyncio.run(run.ask(agent, "do the task"))
     assert len(bedrock.requests) == factory_run.MAX_CUTOFFS + 1 and run.tokens["input_tokens"] == 3000
+
+
+# ---- saving the dependency cache -------------------------------------------
+
+# Stands in for npm, without a network: `npm ci` "installs" one package, anything else (`npm test`) passes.
+NPM_STUB = """#!/bin/sh
+if [ "$1" = ci ]; then
+    mkdir -p node_modules/left-pad && echo 'module.exports = pad' > node_modules/left-pad/index.js || exit 1
+    [ -z "$STUB_NPM_BYTES" ] || head -c "$STUB_NPM_BYTES" /dev/urandom > node_modules/left-pad/blob.bin
+    [ -z "$STUB_NPM_FAILS" ] || { echo 'npm error the registry cannot be reached' >&2; exit 1; }
+fi
+"""
+S3_WRITES = {"PutObject", "CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload"}
+
+
+@pytest.fixture
+def node(sandbox, tmp_path, monkeypatch):
+    """The sandbox with a Node project in it whose setup is detected (`npm ci`, so the dependency cache covers
+    it), in a deployment with an image id and a bucket. `npm` is a stub.
+
+    `node.key` is the cache key of what main installs. `node.saves` is what each `depcache.save` returned,
+    `node.archives()` what is under `deps/` in the bucket once every save that was started has finished, and
+    `node.s3_calls` every S3 call the sandbox's code made: (operation, path)."""
+    import os
+
+    import boto3
+
+    from agent import depcache
+    from factory import config
+
+    _change_main(sandbox, {"package.json": json.dumps({"name": "demo", "scripts": {"test": "node test.js"}}),
+                           "package-lock.json": '{"lockfileVersion": 3}\n', ".gitignore": "__pycache__/\nnode_modules/\n"},
+                 remove=[".cloudagent/factory.json"])
+    stub = tmp_path / "bin" / "npm"
+    stub.parent.mkdir()
+    stub.write_text(NPM_STUB)
+    stub.chmod(0o755)
+    # On PATH, and still there in the login shell the setup commands and the checks run in (`bash -lc`):
+    # /etc/profile sets PATH afresh on some systems, and BASH_ENV is read after it.
+    (tmp_path / "bash_env").write_text(f'export PATH="{stub.parent}:$PATH"\n')
+    monkeypatch.setenv("PATH", f"{stub.parent}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("BASH_ENV", str(tmp_path / "bash_env"))
+    monkeypatch.setenv("FACTORY_IMAGE_ID", "build-1")
+    # Not part of a Node plan, but never a developer's real caches should one become part of it.
+    monkeypatch.setenv("UV_CACHE_DIR", str(tmp_path / "caches" / "uv"))
+    monkeypatch.setenv("PIP_CACHE_DIR", str(tmp_path / "caches" / "pip"))
+
+    s3 = boto3.client("s3", region_name=config.REGION)
+    s3.create_bucket(Bucket="artifacts", CreateBucketConfiguration={"LocationConstraint": config.REGION})
+    monkeypatch.setattr(config, "BUCKET_NAME", "artifacts")
+    # Every client made from here on is the sandbox's (this fixture's own `s3` is not): record what it calls.
+    calls, client = [], boto3.client
+
+    def recording(service, *args, **kwargs):
+        made = client(service, *args, **kwargs)
+        if service == "s3":
+            made.meta.events.register("before-call.s3", lambda model, params, **_: calls.append((model.name, params["url_path"])))
+        return made
+
+    monkeypatch.setattr(boto3, "client", recording)
+    saves, save = [], depcache.save
+    monkeypatch.setattr(depcache, "save", lambda *args: saves.append(save(*args)) or saves[-1])
+
+    def stored():
+        listed = s3.list_objects_v2(Bucket="artifacts", Prefix="deps/").get("Contents", [])
+        return {o["Key"]: s3.get_object(Bucket="artifacts", Key=o["Key"])["Body"].read() for o in listed}
+
+    def archives():
+        for thread in filter(None, saves):
+            thread.join(30)
+            assert not thread.is_alive()
+        return stored()
+
+    sandbox.key = depcache.plan(tmp_path / "seed", ["npm ci"], "detected", store.get_project("demo")).key
+    sandbox.saves, sandbox.stored, sandbox.archives, sandbox.s3_calls = saves, stored, archives, calls
+    sandbox.scratch = [tmp_path / ".depcache", tmp_path / ".depcache.tgz"]          # the frozen copy and the local archive
+    return sandbox
+
+
+def _setup_event(item_id="1"):
+    (event,) = _events("setup", item_id)
+    return event
+
+
+def _members(archive: bytes) -> dict:
+    """The files in an archive, by name, with their contents."""
+    import io
+    import tarfile
+
+    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tar:
+        return {member.name: tar.extractfile(member).read() for member in tar.getmembers() if member.isreg()}
+
+
+def _fixed(node):
+    return [lambda: node.write(RIGHT), lambda: "Fixed add()."]
+
+
+def test_a_run_that_installed_its_dependencies_leaves_them_in_s3_and_on_the_project_for_the_next_run(node, monkeypatch):
+    import hashlib
+    import shutil
+
+    from agent import depcache
+
+    item = node.start(_fixed(node))
+    assert item["status"] == store.IN_REVIEW and len(node.opened) == 1
+    event = _setup_event()
+    assert event["data"]["installs"][0]["command"] == "npm ci" and event["data"]["installs"][0]["ok"]
+    assert event["data"]["deps_cache"] == {"key": node.key, "saving": True}
+    assert event["message"].startswith("cloned in ") and "cache" not in event["message"]         # the text is as it was
+    assert depcache.plan(node.work, ["npm ci"], "detected", store.get_project("demo")).key == node.key
+
+    stored = node.archives()
+    record = store.get_project("demo")["deps_cache"]
+    assert set(record) == {"key", "sha256", "bytes", "at"} and record["key"] == node.key
+    assert list(stored) == [f"deps/demo/{node.key}/{record['sha256']}.tgz"]
+    archive = stored[f"deps/demo/{node.key}/{record['sha256']}.tgz"]
+    assert hashlib.sha256(archive).hexdigest() == record["sha256"] and len(archive) == record["bytes"]
+    assert _members(archive) == {"node_modules/left-pad/index.js": b"module.exports = pad\n"}
+    # It is what the dispatcher hands the next sandbox a link to.
+    link = dispatch.deps_link(store.get_project("demo"), {"item_id": "2"})
+    assert (link["key"], link["sha256"], link["bytes"]) == (node.key, record["sha256"], len(archive))
+    # The sandbox may write to the bucket and nothing else: no read, no list, under deps/ or anywhere.
+    assert {name for name, _ in node.s3_calls} == {"PutObject"}
+    assert [name for name, path in node.s3_calls if "/deps/" in path] == ["PutObject"]
+    assert not any(path.exists() for path in node.scratch)                   # the frozen copy and the local archive are gone
+
+    # The next run from the same base installs the same thing: the project already has it, nothing is saved again.
+    shutil.rmtree(node.work)
+    monkeypatch.setattr(factory_run, "repo_ready", False)
+    node.tracker.add(2, "another change", "Change it again.")
+    again = node.start([lambda: node.write(RIGHT + "# again\n"), lambda: "Changed."], item_id="2")
+    assert again["status"] == store.IN_REVIEW and _setup_event("2")["data"]["deps_cache"] == {"key": node.key, "saving": False}
+    assert len(node.saves) == 1 and node.archives() == stored and store.get_project("demo")["deps_cache"] == record
+
+
+def test_a_large_archive_is_uploaded_in_parts_and_still_nothing_is_read_back(node, monkeypatch):
+    import hashlib
+
+    monkeypatch.setenv("STUB_NPM_BYTES", "10000000")             # random bytes: the archive is as large, over boto3's 8 MB
+    assert node.start(_fixed(node))["status"] == store.IN_REVIEW
+    stored = node.archives()
+    record = store.get_project("demo")["deps_cache"]
+    archive = stored[f"deps/demo/{node.key}/{record['sha256']}.tgz"]
+    assert hashlib.sha256(archive).hexdigest() == record["sha256"] and len(archive) == record["bytes"] > 10_000_000
+    written = [name for name, path in node.s3_calls if "/deps/" in path]
+    assert written[0] == "CreateMultipartUpload" and written[-1] == "CompleteMultipartUpload" and written.count("UploadPart") == 2
+    assert {name for name, _ in node.s3_calls} <= S3_WRITES
+
+
+def _held_packing(monkeypatch):
+    """Packing waits until the test lets it go on: (it has begun, let it go on)."""
+    import threading
+
+    from agent import depcache
+
+    begun, go_on, pack = threading.Event(), threading.Event(), depcache.pack
+
+    def held(*args):
+        begun.set()
+        assert go_on.wait(60)
+        return pack(*args)
+
+    monkeypatch.setattr(depcache, "pack", held)
+    return begun, go_on
+
+
+def test_the_run_reaches_the_baseline_and_the_agent_while_the_cache_is_still_being_saved(node, monkeypatch):
+    begun, go_on = _held_packing(monkeypatch)
+    seen = {}
+
+    def work():
+        seen["events"] = [e["kind"] for e in store.list_events("demo", "1")]
+        seen["saving"] = begun.wait(30) and node.saves[0].is_alive()
+        seen["recorded"], seen["stored"] = store.get_project("demo").get("deps_cache"), node.stored()
+        node.write(RIGHT)
+
+    try:
+        item = node.start([work, lambda: "Fixed add()."])
+        # The agent was at work, after the baseline, with the save still to do. Nothing was the project's cache yet.
+        assert "baseline" in seen["events"]
+        assert seen["saving"] and seen["recorded"] is None and seen["stored"] == {}
+        # The whole run ended without it, too: the thread is never waited for.
+        assert item["status"] == store.IN_REVIEW and len(node.opened) == 1
+        assert node.saves[0].is_alive() and "deps_cache" not in store.get_project("demo") and node.stored() == {}
+    finally:
+        go_on.set()
+    stored = node.archives()
+    record = store.get_project("demo")["deps_cache"]
+    assert list(stored) == [f"deps/demo/{node.key}/{record['sha256']}.tgz"] and record["key"] == node.key
+
+
+def test_what_is_saved_is_the_install_not_what_the_agent_did_to_node_modules_afterwards(node, monkeypatch):
+    begun, go_on = _held_packing(monkeypatch)
+    modules = node.work / "node_modules"
+
+    def work():
+        assert begun.wait(30)                                     # the copy is made; nothing is packed yet
+        (modules / "added-later").mkdir()
+        (modules / "added-later" / "index.js").write_text("module.exports = later\n")              # the agent installs a package
+        (modules / "left-pad" / "index.js.new").write_text("module.exports = patched\n")
+        (modules / "left-pad" / "index.js.new").rename(modules / "left-pad" / "index.js")           # ...and one is replaced
+        (modules / ".cache").mkdir()
+        (modules / ".cache" / "built.js").write_text("built\n")                                    # a build tool's own files
+        node.write(RIGHT)
+
+    try:
+        assert node.start([work, lambda: "Fixed add()."])["status"] == store.IN_REVIEW
+    finally:
+        go_on.set()
+    (archive,) = node.archives().values()
+    assert _members(archive) == {"node_modules/left-pad/index.js": b"module.exports = pad\n"}
+    assert (modules / "added-later" / "index.js").exists() and (modules / "left-pad" / "index.js").read_text() == "module.exports = patched\n"
+
+
+def test_with_the_setting_off_the_dependency_cache_is_never_called(node, monkeypatch):
+    from agent import depcache
+
+    store.update_project("demo", cache_dependencies=False)
+    called = []
+    for name in ("plan", "save", "freeze", "pack", "unpack", "discard"):
+        monkeypatch.setattr(depcache, name, lambda *args, name=name: called.append(name))
+    item = node.start(_fixed(node))
+    assert item["status"] == store.IN_REVIEW and len(node.opened) == 1
+    assert called == [] and node.stored() == {} and "deps_cache" not in store.get_project("demo")
+    assert "deps_cache" not in _setup_event()["data"] and not any("/deps/" in path for _, path in node.s3_calls)
+
+
+@pytest.mark.parametrize("why", ["a setup command failed", "the setup is not covered", "the project already records this key",
+                                 "the archive exceeds the cap", "there is no bucket"])
+def test_nothing_is_saved_or_recorded_when(node, monkeypatch, why):
+    from agent import depcache
+    from factory import config
+
+    expected, before = {"key": node.key, "saving": False}, None
+    if why == "a setup command failed":
+        monkeypatch.setenv("STUB_NPM_FAILS", "1")                 # with half a node_modules already written
+    elif why == "the setup is not covered":
+        store.update_project("demo", setup=["echo ready"])        # a command of the project's own: nothing is known about it
+        expected = None
+    elif why == "the project already records this key":
+        before = {"key": node.key, "sha256": "ab" * 32, "bytes": 123, "at": "2025-01-01T00:00:00Z"}
+        store.update_project("demo", deps_cache=before)
+    elif why == "the archive exceeds the cap":
+        monkeypatch.setattr(depcache, "MAX_ARCHIVE_BYTES", 16)
+        expected = {"key": node.key, "saving": True}              # it was started, and stopped at the cap
+    else:
+        monkeypatch.setattr(config, "BUCKET_NAME", "")
+
+    item = node.start(_fixed(node))
+    assert item["status"] == store.IN_REVIEW and len(node.opened) == 1
+    event = _setup_event()
+    assert event["data"].get("deps_cache") == expected            # (an event doesn't store a None)
+    assert ("1 of 1 commands failed" in event["message"]) == (why == "a setup command failed")
+    assert len(node.saves) == (1 if why == "the archive exceeds the cap" else 0)
+    assert node.archives() == {} and store.get_project("demo").get("deps_cache") == before
+    assert not any("/deps/" in path for _, path in node.s3_calls) and not any(path.exists() for path in node.scratch)
+
+
+def test_a_rework_never_saves_its_branchs_dependencies_as_the_projects_cache(node, monkeypatch):
+    import shutil
+
+    def first():
+        (node.work / "package-lock.json").write_text('{"lockfileVersion": 3, "packages": {"left-pad": {}}}\n')
+        _git(node.work, "add", "-A")
+        node.write(RIGHT, "fix add, add a package")
+
+    store.update_project("demo", cache_dependencies=False)        # so that nothing is recorded before the rework
+    item = node.start([first, lambda: "Fixed add()."])
+    assert item["status"] == store.IN_REVIEW and node.saves == []
+    store.update_project("demo", cache_dependencies=True)
+
+    assert sync.rework(store.get_project("demo"), item, "desktop app", "Name the arguments x and y.")
+    again = node.start([lambda: node.write("def add(x, y):\n    return x + y\n", "rename"), lambda: "Renamed."])
+    assert again["status"] == store.IN_REVIEW and "This is a rework." in node.agent.prompts[0]
+    (saved,) = [e["data"]["deps_cache"] for e in _events("setup") if "deps_cache" in e["data"]]       # the rework's; the first had it off
+    assert saved["saving"] is False and saved["key"] != node.key                # covered, with the branch's own lockfile
+    assert node.saves == [] and node.archives() == {} and "deps_cache" not in store.get_project("demo")
+
+    # A run that starts from the base branch does, and what it records is the base branch's key.
+    shutil.rmtree(node.work)
+    monkeypatch.setattr(factory_run, "repo_ready", False)
+    node.tracker.add(2, "another change", "Change it again.")
+    assert node.start([lambda: node.write(RIGHT + "# again\n"), lambda: "Changed."], item_id="2")["status"] == store.IN_REVIEW
+    assert _setup_event("2")["data"]["deps_cache"] == {"key": node.key, "saving": True}
+    assert len(node.archives()) == 1 and store.get_project("demo")["deps_cache"]["key"] == node.key
+
+
+@pytest.mark.parametrize("broken", ["the plan", "the frozen copy", "the upload", "the record on the project"])
+def test_a_failure_while_saving_the_dependency_cache_leaves_the_run_as_it_would_have_been(node, monkeypatch, capsys, broken):
+    import boto3
+    from botocore.exceptions import ClientError
+
+    from agent import depcache
+
+    def refuse(*_args, **_kwargs):
+        raise ClientError({"Error": {"Code": "AccessDenied", "Message": "not allowed"}}, "PutObject")
+
+    if broken == "the plan":
+        monkeypatch.setattr(depcache, "plan", lambda *args: 1 / 0)
+    elif broken == "the frozen copy":
+        monkeypatch.setattr(depcache, "freeze", lambda *args: 1 / 0)
+    elif broken == "the upload":
+        client = boto3.client
+
+        def without_upload(service, *args, **kwargs):
+            made = client(service, *args, **kwargs)
+            if service == "s3":
+                made.upload_file = refuse
+            return made
+
+        monkeypatch.setattr(boto3, "client", without_upload)
+    else:
+        update = store.update_project
+        monkeypatch.setattr(store, "update_project",
+                            lambda project_id, **attrs: refuse() if "deps_cache" in attrs else update(project_id, **attrs))
+
+    item = node.start(_fixed(node))
+    stored = node.archives()
+    # The run did what it does without a cache: the checks ran before and after, and the pull request is open.
+    assert item["status"] == store.IN_REVIEW and len(node.opened) == 1 and not item.get("error")
+    assert [e["kind"] for e in store.list_events("demo", "1")].count("baseline") == 1
+    assert "already failing: none" in _baseline("1")["message"]
+    assert _setup_event()["data"].get("deps_cache") == {
+        "the plan": None, "the frozen copy": {"key": node.key, "saving": False}}.get(broken, {"key": node.key, "saving": True})
+    # Nothing is the project's cache, so the next run tries again. An archive that did arrive is simply never pointed at.
+    assert "deps_cache" not in store.get_project("demo") and len(stored) == (1 if broken == "the record on the project" else 0)
+    assert "[factory] dependency cache not saved: " in capsys.readouterr().out
+    assert not any(path.exists() for path in node.scratch)

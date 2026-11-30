@@ -8,7 +8,9 @@ as long as it keeps renewing the lock.
 A coding task goes through:
     setup      clone, install dependencies, and learn which checks were already
                failing before we touched anything: by running them, or from an
-               earlier run on exactly this code (agent/baseline.py)
+               earlier run on exactly this code (agent/baseline.py). What was
+               installed is saved for later runs in the background
+               (agent/depcache.py); nothing waits for that
     context    build the code context pack for the issue (agent/context.py)
     coding     the agent works the issue
     verifying  the harness runs compiler / linter / tests (agent/checks.py), unless
@@ -47,7 +49,7 @@ from factory.config import project_setting
 from factory.trackers.github import GitHub, repo_from_url
 
 from . import baseline as baseline_cache
-from . import checks, context, review, steer, workspace
+from . import checks, context, depcache, review, steer, workspace
 from . import secrets as agent_secrets
 from .coding_agent import build_agent
 from .coding_agent import stream as model_stream
@@ -598,6 +600,28 @@ def _already_checked(check_list: list, timeout: int, baseline: set[str]) -> dict
     return record if workspace.fingerprint() == record["fingerprint"] else None
 
 
+async def _save_dependencies(run: Run, root, setup: list[str], source: str, failed: bool) -> dict | None:
+    """Start saving the dependencies the setup commands just installed as the project's cache (agent/depcache.py).
+
+    Returns what the `setup` event says about it: the cache key and whether a save was started, or None for
+    a setup that isn't covered. A save is started only by a run that starts from the base branch, whose
+    installs all succeeded, and whose key the project doesn't already record: the recorded key is then the
+    one that matches the base branch's dependencies, and a rework branch with another lockfile never
+    becomes the project's current cache. The run waits for the frozen copy (hard links) and nothing else;
+    packing, the upload and the record on the project happen in a thread that is never joined. Nothing
+    that goes wrong here reaches the run."""
+    plan, saving = None, False
+    try:
+        plan = depcache.plan(root, setup, source, run.project)
+        recorded = run.project.get("deps_cache")
+        current = recorded.get("key") if isinstance(recorded, dict) else None
+        if plan and config.BUCKET_NAME and not failed and not run.item.get("rework") and current != plan.key:
+            saving = await asyncio.to_thread(depcache.save, run.pid, plan, root.parent / ".depcache") is not None
+    except Exception as exc:  # noqa: BLE001 - the cache is a saving, never a reason for a run to fail
+        print(f"[factory] dependency cache not saved: {exc or type(exc).__name__}")
+    return {"key": plan.key, "saving": saving} if plan else None
+
+
 async def _implement(run: Run) -> None:
     root = workspace.WORKSPACE_ROOT
     item, project = run.item, run.project
@@ -611,10 +635,12 @@ async def _implement(run: Run) -> None:
         installs.append({"command": command, "seconds": result.seconds, "ok": result.passed})
         if not result.passed:
             setup_problems.append(f"$ {command}\n{checks._clip(result.stderr or result.stdout, 1500)}")
+    # What was just installed is kept for the next run, behind this one: nothing below waits for it.
+    deps_cache = await _save_dependencies(run, root, setup, source, bool(setup_problems)) if run.setting("cache_dependencies") else None
     # How long the sandbox took to become usable, step by step: the part of a run nobody sees otherwise.
     run.note("setup", f"cloned in {run.clone_seconds:.0f}s; dependencies installed in {sum(i['seconds'] for i in installs):.0f}s"
              + (f" ({len(setup_problems)} of {len(setup)} commands failed)" if setup_problems else ""),
-             clone_seconds=run.clone_seconds, installs=installs)
+             clone_seconds=run.clone_seconds, installs=installs, deps_cache=deps_cache)
     # What the checks do before the agent touches anything. Passes an earlier run recorded for exactly this
     # code are reused, which is most of the wait before the agent starts; the rest are run now.
     cache_key = baseline_cache.key(root, setup, check_list, timeout)

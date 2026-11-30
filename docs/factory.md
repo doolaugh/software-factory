@@ -298,9 +298,34 @@ default; a runtime with no saved default, such as one deployed before this
 existed, uses the `BEDROCK_MODEL_ID` it was deployed with, and its model can
 only be changed by updating the deployment.
 
-The model pickers (setup's, **Default model** in Settings, a project's
-**Model** in its Configuration tab, and the chat's) group what they list by
-provider, in the order the list arrives:
+The model can be a Claude model or an OpenAI GPT model that Bedrock serves:
+either can be chosen as the default for agents, for one project, and for the
+chat. The model pickers (setup's, **Default model** in Settings, a project's
+**Model** in its Configuration tab, and the chat's) all offer the same list,
+read live from Bedrock for the factory's region:
+
+- Every Claude model from 4.5 on, most capable family first and newest first
+  within a family.
+- Every OpenAI GPT model that takes both text and images, newest version
+  first. Text-only models are left out because agents and the chat send
+  screenshots. The `gpt-oss` models are left out by name, later ones
+  included: the `gpt-oss-safeguard` ones are classifiers, which label text
+  rather than do an agent's work, and the others are OpenAI's open-weight
+  models, not the GPT line the pickers are for. One of them can still be
+  typed under **Other model id…**.
+- A model is listed by the id it is called with: the inference profile for
+  the region's geography (`us.`, `eu.`, `apac.`), else the global one (marked
+  "global routing"), else the model's own id where Bedrock runs it on demand.
+  A model with none of these in the region is not listed, since there is no
+  way to call it from there, and one Bedrock calls legacy is marked
+  "(legacy)".
+
+Being listed means Bedrock offers the model in the region, not that your
+account may call it. Access to a model, a GPT one included, is enabled in the
+Bedrock console; until then a call to it is refused. The default stays Claude
+Sonnet 5 until you choose another.
+
+The pickers group what they list by provider, in the order the list arrives:
 
 - The Claude models come first. Setup shows them in a group for each family
   (Claude Opus, Claude Sonnet and so on), with a note on what the family is
@@ -516,12 +541,15 @@ of an issue that is already filed, use the tracker.
 The **Assistant** tab in a project is a chat with a Bedrock model in your own
 AWS account. The model defaults to the one the agents use; change it in the
 **Model** dropdown at the top of the chat. It lists the same models as a
-project's Configuration tab: every Claude model from 4.5 on that your account
-can call in the factory's region, newest first within each family. They are
-grouped the same way too (see [The model agents use](#the-model-agents-use)):
-the Claude models, then any OpenAI models in an **OpenAI GPT** group, then
-**Other model id…**. The choice is saved as `assistant_model_id` in
-`~/.cloudagent/config.json` and applies from the next message.
+project's Configuration tab: every Claude model from 4.5 on that Bedrock
+offers in the factory's region, newest first within each family, and then
+the OpenAI GPT models that take text and images, newest first (what is left
+out, and why, is under [The model agents use](#the-model-agents-use)). They
+are grouped the same way too: the Claude models, then any OpenAI models in an
+**OpenAI GPT** group, then **Other model id…**. So a GPT model can be chosen
+for the chat as well, once access to it is enabled in the Bedrock console.
+The choice is saved as `assistant_model_id` in `~/.cloudagent/config.json`
+and applies from the next message.
 
 - **Default model** follows the agents' model again (it clears
   `assistant_model_id`).
@@ -726,6 +754,26 @@ This is one setting, `cache_dependencies`, and it is either on or off. It is
 on by default. To change it, open the project's **Configuration** tab and use
 the **Cache dependencies between runs** toggle.
 
+What is cached depends on how the project's dependencies are installed:
+
+| The project | What is cached |
+| --- | --- |
+| Node, installed with the detected `npm ci` or `pnpm install --frozen-lockfile` | `node_modules` |
+| Python, installed with the detected `pip` / `uv pip` commands | The installer's cache of downloads and builds. The install still runs, and is served from that cache. |
+| Setup commands of its own (in the project's configuration or in `.cloudagent/factory.json`) | Nothing |
+| yarn, or npm without a lockfile (`npm install`) | Nothing |
+| Node workspaces | Nothing |
+
+A project that is not covered works as it always did: every run installs its
+dependencies.
+
+The first run of a project always installs normally: there is nothing to
+restore yet. Once its install has succeeded, the run saves what was installed
+in the background, while the agent is already working, and nothing waits for
+that. The same happens again whenever the dependencies on the base branch
+change (a new lockfile, say). Only a run that starts from the base branch
+saves; a rework of an open pull request never does.
+
 ## Steering it
 
 | From the tracker (comment) | From the CLI | Effect |
@@ -794,7 +842,7 @@ agent/
   context.py              code context: ranking, import graph, API routes
   checks.py               check detection, runner, failure reports
   baseline.py             what the checks did before the agent started, reused between runs
-  depcache.py             the dependency cache: which installs are cacheable, and the key
+  depcache.py             the dependency cache: which installs are cacheable, the key, and saving it
   review.py               the reviewer agent
 deploy/factory.yaml     the CloudFormation stack
 cli/factory.py          `cloudagent factory ...`

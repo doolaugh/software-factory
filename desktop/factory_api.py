@@ -91,7 +91,9 @@ def _aws_message(exc: Exception) -> str:
 
 
 def _locked(method):
-    """The store keeps one boto3 table handle; serialize the calls that use it."""
+    """An action, something that changes the factory: one runs at a time, start to finish, so two never
+    interleave and the second of a double submit sees what the first one did. Not for a method that
+    only reads: it would wait for every tracker and code-host request of a running action."""
     def wrapper(self, *args, **kwargs):
         with self._factory_lock:
             return method(self, *args, **kwargs)
@@ -100,7 +102,17 @@ def _locked(method):
 
 
 class FactoryApi:
+    # Each call from the UI runs on its own thread. Two locks, taken in this order when both are:
+    #   _factory_lock        one action at a time (`_locked`). Held for the whole action, tracker and code-host requests
+    #                        included, so nothing that only reads takes it: the board and the panels load while an action runs.
+    #   _factory_state_lock  what this process remembers between calls: the caches below, and where the factory package
+    #                        points (config.REGION, TABLE_NAME, BUCKET_NAME and the store's handles, set by `_factory` and
+    #                        by setup_api.apply_aws). Held for a few statements, never while a request is out.
+    # The table itself needs neither: every thread has its own handle (store.table), and a read made during an action
+    # sees an item before or after one of its writes, as it does when a Lambda writes.
     _factory_lock = threading.RLock()
+    _factory_state_lock = threading.Lock()
+    _factory_switches = 0     # times the account or region was changed (apply_aws): an answer asked for before one is not used after it
     _factory_stack: tuple[float, str, dict] | None = None   # (expires, cache key, outputs)
     _factory_backlogs: dict[str, dict[bool, tuple[float, dict]]] = {}   # project id -> {the whole backlog?: (expires, backlog)}
     _factory_conflict_checks: dict[tuple[str, str], float] = {}   # (project id, item id) -> when GitHub may be asked again
@@ -119,10 +131,11 @@ class FactoryApi:
         """Point the factory package at the deployed stack; returns its outputs."""
         region, stack_name = self._factory_config()
         key = f"{region}/{stack_name}"
-        cached = FactoryApi._factory_stack
+        with self._factory_state_lock:
+            cached, switches = FactoryApi._factory_stack, FactoryApi._factory_switches
         if cached and cached[1] == key and cached[0] > time.time():
             return cached[2]
-        try:
+        try:    # no lock while AWS answers: everything else the app shows would wait for it
             stack = boto3.client("cloudformation", region_name=region).describe_stacks(StackName=stack_name)["Stacks"][0]
         except ClientError as exc:
             if "does not exist" in str(exc):
@@ -136,12 +149,31 @@ class FactoryApi:
             raise RuntimeError(f"The '{stack_name}' stack is still deploying ({stack.get('StackStatus')}).")
         token_secret = next((p["ParameterValue"] for p in stack.get("Parameters", [])
                              if p["ParameterKey"] == "GitHubTokenSecretId"), None)
-        os.environ.setdefault("GITHUB_TOKEN_SECRET_ID", token_secret or "cloudagent/github-token")
-        if (config.TABLE_NAME, config.REGION) != (outputs["TableName"], region):
-            store.reset()
-        config.REGION, config.TABLE_NAME, config.BUCKET_NAME = region, outputs["TableName"], outputs.get("BucketName", "")
-        FactoryApi._factory_stack = (time.time() + STACK_CACHE_SECONDS, key, outputs)
-        return outputs
+        with self._factory_state_lock:
+            if FactoryApi._factory_switches == switches:
+                os.environ.setdefault("GITHUB_TOKEN_SECRET_ID", token_secret or "cloudagent/github-token")
+                moved = (config.TABLE_NAME, config.REGION) != (outputs["TableName"], region)
+                config.REGION, config.TABLE_NAME, config.BUCKET_NAME = region, outputs["TableName"], outputs.get("BucketName", "")
+                if moved:
+                    store.reset()     # after the new values are in place, so no thread's next handle is made from the old ones
+                FactoryApi._factory_stack = (time.time() + STACK_CACHE_SECONDS, key, outputs)
+                return outputs
+        return self._factory()        # the account or region was switched while AWS answered: that was the previous one's stack
+
+    def _factory_bucket(self) -> tuple:
+        """An S3 client for the factory's region and the name of its bucket ("" when it has none),
+        read together so that an account switch can't pair one account's region with another's bucket."""
+        with self._factory_state_lock:
+            region, bucket = config.REGION, config.BUCKET_NAME
+        return boto3.client("s3", region_name=region), bucket
+
+    @classmethod
+    def _backlog_changed(cls, project_id: str) -> None:
+        """An action changed which of a project's issues are backlog: drop what was cached. A backlog
+        being read from the tracker right now is from before the change, and is not cached either
+        (see factory_backlog)."""
+        with cls._factory_state_lock:
+            cls._factory_backlogs.pop(project_id, None)
 
     def _factory_project(self, project_id: str) -> dict:
         project = store.get_project(project_id)
@@ -212,9 +244,10 @@ class FactoryApi:
             if not (item.get("conflicted") and item.get("pr_number") and item["status"] == store.IN_REVIEW):
                 continue
             key = (project["id"], item["item_id"])
-            if FactoryApi._factory_conflict_checks.get(key, 0) > now:
-                continue
-            FactoryApi._factory_conflict_checks[key] = now + CONFLICT_RECHECK_SECONDS
+            with FactoryApi._factory_state_lock:     # looked up and claimed in one step: of two views loading at once, one asks GitHub
+                if FactoryApi._factory_conflict_checks.get(key, 0) > now:
+                    continue
+                FactoryApi._factory_conflict_checks[key] = now + CONFLICT_RECHECK_SECONDS
             try:
                 changed = sync.recheck_conflict(project, item) or changed
             except Exception:  # noqa: BLE001 - GitHub not answering leaves the flag as the last sync set it
@@ -254,18 +287,17 @@ class FactoryApi:
         """Everything the Factory home needs: is it deployed, is it paused,
         and each project's queue at a glance."""
         try:
-            with self._factory_lock:
-                outputs = self._factory()
-                paused = bool(store.get_settings().get("paused"))
-                projects, working, needs = [], [], []
-                for project in store.list_projects():
-                    items = self._refresh_conflicts(project, store.list_items(project["id"]))   # Home and the notifications read these
-                    # Projects connected before created_at was recorded are placed by their first item.
-                    created = project.get("created_at") or min((i["created_at"] for i in items if i.get("created_at")),
-                                                               default=project.get("updated_at") or "")
-                    projects.append({**self._project_view(project, items), "created_at": created})
-                    needs += self._needs(project["id"], items)
-                    working += [{"project": project["id"], **self._item_view(i)} for i in items if i["status"] in store.ACTIVE]
+            outputs = self._factory()
+            paused = bool(store.get_settings().get("paused"))
+            projects, working, needs = [], [], []
+            for project in store.list_projects():
+                items = self._refresh_conflicts(project, store.list_items(project["id"]))   # Home and the notifications read these
+                # Projects connected before created_at was recorded are placed by their first item.
+                created = project.get("created_at") or min((i["created_at"] for i in items if i.get("created_at")),
+                                                           default=project.get("updated_at") or "")
+                projects.append({**self._project_view(project, items), "created_at": created})
+                needs += self._needs(project["id"], items)
+                working += [{"project": project["id"], **self._item_view(i)} for i in items if i["status"] in store.ACTIVE]
         except (RuntimeError, ClientError, BotoCoreError) as exc:
             return {"connected": False, "error": _aws_message(exc), "projects": [], "working": [], "needs": []}
         region, stack = self._factory_config()
@@ -277,7 +309,6 @@ class FactoryApi:
             "region": region, "stack": stack, "defaults": {k: DEFAULTS[k] for k in ("base_branch", "trigger_label", *_LIMITS)},
         }
 
-    @_locked
     def factory_board(self, project_id: str) -> dict:
         self._factory()
         project = self._factory_project(project_id)
@@ -301,7 +332,6 @@ class FactoryApi:
         statuses = (store.DONE,) if project_view["has_backlog"] else (store.DONE, store.CANCELLED)
         return sorted((v for v in views if v["status"] in statuses), key=lambda v: v["updated_at"] or 0, reverse=True)
 
-    @_locked
     def factory_done(self, project_id: str) -> list[dict]:
         """Every finished item of a project, newest first: the board's Done column
         without its cap, for the "See all" view."""
@@ -315,7 +345,6 @@ class FactoryApi:
         return {"kind": event.get("kind", ""), "message": event.get("message", ""), "data": event.get("data") or None,
                 "at": _ts(event.get("at")), "key": event.get("sk", "")}
 
-    @_locked
     def factory_item(self, project_id: str, item_id: str) -> dict:
         """One item with its history and the artifacts its runs left behind."""
         self._factory()
@@ -344,21 +373,21 @@ class FactoryApi:
         """One issue as the tracker has it right now, whether or not it is an item
         here: what a proposed sub-task says, which is what its agent will be given
         once it is released. Reads only."""
-        with self._factory_lock:
-            self._factory()
-            project = self._factory_project(project_id)
-        issue = trackers.for_project(project).get_issue(str(issue_id))   # outside the lock: the board keeps polling while the tracker answers
+        self._factory()
+        project = self._factory_project(project_id)
+        issue = trackers.for_project(project).get_issue(str(issue_id))
         if issue is None:
             raise KeyError(f"The tracker has no issue '{issue_id}'.")
         return {"title": issue.title or "", "body": issue.body or "", "url": issue.url or "",
                 "labels": list(issue.labels or []), "open": bool(issue.open), "pull_request": bool(issue.pull_request)}
 
     def _artifacts(self, project_id: str, item_id: str) -> list[dict]:
-        if not config.BUCKET_NAME:
+        s3, bucket = self._factory_bucket()
+        if not bucket:
             return []
         prefix = f"runs/{project_id}/{item_id}/"
         try:
-            listing = boto3.client("s3", region_name=config.REGION).list_objects_v2(Bucket=config.BUCKET_NAME, Prefix=prefix)
+            listing = s3.list_objects_v2(Bucket=bucket, Prefix=prefix)
         except (ClientError, BotoCoreError):
             return []
         found = []
@@ -375,8 +404,8 @@ class FactoryApi:
         self._factory()
         if not key.startswith(f"runs/{project_id}/{item_id}/") or ".." in key:
             raise ValueError("That artifact doesn't belong to this item.")
-        response = boto3.client("s3", region_name=config.REGION).get_object(
-            Bucket=config.BUCKET_NAME, Key=key, Range=f"bytes=0-{MAX_ARTIFACT_BYTES - 1}")
+        s3, bucket = self._factory_bucket()
+        response = s3.get_object(Bucket=bucket, Key=key, Range=f"bytes=0-{MAX_ARTIFACT_BYTES - 1}")
         text = response["Body"].read().decode("utf-8", "replace")
         total = int(response.get("ContentRange", "/0").rsplit("/", 1)[-1] or 0) or len(text)
         truncated = total > MAX_ARTIFACT_BYTES
@@ -415,7 +444,8 @@ class FactoryApi:
             if name not in newest:
                 return {}
             try:
-                body = boto3.client("s3", region_name=config.REGION).get_object(Bucket=config.BUCKET_NAME, Key=newest[name])["Body"].read()
+                s3, bucket = self._factory_bucket()
+                body = s3.get_object(Bucket=bucket, Key=newest[name])["Body"].read()
                 return {c.get("name"): c for c in json.loads(body)}
             except (ClientError, BotoCoreError, ValueError):
                 return {}
@@ -442,7 +472,8 @@ class FactoryApi:
         self._factory()
         if not key.startswith(f"runs/{project_id}/{item_id}/") or ".." in key or not key.endswith((".jpg", ".png")):
             raise ValueError("That isn't a screenshot of this item.")
-        response = boto3.client("s3", region_name=config.REGION).get_object(Bucket=config.BUCKET_NAME, Key=key)
+        s3, bucket = self._factory_bucket()
+        response = s3.get_object(Bucket=bucket, Key=key)
         if response["ContentLength"] > MAX_IMAGE_BYTES:
             raise ValueError("That screenshot is too large to show.")
         kind = "png" if key.endswith(".png") else "jpeg"
@@ -454,11 +485,12 @@ class FactoryApi:
         """What the agent working an item has done in the last minutes."""
         self._factory()
         item = store.get_item(project_id, item_id)
-        if not item or item["status"] not in store.ACTIVE or not config.BUCKET_NAME:
+        s3, bucket = self._factory_bucket()
+        if not item or item["status"] not in store.ACTIVE or not bucket:
             return {"steps": [], "at": None}
         key = f"runs/{project_id}/{item_id}/attempt-{item.get('fence')}/live.json"
         try:
-            body = boto3.client("s3", region_name=config.REGION).get_object(Bucket=config.BUCKET_NAME, Key=key)["Body"].read()
+            body = s3.get_object(Bucket=bucket, Key=key)["Body"].read()
             live = json.loads(body)
         except (ClientError, BotoCoreError, ValueError):   # nothing saved yet: the sandbox is still starting
             return {"steps": [], "at": None}
@@ -541,7 +573,7 @@ class FactoryApi:
             number = sync.merge_pull_request(project, item, method, "from the desktop app")
         except sync.MergeRefused as exc:
             raise RuntimeError(str(exc)) from None
-        FactoryApi._factory_backlogs.pop(project_id, None)
+        self._backlog_changed(project_id)
         return {"merged": True, "pr_number": number}
 
     @_locked
@@ -585,7 +617,7 @@ class FactoryApi:
     def _run_merge_queue(self, project: dict) -> dict:
         result = sync.merge_queue(project)
         if result["merged"]:
-            FactoryApi._factory_backlogs.pop(project["id"], None)
+            self._backlog_changed(project["id"])
         return result
 
     @_locked
@@ -614,7 +646,6 @@ class FactoryApi:
             store.update_project(project_id, instructions=(f"{rules}\n- " if rules else "- ") + " ".join(text.split())[:600])
         return {"how": how, "remembered": bool(remember)}
 
-    @_locked
     def factory_activity(self, project_id: str) -> list[dict]:
         """The latest history across a project's most recently touched items."""
         self._factory()
@@ -883,7 +914,6 @@ class FactoryApi:
 
     # ---- backlog -----------------------------------------------------------
 
-    @_locked
     def factory_backlog(self, project_id: str, refresh: bool = False, full: bool = False) -> dict:
         """Open issues in the project's tracker that haven't been handed to
         the agents: no trigger label, and not already an item in play. The
@@ -891,7 +921,11 @@ class FactoryApi:
         default; `full` is every one of them, for the "See all" view."""
         self._factory()
         full = bool(full)
-        cached = FactoryApi._factory_backlogs.get(project_id, {}).get(full)
+        with self._factory_state_lock:
+            # This project's cached backlogs. An action that changes the backlog drops the whole entry (_backlog_changed),
+            # and so does an account switch: after either, `mine` is no longer what the cache holds.
+            mine = FactoryApi._factory_backlogs.setdefault(project_id, {})
+            cached = mine.get(full)
         if cached and cached[0] > time.time() and not refresh:
             return cached[1]
         project = self._factory_project(project_id)
@@ -909,8 +943,9 @@ class FactoryApi:
                    if i["status"] not in (store.CANCELLED, store.DONE)
                    or (i["status"] == store.DONE and i.get("merged") and not i.get("issue_closed"))}
         now = time.time()
-        FactoryApi._factory_closed = {key: until for key, until in FactoryApi._factory_closed.items() if until > now}
-        in_play |= {issue for pid, issue in FactoryApi._factory_closed if pid == project_id}
+        with self._factory_state_lock:
+            FactoryApi._factory_closed = {key: until for key, until in FactoryApi._factory_closed.items() if until > now}
+            in_play |= {issue for pid, issue in FactoryApi._factory_closed if pid == project_id}
         prd_label = project_setting(project, "prd_label")
         def entry(i, **more):
             return {"id": i.id, "title": i.title, "url": i.url, "labels": i.labels, "prd": prd_label in i.labels, "body": i.body or "", **more}
@@ -932,7 +967,10 @@ class FactoryApi:
                 held.append(entry(issue, unlabelling=True, unlabel_error=item.get("unlabel_error") or ""))
         backlog = {"supported": True, "issues": held + listed}
         expires = time.time() + (BACKLOG_ALL_CACHE_SECONDS if full else BACKLOG_CACHE_SECONDS)
-        FactoryApi._factory_backlogs.setdefault(project_id, {})[full] = (expires, backlog)
+        with self._factory_state_lock:
+            # Not kept when the entry was dropped while the tracker answered: this is the backlog from before that.
+            if FactoryApi._factory_backlogs.get(project_id) is mine:
+                mine[full] = (expires, backlog)
         return backlog
 
     @staticmethod
@@ -964,7 +1002,7 @@ class FactoryApi:
             tracker.add_label(issue_id, project_setting(project, "prd_label"))
         tracker.add_label(issue_id, project_setting(project, "trigger_label"))
         self._queue_now(project, tracker.get_issue(issue_id), tracker)
-        FactoryApi._factory_backlogs.pop(project_id, None)
+        self._backlog_changed(project_id)
 
     def _create_webhook(self, project: dict, outputs: dict) -> dict:
         url = outputs.get("WebhookUrl", "") + project["id"]
@@ -982,9 +1020,8 @@ class FactoryApi:
             return {"ok": False, "url": url, "error": _aws_message(exc)[:200]}
 
     def factory_create_webhook(self, project_id: str) -> dict:
-        with self._factory_lock:
-            outputs = self._factory()
-            project = self._factory_project(project_id)
+        outputs = self._factory()
+        project = self._factory_project(project_id)
         return self._create_webhook(project, outputs)
 
     def factory_webhook_info(self, project_id: str) -> dict:
@@ -1047,7 +1084,7 @@ class FactoryApi:
                     print(f"issue {project_id}/{filed.issue.id} not queued yet: it couldn't be read again ({exc})")
                     issue = None
             self._queue_now(project, issue, tracker)
-        FactoryApi._factory_backlogs.pop(project_id, None)
+        self._backlog_changed(project_id)
         return {"item_id": filed.issue.id, "url": filed.issue.url, "queued": filed.handed_over, "linked": filed.linked,
                 "unlinked": [{"id": dep, "reason": reason} for dep, reason in filed.failed.items()],
                 "refused": filed.refused}
@@ -1067,7 +1104,7 @@ class FactoryApi:
         stopped = sync.stop(project, item_id, "stopped from the desktop app")
         if not stopped:
             raise RuntimeError("That item is already finished, so there is nothing to stop.")
-        FactoryApi._factory_backlogs.pop(project_id, None)    # it is a backlog issue again
+        self._backlog_changed(project_id)    # it is a backlog issue again
         sandbox = False
         if stopped["session_id"]:
             # The agent would notice within a minute that the item is no longer its own; shutting
@@ -1111,8 +1148,9 @@ class FactoryApi:
         elif item and item["status"] == store.CANCELLED:
             store.add_event(project_id, issue_id, "cancelled", "issue closed from the desktop app")
         tracker.close_issue(issue_id)
-        FactoryApi._factory_closed[(project_id, str(issue_id))] = time.time() + CLOSED_LAG_SECONDS
-        FactoryApi._factory_backlogs.pop(project_id, None)
+        with self._factory_state_lock:
+            FactoryApi._factory_closed[(project_id, str(issue_id))] = time.time() + CLOSED_LAG_SECONDS
+        self._backlog_changed(project_id)
         result = {"closed": True, "pr_closed": False, "pr_error": ""}
         if close_pr and item and item.get("pr_number"):
             try:   # the issue is already closed; a pull request that won't close is reported, not fatal

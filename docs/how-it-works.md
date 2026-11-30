@@ -85,6 +85,13 @@ The item is the source of truth. Labels and comments on the tracker issue are a 
 looking at the tracker (`factory/board.py`): every write there is best effort and never fails the
 work it reports on.
 
+`store.table()` gives each thread its own handle on the table: a boto3 resource is not safe to share
+between threads, and a sandbox and the desktop app both read from several. `store.reset()` makes
+every thread build a new one the next time it asks. Code that points the store somewhere else
+changes `config.REGION` and `config.TABLE_NAME` first and calls `reset()` after, so no handle made
+from the old values is used again. In the desktop app a thread is one call from the window
+(section 16), so each call that reads the table opens a connection of its own.
+
 ## 3. The life of an item
 
 | Status | Meaning |
@@ -385,6 +392,20 @@ Notes on each:
 - **Related repositories** are cloned next to the checkout. By default they are read-only context.
   One marked writable is put on the same branch name, and the harness pushes it and opens a linked
   pull request.
+- **Saving the dependency cache.** With `cache_dependencies` on, a run whose installs all
+  succeeded keeps what they produced for the runs after it (section 10). Right after the last
+  setup command, `depcache.save` makes a hard-link copy of the installed directories beside the
+  checkout (`.depcache`), which is the only part the run waits for and takes an instant. A
+  daemon thread then packs that copy at the lowest priority, uploads the archive, and only when the
+  upload has returned records it on the project as `deps_cache`. Nothing waits for the thread: the
+  run goes straight on to the baseline and the agent, and it is not joined when the run ends. How
+  long the install took plays no part in whether a save happens. **Only a run that starts from the
+  base branch saves.** A rework continues a branch that may have another lockfile, and it must not
+  become the project's current cache: what is recorded is the key that matches the base branch's
+  dependencies. Nothing is saved either when a setup command failed, when the setup is not
+  covered, or when the project already records this key. The `setup` history entry carries
+  `deps_cache`: the key and whether a save was started. A failure anywhere on this path is printed
+  (`[factory] dependency cache not saved: ...`) and changes nothing about the run.
 - **The context pack** is lexical (BM25 over identifiers, boosted by paths and symbols the issue
   mentions), widened one hop along the import graph. No embeddings, no index service; the same
   answer every time, in a second or two.
@@ -834,7 +855,8 @@ run. `agent/depcache.py` holds the decisions: `plan(root, setup, source, project
 `checks.load` returned and answers with the key, the directories that hold the result, and the
 setup commands that need not run after a restore. Or with `None`: this setup is not cached. It
 reads the manifests and the environment and writes nothing. Making an archive and unpacking one
-are separate functions, at the end of this section; the S3 part is not written yet.
+are separate functions, and `save` is what a run calls after its installs: all at the end of this
+section.
 
 **The key** is the first 40 hex characters of a SHA-256 over:
 
@@ -901,8 +923,8 @@ with only the Node install in `skip_on_hit`.
 **The frozen copy, packing and unpacking.** The cache is saved in the background, after the
 installs, while the agent is already working. By then the agent may be installing more packages,
 and build tools write into `node_modules`. So what is saved is not the working directories but a
-copy of them made in an instant. These are local operations in `agent/depcache.py`; nothing calls
-them yet, and S3 is not involved.
+copy of them made in an instant. These are local operations in `agent/depcache.py`; `save`, below,
+is the one that calls them and the only one that talks to S3.
 
 - `freeze(plan, into)` makes a hard-link copy of each of the plan's directories that exists, at
   `into/<name>`. Hard links, because they take no time and no space: the copy is new directories
@@ -927,6 +949,29 @@ them yet, and S3 is not involved.
   those directories. Any failure raises `CacheError` and removes the `node_modules` it had begun,
   so the caller can install as usual.
 - `discard(...)` removes a frozen copy or an archive.
+
+**Saving, and where the cache lives.** `save(project_id, plan, workdir)` is called by
+`factory_run._implement` after the setup commands (section 8 says when). It freezes the plan's
+directories into `workdir` and returns a daemon thread that does the rest:
+
+1. `pack` the frozen copy into `<workdir>.tgz`. Over `MAX_ARCHIVE_BYTES` it stops there and nothing
+   is cached for this key.
+2. Upload the archive to `deps/<project>/<key>/<sha256>.tgz` in the artifacts bucket with boto3's
+   `upload_file`, which sends a large file in parts. This is the only S3 call: the sandbox role may
+   put objects under `deps/` and abort a multipart upload there, and can read or list nothing
+   (section 7), so there is no looking first whether the object exists.
+3. **Only after the upload has returned**, write the project's `deps_cache`: `key`, `sha256`,
+   `bytes` and `at`. That record is what makes an archive the project's current cache, and it is
+   what the dispatcher signs a link to for the next sandbox (section 5).
+4. Delete the frozen copy and the local archive, whatever happened.
+
+A sandbox that goes away half-way has recorded nothing, so no record ever points at half an
+upload; the next run from the base branch simply saves again. **The checksum is in the object's
+name** so that two runs saving the same key at the same time can't cross: their archives are as
+a rule not byte-identical (file times differ), each writes its own object, and whichever record is
+written last points at the bytes that same run uploaded. With one name per key, a record could name one
+run's checksum over the other run's bytes, and `unpack` would refuse it every time. An object no
+record points at is left to the bucket's expiry (section 17).
 
 ## 11. Leaving the sandbox: publishing
 
@@ -1252,6 +1297,39 @@ Things in it that aren't obvious:
   `agent/events.py`). It is saved with the conversation, starts again with a new chat, and
   is returned by `assistant_open`, `assistant_poll` and `assistant_send`. The app does not show it
   yet. A call the person stops is not counted: Bedrock reports usage at the end of a stream.
+- **Calls overlap.** What runs one at a time, what doesn't, and the two locks: "What waits for what"
+  below.
+- **The model list** (`list_bedrock_models` in `setup_api.py`) is what every model picker offers:
+  the wizard's, Settings' **Default model** and a project's **Model** through `setup_models`, the
+  chat's through `assistant_models`, which return the same list. It is read live from Bedrock
+  in the configured region: the foundation models of two providers (`byProvider="Anthropic"`,
+  then `"OpenAI"`) and the system-defined inference profiles, page by page. `bedrock_models`
+  turns those into entries, with no Bedrock call of its own, so the tests give it made-up
+  summaries. Each entry is `{id, name, family, version, scope, legacy, provider}`.
+  - **Claude** (`claude_models`, `provider: "anthropic"`): the models from 4.5 on (`MIN_VERSION`),
+    most capable family first (`FAMILIES`) and newest first within a family.
+  - **OpenAI GPT** (`gpt_models`, `provider: "openai"`, `family: "gpt"`), after all the Claude
+    ones: newest version first, then by variant name. A GPT model is recognised by the shape of
+    its id, `openai.gpt-<major>[.<minor>][-<variant>]` with or without a revision such as `-v1:0`
+    at the end, and not from a list of ids, so a model released later is listed without a change
+    here. Two kinds are left out. Any id with `gpt-oss` in it, by name: that is the open-weight
+    models and the `gpt-oss-safeguard` classifiers, later ones included. And any model whose
+    `inputModalities` don't have both `TEXT` and `IMAGE`, or that doesn't say what it takes:
+    agents and the chat send screenshots, which a text-only model refuses. Claude entries are
+    not asked for their modalities.
+  - **How a model is called** is the same for both. Newer models are served only through
+    inference profiles, so `id` is the profile for the region's geography (`us.`, `eu.`,
+    `apac.`; `scope` is that prefix), else the `global.` one (`scope: "global"`, shown as
+    "global routing"), else the bare model id when the model supports `ON_DEMAND`
+    (`scope: "region"`). Only `ACTIVE` profiles count, and a model with no way to call it from
+    the region is not listed. `legacy` is Bedrock's `modelLifecycle.status == "LEGACY"`. No id
+    is listed twice.
+
+  The list says what Bedrock offers in the region, not what the account has been given access
+  to: that is enabled per model in the Bedrock console, and the check below finds out with a
+  real call. A model the list leaves out can still be used by typing its id under **Other model
+  id…**. The defaults are not part of this and stay Claude Sonnet 5 (`DEFAULT_MODEL`,
+  `model_for_region`, `store.default_model`).
 - **The check on a model for the agents** (`model_problem` in `setup_api.py`) is two Converse calls
   of one output token each. The first is a plain "hi": if it fails, Bedrock won't run the model for this account (no access, a
   wrong id, a retired model), and the message says to enable access in the Bedrock console or
@@ -1275,6 +1353,48 @@ Things in it that aren't obvious:
 - **The demo server** (`python -m desktop.dev_server`) serves the real UI over the real `Api` on a
   pretend factory: moto for AWS, no network, a throwaway home folder. It is for reproducing UI
   behaviour in a browser, by hand or from a test.
+
+### What waits for what
+
+Every call from the window runs on its own thread, so calls overlap: the board polls every five
+seconds while a button's action is still running. `FactoryApi` has two locks for that.
+
+- **Actions run one at a time** (`_factory_lock`, taken by the `_locked` decorator). An action is
+  anything that changes the factory: hand off, file or close an issue, release a plan, open or merge
+  a pull request, retry, stop, send back, pause, save a project. The lock is held from start to
+  finish, tracker and code-host requests included, because the steps of an action belong together:
+  two actions never interleave, and the second of a double click runs after the first and meets
+  what it left (an item that is no longer failed, an issue already labelled).
+- **Reads take no lock on the way to the table.** The board, an item's panel, the overview, Activity,
+  Done, the backlog, one issue from the tracker and the chat's lookups all run while an action is in
+  the middle of its requests. Releasing a plan can take a minute, and a panel opened meanwhile must
+  not say "Loading" for that long. A read made during an action sees each item either before or
+  after one of the action's writes, which is what it sees whenever a Lambda writes: the table is
+  shared with the tick and the sandboxes, and conditional writes keep it right, not this lock.
+- **What the process remembers between calls has its own lock** (`_factory_state_lock`): the stack's
+  outputs (`_factory_stack`), the backlog cache (`_factory_backlogs`), the issues just closed
+  (`_factory_closed`), when GitHub may be asked about a conflict again (`_factory_conflict_checks`),
+  and where the factory package points (`config.REGION`, `TABLE_NAME`, `BUCKET_NAME`, which
+  `_factory()` and `setup_api.apply_aws` set, each followed by `store.reset()`). It is held for a few
+  statements: look something up, or put an answer in.
+- **Why that lock is never held across a request.** A request to AWS, a tracker or GitHub can take
+  seconds, and far longer when it is failing, and every view passes through this lock on each call.
+  Held while a request is out, it would stop the whole Factory view for as long as the request
+  takes. So the pattern is always: read under the lock, let go, ask, take the lock again to store
+  the answer. The answer may be out of date by then, and each place has its own way of telling:
+  - `_factory()` notes `_factory_switches` before it asks CloudFormation. If the account or region
+    was switched meanwhile, it throws the answer away and asks again.
+  - `factory_backlog` keeps hold of the project's entry in the cache while the tracker answers. An
+    action that changes the backlog drops that entry (`_backlog_changed`); the list is then shown
+    once and not cached.
+  - `_refresh_conflicts` claims the next check of an item before asking GitHub, so of two views
+    loading at once only one asks.
+- **Switching the account or region** (the setup wizard, `apply_aws`) changes the region, forgets the
+  stack and the backlogs and resets the store in one step under the state lock. From then on every
+  thread makes its next request to the table with a new handle, a call that was already running
+  included. The switch does not wait for a running action.
+- The order is always action lock, then state lock. Nothing takes the action lock while holding the
+  state lock.
 
 ### The Claude Code connector
 
@@ -1423,6 +1543,10 @@ they run, until it is merged.
   the adapters.
 - `tests/test_item_state.py` covers what each text reader says about an item's state (section 3),
   on the real desktop API over the table.
+- `tests/test_desktop_locking.py` runs desktop calls that overlap: reads while an action waits for
+  the tracker, two actions at once, a switch of region under threads that are reading. moto's tables
+  are not safe to use from two threads at once, so where calls really run together the mock answers
+  one request at a time.
 - `tests/test_desktop_*.py` cover the desktop API. Those that drive a page need Playwright and are
   skipped without it; `tests/test_dev_server.py` drives the demo server with the app's own headless
   browser client and needs only Chrome.
@@ -1472,6 +1596,7 @@ rules:
 | History kept | 90 days | `EVENT_TTL_DAYS` |
 | Baseline results kept | 7 days | `baseline.TTL_DAYS` |
 | Dependency cache archive, at most | 1 GiB (larger is not cached) | `depcache.MAX_ARCHIVE_BYTES` |
+| Dependency cache between runs | on | `cache_dependencies` (project setting) |
 
 Every project setting has a default in `factory/config.py` and can be overridden per project.
 
@@ -1491,6 +1616,14 @@ before it. Clone and install weren't recorded separately then; the `setup` histo
   Code that has just labelled an issue reads that issue and queues it (`sync.queue_issue`).
 - **Sync never moves an item an agent holds.** To take work away from a running agent, revoke the
   lock (`sync.stop`); don't write the status.
+- **A desktop method that only reads is not `@_locked`.** That lock is for actions and is held
+  through their tracker and GitHub requests, so a read that takes it shows "Loading" until the
+  slowest action is done. The other lock, `_factory_state_lock`, guards the caches and the `config`
+  values and is never held while a request is out: read under it, let go, ask, then take it again
+  to store the answer, having checked that the answer is still wanted (section 16). Don't read or
+  write `FactoryApi._factory_*` or `config.BUCKET_NAME` outside it.
+- **Change the config, then `store.reset()`.** The other way round, a thread can build its new
+  table handle from the old values in between and keep it.
 - **Don't print an item's `phase` next to its status.** It is the last thing a sandbox wrote, true
   only while an agent holds the item. Describe an item with `store.item_state` (section 3).
 - **Never retry the call that starts a sandbox.**
