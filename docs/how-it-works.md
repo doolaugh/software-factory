@@ -393,6 +393,17 @@ Notes on each:
   agent's explanation.
 - **The reviewer** (`agent/review.py`) has a fresh context: the issue and the diff, not the coding
   agent's reasoning. It can read files and can't change anything.
+  - **The verdict depends on no provider feature.** The reviewer is asked to end its reply with a
+    JSON object (`verdict`, `summary`, `findings`), and `parse_verdict` reads it out of the reply's
+    text: no forced tool, no structured-output option, nothing a model could refuse. So it is the
+    same on Claude and on a GPT model.
+  - **Where the object may be.** The last thing in the reply, inside a ```` ```json ```` fence, or
+    followed by a closing sentence. When the words after it hold a brace of their own, the last
+    object in the reply that is a verdict is taken. `request_changes` counts only with at least
+    one `blocking` finding.
+  - **A reply with no verdict** (or no text at all after the reviewer's last tool result) is an
+    approval with the note "The reviewer's reply could not be parsed": a reviewer malfunction
+    doesn't block work that passed every check. Its tokens are counted either way.
 
 ## 9. The agent loop
 
@@ -430,8 +441,10 @@ tool call ends the turn.
   accepts. Newer Claude models sign each thinking block against everything before it, and refuse a
   request that replays one after earlier content changed. So whenever the history is cut, the
   thinking blocks left in it are removed too (`ThinkingSafeWindow`). A conversation with no
-  thinking blocks in it, which is every conversation with a GPT model as the agents ask it, is
-  left exactly as the library's own window leaves it.
+  thinking blocks in it is left exactly as the library's own window leaves it. A GPT model's
+  conversation can hold some: `us.openai.gpt-6.2-sol` returns a reasoning block unasked now and
+  then (below). Until a trim it goes back with the conversation as it came, which Bedrock
+  accepts; a trim removes it like any other.
 - **Prompt caching.** On for every agent, the planner and the reviewer:
   `cache_config=CacheConfig(strategy="auto")` in `bedrock_model` (`agent/coding_agent.py`). The
   library marks the end of the system prompt and the end of the conversation so far, and Bedrock
@@ -471,9 +484,15 @@ What wraps every turn (`Run._ask`):
   its input is taken as it is. Passing the per-attempt budget (`max_tokens`,
   4,000,000) ends the turn and fails the run. Before that point a coding run winds down (below).
 - A response cut off for length doesn't fail the attempt: the agent is told why and asked to take
-  smaller steps, up to three times.
+  smaller steps, up to three times. Bedrock ends such a response with the stop reason `max_tokens`
+  whatever the model, and the agent library raises on it (`MaxTokensReachedException`). The
+  response that was cut off was paid for, so its tokens are counted toward the budget before the
+  turn goes on (`Run._ask_whole`); they used to be dropped.
 - Text before a tool call is treated as thinking aloud. Only the text after the last tool call is
-  the turn's answer.
+  the turn's answer. A turn that ends on a tool result with no text after it has an empty answer,
+  on any model, and no caller depends on it: the pull request description falls back to the
+  coding summary, the planner's reply is not read at all (the plan is its tool call, section 13),
+  and the reviewer's verdict is the approval with a note (section 8).
 - Everything goes into the transcript, which is uploaded when the run ends.
 
 ### Telling a working model from a dead connection
@@ -1395,7 +1414,11 @@ they run, until it is merged.
 `pytest` from the repo root, on moto's in-memory AWS. No account needed.
 
 - `tests/test_factory_run.py` runs the whole in-sandbox pipeline against a real git repository with
-  a scripted stand-in for the model.
+  a scripted stand-in for the model. Where the agent library itself matters, the stand-in is
+  one level down: the real agents and their real tools, with Bedrock's stream scripted (the
+  `bedrock` fixture). That is how a whole coding run with a wind-down, the reviewer, the planner
+  and a cut-off response are run under a GPT model id and under a Claude one. No test calls
+  Bedrock.
 - `tests/test_orchestration.py`, `test_store.py`, `test_trackers.py` cover the tick, the lock and
   the adapters.
 - `tests/test_item_state.py` covers what each text reader says about an item's state (section 3),
@@ -1490,15 +1513,5 @@ before it. Clone and install weren't recorded separately then; the `setup` histo
   input is delivered whole. Don't tune a timeout around that; ask the model for a live stream
   (section 9). Three identical failures in three sandboxes are the signature of a task that hits the
   same wall every time: a timeout counts as infrastructure trouble, so it is retried.
-- **Don't trust a cached failure.** Anything that excuses the agent has to be confirmed in the
-  sandbox that relies on it.
-d another project's packages from the bucket.
-- **A model that is working can send nothing for minutes.** Thinking is hidden by default and tool
-  input is delivered whole. Don't tune a timeout around that; ask the model for a live stream
-  (section 9). Three identical failures in three sandboxes are the signature of a task that hits the
-  same wall every time: a timeout counts as infrastructure trouble, so it is retried.
-- **Don't trust a cached failure.** Anything that excuses the agent has to be confirmed in the
-  sandbox that relies on it.
-ame wall every time: a timeout counts as infrastructure trouble, so it is retried.
 - **Don't trust a cached failure.** Anything that excuses the agent has to be confirmed in the
   sandbox that relies on it.
