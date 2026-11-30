@@ -1030,6 +1030,21 @@ Things in it that aren't obvious:
   cache, and `output_tokens`. It is saved with the conversation, starts again with a new chat, and
   is returned by `assistant_open`, `assistant_poll` and `assistant_send`. The app does not show it
   yet. A call the person stops is not counted: Bedrock reports usage at the end of a stream.
+- **The check on a model for the agents** (`model_problem` in `setup_api.py`) is two Converse calls
+  of one output token each. The first is a plain "hi": if it fails, Bedrock won't run the model for this account (no access, a
+  wrong id, a retired model), and the message says to enable access in the Bedrock console or
+  choose another model. The second is the same request plus a `toolConfig` with one small tool
+  and no tool choice. The model doesn't have to call it; Bedrock only has to take the request. A
+  `ValidationException` here means the model takes no tool definitions, since the tool is the
+  only difference from the request that just passed, and an agent works through tools, so the
+  message says to choose another model and nothing about the console. Any other failure of the
+  second call (throttling, a timeout, access) is reported like a failure of the first: it
+  doesn't show that the model lacks tool support. Two places use it. `_require_model` raises
+  before a model is saved as the default (Settings' **Default model**, and the wizard when the
+  model is changed on a deployment that reads it live), so the model in use stays. The wizard's
+  **Bedrock model access** row (`setup_check_requirements`) shows which check failed and never
+  blocks a deploy. The chat's own model (`assistant_set_model`) and a project's `model_id` are
+  not checked.
 - **The Claude Code connector** (`mcp_server.py`) has its own part below.
 - **Notifications** (`notifier.py`). `osascript display notification` is attributed to Script
   Editor, so the app builds a tiny helper app of its own in `~/.cloudagent/notifier/` and posts

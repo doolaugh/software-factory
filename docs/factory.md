@@ -284,8 +284,15 @@ review with a "review the diff" chip. Open it and:
 The default model is saved in the factory's settings record in DynamoDB
 (`model_id`), and every run reads it as it starts, so changing it under
 **Default model** in the app's Settings applies from the next run without a
-redeploy. The app makes a one-token call to the model first and refuses one
-Bedrock won't run. A project's own model (Configuration tab) still wins over
+redeploy. The app checks the model first, with two one-token calls, and
+saves nothing if either fails. The first is a plain call: a model Bedrock
+won't run for the account is refused, with the advice to enable access to it
+in the Bedrock console. The second sends the same request with one tool
+definition: a model Bedrock runs but that turns this down as invalid is
+refused because it doesn't accept tool definitions, which agents work
+through, and the only fix is another model. The setup wizard makes the same
+two calls for its **Bedrock model access** row and before it saves a changed
+model. A project's own model (Configuration tab) still wins over
 the default. Deploying from setup saves the model chosen there as the
 default; a runtime with no saved default, such as one deployed before this
 existed, uses the `BEDROCK_MODEL_ID` it was deployed with, and its model can
