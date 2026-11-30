@@ -799,8 +799,13 @@ class AssistantApi:
 
     def assistant_history_search(self, project_id: str, query: str, item_id: str = "") -> dict:
         """Those of that list that have every word of `query` in their title or in what was said, each with an
-        `excerpt` of where. An empty query is the whole list, each with the excerpt ""."""
+        `excerpt` of where. An empty query is the whole list, each with the excerpt "". From the project's chat a
+        query also finds the archived conversations of the project's work items, each with the `item_id` it
+        belongs to ("" for the project's own): such a one is opened in that item's chat, never in the project's.
+        From an item's chat only that item's are searched."""
         project_id, item_id = self._assistant_ids(project_id, item_id)
+        if not item_id and isinstance(query, str) and query.split():
+            return {"conversations": self._assistant_history().search(project_id, query, "", items=True)}
         return {"conversations": self._assistant_history().search(project_id, query, item_id)}
 
     def assistant_history_rename(self, project_id: str, conversation_id: str, title: str, item_id: str = "") -> dict:

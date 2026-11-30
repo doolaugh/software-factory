@@ -422,13 +422,15 @@ def test_each_call_sees_and_changes_only_the_conversations_of_the_chat_it_is_mad
     def listed():
         return {item_id: ids(api.assistant_history("demo", item_id)) for item_id in kept_as}
 
-    # The list and the search: a project's never has an item's conversations, nor an item's another's.
+    # The list: a project's never has an item's conversations, nor an item's another's. Nor does an item's
+    # search; the project's is the one that also looks through its items' (tested below).
     everything = {item_id: [c["id"] for c in reversed(saved)] for item_id, saved in kept_as.items()}
     assert listed() == everything
     for item_id in kept_as:
+        assert {c["item_id"] for c in api.assistant_history("demo", item_id)["conversations"]} == {item_id}
+    for item_id in ("1", "2"):
         found = api.assistant_history_search("demo", "BOARD", item_id)["conversations"]
-        assert [c["id"] for c in found] == everything[item_id]
-        assert {c["item_id"] for c in found + api.assistant_history("demo", item_id)["conversations"]} == {item_id}
+        assert [c["id"] for c in found] == everything[item_id] and {c["item_id"] for c in found} == {item_id}
     assert ids(api.assistant_history("demo", 1)) == everything["1"]        # the item's number, as the board has it
 
     # Rename and delete: a conversation is only there for the chat it was archived from.
@@ -445,7 +447,8 @@ def test_each_call_sees_and_changes_only_the_conversations_of_the_chat_it_is_mad
     renamed = api.assistant_history_rename("demo", one[0]["id"], "The first item", "1")
     assert (renamed["title"], renamed["item_id"]) == ("The first item", "1")
     assert ids(api.assistant_history_search("demo", "first item", "1")) == [one[0]["id"]]
-    assert api.assistant_history_search("demo", "first item") == api.assistant_history_search("demo", "first item", "2") == {"conversations": []}
+    assert api.assistant_history_search("demo", "first item", "2") == {"conversations": []}
+    assert [(c["id"], c["item_id"]) for c in api.assistant_history_search("demo", "first item")["conversations"]] == [(one[0]["id"], "1")]
     changed = on_disk(tmp_path)
     assert {name for name in changed if changed[name] != unchanged.get(name)} == {f"demo/history/items/1/{one[0]['id']}.json"}
     assert listed() == everything
@@ -461,6 +464,51 @@ def test_each_call_sees_and_changes_only_the_conversations_of_the_chat_it_is_mad
     assert api.assistant_history_clear("demo", "2") == {"deleted": 1}
     assert listed() == {"": [], "1": [one[1]["id"]], "2": []}
     assert kept(one[1]["id"], "1") == unnumbered(one[1]) and history().scopes() == [("demo", "1")]
+
+
+def test_a_search_from_the_projects_chat_also_finds_its_items_conversations_each_with_its_item():
+    api = Api([[{"text": "It is sorted by rank."}], [{"text": "The agent moved the redirect into the session."}],
+               [{"text": "It waits for the review of the redirect."}], [{"text": "Nothing in this one is about that."}]])
+    own = archive(api, "is the board sorted?")
+    seven = archive(api, "what did the agent change?", "7")
+    twelve = archive(api, "why is this still on the board?", "PROJ-12")
+    other = archive(api, "is the redirect on the board?", "7", project="other")     # another project's item
+
+    def found(query, item_id="", project="demo"):
+        return [(c["id"], c["item_id"]) for c in api.assistant_history_search(project, query, item_id)["conversations"]]
+
+    # By what was said in an item's chat, and by its title: each result says whose it is, "" for the project's own.
+    assert found("session") == [(seven["id"], "7")]
+    assert found("REDIRECT") == [(twelve["id"], "PROJ-12"), (seven["id"], "7")]                  # newest first, whoever's
+    assert found("board") == [(twelve["id"], "PROJ-12"), (own["id"], "")]
+    assert found("redirect", project="other") == [(other["id"], "7")] and other["id"] not in dict(found("redirect"))
+    # An item's result is that item's summary, as its own chat lists it, with the excerpt of where.
+    [match] = api.assistant_history_search("demo", "session")["conversations"]
+    assert {k: v for k, v in match.items() if k != "excerpt"} == api.assistant_history("demo", "7")["conversations"][0]
+    assert match["excerpt"] == "The agent moved the redirect into the session."
+
+    # The project's list has none of them, and neither has a search for nothing.
+    listed = api.assistant_history("demo")["conversations"]
+    assert [(c["id"], c["item_id"]) for c in listed] == [(own["id"], "")]
+    for query in ("", "   ", None):
+        assert api.assistant_history_search("demo", query) == {"conversations": [{**c, "excerpt": ""} for c in listed]}
+
+    # From an item's chat: that item's only, nothing of the project's or of another item's.
+    assert found("redirect", "7") == [(seven["id"], "7")] and found("redirect", "PROJ-12") == [(twelve["id"], "PROJ-12")]
+    assert found("board", "7") == found("sorted", "7") == found("review", "7") == []
+    assert found("redirect", "8") == []
+    assert [(c["id"], c["item_id"]) for c in api.assistant_history_search("demo", "", "7")["conversations"]] == [(seven["id"], "7")]
+
+    # What a project's search found is renamed, deleted and reopened with the item it names, in that item's chat.
+    assert api.assistant_history_rename("demo", seven["id"], "The session fix", "7")["item_id"] == "7"
+    assert found("session fix") == [(seven["id"], "7")]
+    current = say(api, "the project's own conversation")
+    api.assistant_history_open("demo", seven["id"], "7")
+    assert api._assistant_chat("demo", "7").id == seven["id"] and found("session") == []       # current there, so not in the history
+    assert json.loads(api._assistant_chat("demo").path.read_text()) == current
+    assert [c["id"] for c in api.assistant_history("demo")["conversations"]] == [own["id"]]
+    api.assistant_history_delete("demo", twelve["id"], "PROJ-12")
+    assert found("board") == [(own["id"], "")]
 
 
 BAD_PROJECTS = ("", None, "Demo", "../demo", "demo/history", "d" * 41)
