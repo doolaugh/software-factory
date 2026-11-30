@@ -632,11 +632,17 @@ closing an issue each ask first, every time.
 Every command and every page check waits for you: **Run**, **Run everything in this chat**, or
 **Don't run**. The file tools only read, and cannot leave the checkout. "Try it locally" on an
 item with a pull request opens the chat with that request filled in. **New
-chat** clears the conversation and stops anything left running; processes are
-also stopped when the app quits. Conversations are kept in
+chat** starts an empty conversation, saves the one so far to the history and
+stops anything left running; processes are also stopped when the app quits. A
+conversation in which you sent nothing is not saved. Conversations are kept in
 `~/.cloudagent/assistant/<project>.json` (the project's) and
 `~/.cloudagent/assistant/<project>/items/` (one per item), each with its
-screenshots in a `.images` folder beside it. All of a project's
+screenshots in a `.images` folder beside it. The ones a new chat put away are
+in `~/.cloudagent/assistant/<project>/history/project/` (the project's) and
+`~/.cloudagent/assistant/<project>/history/items/<item>/` (an item's), one
+`<id>.json` each with its screenshots in `<id>.images` beside it. They stay on
+this Mac: none of it is uploaded, and the assistant is not sent a conversation
+that was put away. All of a project's
 chats share one checkout, so let one finish before starting another that
 switches branches.
 

@@ -1415,6 +1415,21 @@ Things in it that aren't obvious:
   `id`, the `title` from its first `user` event by the same rule, and the times from its first and
   last event (the file's modification time when an event has none). Loading moves and rewrites
   nothing, the `.images` folder stays where it is, and the fields reach the file at the next save.
+  **New chat** (`assistant_reset`) ends the conversation through `_assistant_archive(chat)`: it
+  stops the answer in progress and the background commands (`assistant_stop`,
+  `Chat.stop_processes`), waits up to 5 seconds for the run to end, and drops the `Chat` from
+  `_assistant_chats`. A conversation with a message from the person (an event of type `user`) is
+  then saved to the history, `_assistant_history().save(project, item, chat.record(), images=...)`,
+  which moves its `.images` folder along, and its file is removed from the current place; the call
+  returns the conversation's id. A conversation with no message from the person is not archived:
+  its file and screenshots are deleted, as every conversation was before, and the call returns
+  None. Either way the `Chat` is marked `archived`, and `Chat.save` writes nothing for one that is,
+  so a run that outlived the 5 seconds cannot write the old conversation back as the current one.
+  `_assistant_lock` and then `Chat.lock` are held from the drop until the file is out of its old
+  place, and `Chat.save` holds `Chat.lock` while it writes: a call in between does not load the old
+  file as the current conversation, and a save is either complete before the archiving or not made.
+  The next call for that chat finds no file and starts an empty conversation with a new `id`. An
+  archived conversation is never read into `Chat.messages`, so the model is not sent it.
 - **The Assistant's token count.** Each stream's `metadata.usage` is added to the chat's `usage`
   (`Chat.count`), with the fields the factory's counts have: `input_tokens` is all input,
   `cache_read_tokens` and `cache_write_tokens` are the part of it read from and written to the
@@ -1426,10 +1441,13 @@ Things in it that aren't obvious:
   is returned by `assistant_open`, `assistant_poll` and `assistant_send`. The app does not show it
   yet. A call the person stops is not counted: Bedrock reports usage at the end of a stream.
 - **The Assistant's past conversations** have a store of their own, `desktop/chat_history.py`.
-  Nothing calls it yet: the chat still keeps one conversation per project and one per work item
-  and deletes it on **New chat**. The store keeps conversations that are over as files on the
-  person's machine, one conversation per file, beside the chat's own files in
-  `~/.cloudagent/assistant/`:
+  The chat keeps one current conversation per project and one per work item, and **New chat**
+  saves it here (`_assistant_archive`, above; `_assistant_history()` is the store, a
+  `LocalHistory` on the chat's state directory, one instance for as long as that directory is the
+  same so that its summaries are kept). An item's conversation goes under that item, the
+  project's under `project`. Nothing lists or reopens them in the app yet. The store keeps
+  conversations that are over as files on the person's machine, one conversation per file, beside
+  the chat's own files in `~/.cloudagent/assistant/`:
 
   ```
   <project>/history/project/<id>.json        archived conversations of the project's chat
