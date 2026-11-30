@@ -25,6 +25,14 @@ DATES = ["Jun 3, 2:14 PM", "Jun 2", "Dec 24, 2024"]   # today with its time, thi
 COUNTS = ["12 messages", "1 message", "2 messages"]
 ITEM_PAST = [{"id": "d" * 32, "title": "What did the agent change?", "created_at": 1748950000, "active_at": 1748953800, "messages": 4, "item_id": "7"}]
 EMPTY = "No past conversations yet. New chat saves the current one here."
+# What was said in each of them, as far as assistant_history_search() looks: the stub finds a conversation by the
+# words of its title and of this, and this is the `excerpt` it answers with. One is markup, to be shown as text.
+SAID = {
+    "a" * 32: "…nothing is cached, so every keystroke builds the index again…",
+    "b" * 32: "<b onmouseover=window.pwned=2>Bold</b> & the index is in `index.py`",
+    "c" * 32: "`app.py` holds the routes, and `tests/` has one file for each.",
+    "d" * 32: "`after_login` now returns the page you asked for before signing in.",
+}
 # What assistant_history_open() returns: what assistant_open() does, for the conversation that was reopened.
 SHOT = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
 REOPENED = {**INFO, "v": 3, "events": [
@@ -43,7 +51,17 @@ BUSY = ("The assistant is still answering, or a command is waiting for your OK. 
 # `window.renamed`, `window.deleted` and `window.cleared` are the arguments of every assistant_history_rename,
 # assistant_history_delete and assistant_history_clear call; the first two fail with `window.refuse` as well.
 # `window.confirms` is what every confirmDialog() was asked, and `window.answer` what it says: OK, or Cancel.
+# `window.searched` is every assistant_history_search call's arguments. It answers with the conversations of
+# `window.past` that have every word of the query in their title or in SAID, each with its `excerpt`, as they are
+# when it is asked; the answer to a query that `window.slow` has a promise for waits for it, and one that is
+# `window.broken` fails.
 BRIDGE = """
+window.searched = []; window.slow = {}; window.broken = "";
+const found = (project, query, item) => {
+  const words = query.toLowerCase().split(/\\s+/).filter(Boolean);
+  const has = (c) => words.every((w) => `${c.title} ${SAID[c.id] || ""}`.toLowerCase().includes(w));
+  return window.past(project, item).filter(has).map((c) => ({ ...c, excerpt: words.length ? SAID[c.id] || c.title : "" }));
+};
 window.asked = []; window.polls = 0; window.escaped = 0;
 window.opened = []; window.pictures = []; window.sent = []; window.toasts = [];
 window.renamed = []; window.deleted = []; window.cleared = []; window.confirms = []; window.answer = true;
@@ -61,6 +79,13 @@ const backend = {
     window.asked.push([project, item]);
     if (window.hold) await window.hold;
     return { conversations: window.past(project, item) };
+  },
+  assistant_history_search: async (project, query, item) => {
+    window.searched.push([project, query, item]);
+    const conversations = found(project, query, item);
+    if (window.slow[query]) await window.slow[query];
+    if (query === window.broken) throw new Error(`Couldn't search for <${query}>.`);
+    return { conversations };
   },
   assistant_history_open: async (project, id, item) => {
     window.opened.push([project, id, item]);
@@ -114,6 +139,7 @@ SEEN = """() => {
       id: row.dataset.historyOpen, tag: row.tagName, focusable: row.tabIndex >= 0 && !row.disabled,
       off: row.disabled && row.getAttribute("aria-disabled") === "true",
       title: text(row, ".as-history-title"), date: text(row, ".as-history-date"), count: text(row, ".as-history-count"),
+      excerpt: text(row, ".as-history-excerpt"),   // what a search found it by; null in the plain list
     })),
     text: document.querySelector("#as-history-list").innerText.trim(),
     spinner: !!view.querySelector(".loading .spinner"), error: text(view, ".dr-note.bad"),
@@ -129,7 +155,7 @@ def open_chat(browser, item="", scheme="light", width=900):
     page.clock.set_fixed_time(NOW)
     page.set_content(f'<body style="margin:0"><div id="host" class="tab-panel" style="height:400px;width:{width}px"></div>')
     page.add_style_tag(path=str(UI / "styles.css"))
-    page.add_script_tag(content=f"const ITEM = {json.dumps(item)}, INFO = {json.dumps(INFO)}, PAST = {json.dumps(PAST)}, ITEM_PAST = {json.dumps(ITEM_PAST)}, "
+    page.add_script_tag(content=f"const ITEM = {json.dumps(item)}, INFO = {json.dumps(INFO)}, PAST = {json.dumps(PAST)}, ITEM_PAST = {json.dumps(ITEM_PAST)}, SAID = {json.dumps(SAID)}, "
                                 f"REOPENED = {json.dumps(REOPENED)}, SHOT = {json.dumps(SHOT)};{BRIDGE}")
     page.add_script_tag(path=str(UI / "assistant.js"))
     page.evaluate("(item) => window.Assistant.show('demo', document.querySelector('#host'), { item })", item)
@@ -197,7 +223,7 @@ def test_a_narrow_panel_keeps_every_row_inside_it(browser):
     page = open_chat(browser, item="7", width=300)
     page.evaluate("() => { window.past = () => PAST; }")
     open_history(page, rows=3)
-    boxes = page.evaluate("""() => [".as-history-head h3", "#as-history-clear", "#as-history-back", ...PAST.map((c) => `[data-history-open="${c.id}"]`),
+    boxes = page.evaluate("""() => [".as-history-head h3", "#as-history-clear", "#as-history-back", "#as-history-search", ...PAST.map((c) => `[data-history-open="${c.id}"]`),
                                     ".as-history-date", ".as-history-count", "[data-history-rename]", "[data-history-delete]"].map((s) => {
       const b = document.querySelector(s).getBoundingClientRect();
       return [s, b.left, b.right, b.width];
@@ -811,4 +837,407 @@ def test_rename_delete_and_clear_work_while_the_assistant_is_answering(browser, 
     assert page.evaluate(SEEN)["messages"] == WAS
     assert page.evaluate("() => document.querySelector('#as-send').textContent") == "Stop"
     assert page.evaluate("window.toasts") == []
+    page.close()
+
+
+# ---- searching the past conversations
+
+SEARCH = "#as-history-search"
+NO_MATCH = "No past conversation matches “{}”."
+PAUSE = 350   # ms: longer than the box waits after a keystroke, so a search that was going to be made has been
+
+
+def shown(page, conversations, found=True):
+    """Wait until the view's rows are these conversations, in this order: with `found` as the results of a
+    search, each with its excerpt, and without as the plain list. Returns what the panel shows then."""
+    page.wait_for_function("""([ids, found]) => {
+      const rows = [...document.querySelectorAll("#as-history-view [data-history-open]")];
+      return rows.length === ids.length && rows.every((row, n) => row.dataset.historyOpen === ids[n] && !!row.querySelector(".as-history-excerpt") === found);
+    }""", arg=[[c["id"] for c in conversations], found])
+    return page.evaluate(SEEN)
+
+
+def burst(page, text):
+    """Type `text` into the search box a character at a time with no pause in between, as fast typing is.
+    Returns how many searches had been made when the last character was in."""
+    return page.evaluate("""(text) => {
+      const box = document.querySelector("#as-history-search"), was = box.value;
+      for (let n = 1; n <= text.length; n++) { box.value = was + text.slice(0, n); box.dispatchEvent(new Event("input", { bubbles: true })); }
+      return window.searched.length;
+    }""", text)
+
+
+@pytest.mark.parametrize("item", ["", "7"])
+def test_the_view_opens_with_the_caret_in_an_empty_search_box_above_the_list(browser, item):
+    page = open_chat(browser, item=item)
+    open_history(page, rows=1 if item else 3)
+    box = page.evaluate("""() => {
+      const el = document.querySelector("#as-history-search"), b = el.getBoundingClientRect();
+      const head = document.querySelector(".as-history-head").getBoundingClientRect(), list = document.querySelector(".as-history-rows").getBoundingClientRect();
+      return { tag: el.tagName, type: el.type, placeholder: el.placeholder, label: el.getAttribute("aria-label"), value: el.value,
+               focused: document.activeElement === el, under: b.top >= head.bottom - 0.5, over: b.bottom <= list.top + 0.5,
+               left: b.left - list.left, right: b.right - list.right, height: b.height };
+    }""")
+    assert box["tag"] == "INPUT" and box["type"] == "search" and box["value"] == ""
+    assert box["placeholder"] == box["label"] == "Search past conversations"
+    assert page.get_by_role("searchbox", name="Search past conversations", exact=True).count() == 1
+    assert box["focused"]
+    # Between the header and the rows, as wide as the rows are.
+    assert box["under"] and box["over"] and abs(box["left"]) < 1 and abs(box["right"]) < 1 and box["height"] >= 28, box
+    assert page.evaluate("window.searched") == []   # nothing is searched for until something is typed
+    page.close()
+
+
+def test_typing_searches_once_per_pause_and_each_result_shows_its_title_date_and_excerpt(browser):
+    page = open_chat(browser)
+    open_history(page, rows=3)
+    # Five keystrokes and then a pause: nothing is asked while they come, and one question after.
+    assert burst(page, "Index") == 0
+    seen = shown(page, PAST[:2])
+    page.wait_for_timeout(PAUSE)
+    assert page.evaluate("window.searched") == [["demo", "Index", ""]]
+    assert [row["title"] for row in seen["rows"]] == [c["title"] for c in PAST[:2]]
+    assert [row["date"] for row in seen["rows"]] == DATES[:2]
+    assert [row["excerpt"] for row in seen["rows"]] == [SAID[c["id"]] for c in PAST[:2]]
+    assert all(row["tag"] == "BUTTON" and row["focusable"] for row in seen["rows"])
+    assert seen["view"] and not seen["spinner"] and seen["error"] is None
+    # An excerpt is text, whatever is in it.
+    assert page.evaluate("() => [window.pwned ?? null, document.querySelectorAll('#as-history-view :is(b, img)').length]") == [None, 0]
+
+    # Typing on, with the keyboard, asks again for all of it; the list itself is not read again.
+    assert page.evaluate("document.activeElement.id") == "as-history-search"
+    assert burst(page, " cach") == 1
+    page.keyboard.type("ed")
+    seen = shown(page, PAST[:1])
+    page.wait_for_timeout(PAUSE)
+    assert page.evaluate("window.searched")[1:] == [["demo", "Index cached", ""]]
+    assert [(row["title"], row["date"], row["excerpt"]) for row in seen["rows"]] == [(PAST[0]["title"], DATES[0], SAID[PAST[0]["id"]])]
+    assert page.evaluate("window.asked.length") == 1 and page.input_value(SEARCH) == "Index cached"
+    page.close()
+
+
+@pytest.mark.parametrize("item, width", [("", 900), ("7", 300)])
+def test_a_result_has_its_excerpt_under_its_title_inside_the_row(browser, item, width):
+    page = open_chat(browser, item=item, width=width)
+    page.evaluate("() => { window.past = () => PAST; }")
+    open_history(page, rows=3)
+    page.fill(SEARCH, "index")
+    shown(page, PAST[:2])
+    boxes = page.evaluate("""() => [...document.querySelectorAll("#as-history-view [data-history-item]")].map((item) => {
+      const box = (s) => { const b = item.querySelector(s).getBoundingClientRect(); return { left: b.left, right: b.right, top: b.top, bottom: b.bottom }; };
+      return { row: box("[data-history-open]"), title: box(".as-history-title"), date: box(".as-history-date"), excerpt: box(".as-history-excerpt"), tools: box(".as-history-tools") };
+    })""")
+    for box in boxes:
+        row, title, date, excerpt = box["row"], box["title"], box["date"], box["excerpt"]
+        assert excerpt["top"] >= title["bottom"] - 0.5 and excerpt["top"] >= date["bottom"] - 0.5, boxes
+        assert abs(excerpt["left"] - title["left"]) < 1 and excerpt["right"] <= row["right"] + 0.5 <= box["tools"]["left"] + 1, boxes
+        assert row["top"] <= title["top"] and excerpt["bottom"] <= row["bottom"] + 0.5 and excerpt["bottom"] - excerpt["top"] <= 40, boxes
+        assert 0 <= row["left"] and box["tools"]["right"] <= width, boxes
+    assert page.evaluate("document.querySelector('#host').scrollWidth") <= width
+    # The excerpt is quieter than the title, in the panel's own colours.
+    title, excerpt = page.evaluate("""() => [".as-history-title", ".as-history-excerpt"].map((s) => {
+      const style = getComputedStyle(document.querySelector(`#as-history-view ${s}`));
+      return [Number(style.fontWeight), parseFloat(style.fontSize), style.color];
+    })""")
+    assert title[0] > excerpt[0] and title[1] >= excerpt[1] and title[2] != excerpt[2], (title, excerpt)
+    page.close()
+
+
+def test_an_earlier_answer_that_arrives_late_does_not_replace_a_later_one(browser):
+    page = open_chat(browser)
+    open_history(page, rows=3)
+    page.evaluate("() => { window.slow.index = new Promise((done) => { window.release = done; }); }")
+    page.fill(SEARCH, "index")
+    page.wait_for_function("window.searched.length === 1")
+    assert len(page.evaluate(SEEN)["rows"]) == 3            # the rows stay until an answer is there: no spinner while typing
+    page.fill(SEARCH, "routes")
+    seen = shown(page, PAST[2:])
+    assert [row["excerpt"] for row in seen["rows"]] == [SAID[PAST[2]["id"]]]
+    # The answer to "index" comes now, after the one to "routes": what is shown is still what is in the box.
+    page.evaluate("() => new Promise((done) => { window.release(); setTimeout(done, 50); })")
+    seen = page.evaluate(SEEN)
+    assert [row["id"] for row in seen["rows"]] == [PAST[2]["id"]] and page.input_value(SEARCH) == "routes"
+    assert page.evaluate("window.searched") == [["demo", "index", ""], ["demo", "routes", ""]]
+    page.close()
+
+
+def test_an_answer_that_arrives_after_the_box_was_emptied_or_the_view_closed_is_dropped(browser):
+    page = open_chat(browser)
+    open_history(page, rows=3)
+    page.evaluate("() => { window.slow.index = new Promise((done) => { window.release = done; }); }")
+    page.fill(SEARCH, "index")
+    page.wait_for_function("window.searched.length === 1")
+    page.fill(SEARCH, "")
+    page.wait_for_function("window.asked.length === 2")
+    page.evaluate("() => new Promise((done) => { window.release(); setTimeout(done, 50); })")
+    seen = shown(page, PAST, found=False)
+    assert [row["count"] for row in seen["rows"]] == COUNTS
+
+    # Asked, and the view closed before the answer: the next opening shows the list, with an empty box.
+    page.evaluate("() => { window.slow.index = new Promise((done) => { window.release = done; }); }")
+    page.fill(SEARCH, "index")
+    page.wait_for_function("window.searched.length === 2")
+    page.click("#as-history-back")
+    open_history(page, rows=3)
+    page.evaluate("() => new Promise((done) => { window.release(); setTimeout(done, 50); })")
+    shown(page, PAST, found=False)
+    assert page.input_value(SEARCH) == "" and page.evaluate("window.searched.length") == 2
+    page.close()
+
+
+def test_what_was_typed_and_not_yet_searched_for_is_forgotten_when_the_view_closes(browser):
+    page = open_chat(browser)
+    open_history(page, rows=3)
+    page.fill(SEARCH, "index")
+    page.keyboard.press("Escape")            # before the pause is over
+    assert not page.evaluate(SEEN)["view"]
+    page.wait_for_timeout(PAUSE)
+    assert page.evaluate("window.searched") == []
+    seen = open_history(page, rows=3)
+    assert page.input_value(SEARCH) == "" and all(row["excerpt"] is None for row in seen["rows"])
+    assert page.evaluate("document.activeElement.id") == "as-history-search"
+    page.close()
+
+
+def test_clearing_the_box_shows_the_whole_list_again(browser):
+    page = open_chat(browser)
+    open_history(page, rows=3)
+    page.fill(SEARCH, "cached")
+    shown(page, PAST[:1])
+    page.fill(SEARCH, "")
+    seen = shown(page, PAST, found=False)
+    assert [row["title"] for row in seen["rows"]] == [c["title"] for c in PAST]
+    assert [row["date"] for row in seen["rows"]] == DATES and [row["count"] for row in seen["rows"]] == COUNTS
+    assert not seen["spinner"] and seen["error"] is None
+    assert page.evaluate("[window.searched.length, window.asked]") == [1, [["demo", ""], ["demo", ""]]]   # read as the list is
+    # Only spaces is an empty box as well: nothing is searched for, and the list stays.
+    page.fill(SEARCH, "   ")
+    page.wait_for_timeout(PAUSE)
+    assert page.evaluate("[window.searched.length, window.asked.length]") == [1, 2]
+    assert len(page.evaluate(SEEN)["rows"]) == 3
+    # The query is what was typed without the spaces around it, and a space after it is no new question.
+    page.fill(SEARCH, " cached")
+    shown(page, PAST[:1])
+    page.fill(SEARCH, " cached ")
+    page.wait_for_timeout(PAUSE)
+    assert page.evaluate("window.searched") == [["demo", "cached", ""], ["demo", "cached", ""]]
+    page.close()
+
+
+def test_a_query_that_nothing_matches_says_so_with_the_query(browser):
+    page = open_chat(browser)
+    open_history(page, rows=3)
+    query = "zebra <i onmouseover=window.pwned=3>crossing</i>"
+    page.fill(SEARCH, query)
+    page.wait_for_function("document.querySelector('#as-history-view .as-history-empty')")
+    seen = page.evaluate(SEEN)
+    assert seen["text"] == NO_MATCH.format(query) and seen["rows"] == [] and seen["error"] is None and not seen["spinner"]
+    assert page.evaluate("document.querySelectorAll('#as-history-view i').length") == 0   # the query is text
+    assert not page.is_disabled(CLEAR)   # the history is not empty: only nothing of it is shown
+    # Another query brings rows back.
+    page.fill(SEARCH, "routes")
+    shown(page, PAST[2:])
+    assert page.evaluate("window.searched") == [["demo", query, ""], ["demo", "routes", ""]]
+    page.close()
+
+
+def test_a_search_that_fails_shows_its_error_and_the_next_one_is_shown(browser):
+    page = open_chat(browser)
+    open_history(page, rows=3)
+    page.evaluate("() => { window.broken = 'index'; }")
+    page.fill(SEARCH, "index")
+    page.wait_for_selector("#as-history-view .dr-note.bad")
+    seen = page.evaluate(SEEN)
+    assert seen["error"] == "Couldn't search for <index>." and seen["rows"] == [] and seen["view"]
+    assert not page.is_disabled(CLEAR)
+    page.fill(SEARCH, "routes")
+    seen = shown(page, PAST[2:])
+    assert seen["error"] is None
+    page.close()
+
+
+def test_what_is_typed_before_the_list_arrived_is_searched_for_once_it_has(browser):
+    page = open_chat(browser)
+    page.evaluate("() => { window.hold = new Promise((done) => { window.release = done; }); }")
+    open_history(page)
+    page.keyboard.type("cached")             # the caret is in the box while the list loads
+    page.wait_for_timeout(PAUSE)
+    assert page.evaluate(SEEN)["spinner"] and page.is_disabled(CLEAR)
+    page.evaluate("() => { const release = window.release; window.hold = null; release(); }")
+    seen = shown(page, PAST[:1])
+    assert page.evaluate("window.searched") == [["demo", "cached", ""]]
+    # How many there are in all was read too: that is what Clear history asks about.
+    page.evaluate("() => { window.answer = false; }")
+    page.click(CLEAR)
+    page.wait_for_function("window.confirms.length === 1")
+    assert page.evaluate("window.confirms[0].body").startswith("This deletes all 3 past conversations of this project ")
+    page.close()
+
+
+def test_a_click_on_a_result_reopens_that_conversation(browser):
+    page = open_chat(browser)
+    open_history(page, rows=3)
+    page.fill(SEARCH, "index")
+    shown(page, PAST[:2])
+    page.click(row_of(PAST[1]))
+    page.wait_for_function("document.querySelector('#as-history-view').hidden")
+    assert page.evaluate("window.opened") == [["demo", PAST[1]["id"], ""]]
+    seen = page.evaluate(SEEN)
+    assert not seen["view"] and seen["convo"] and seen["form"] and seen["messages"] == NOW_SHOWN
+    assert page.evaluate("document.activeElement.id") == "as-input" and page.evaluate("window.toasts") == []
+    # The next time the view is opened it is the whole list, with nothing in the box.
+    seen = open_history(page, rows=3)
+    assert page.input_value(SEARCH) == "" and all(row["excerpt"] is None for row in seen["rows"])
+    page.close()
+
+
+def test_results_cannot_be_opened_while_the_assistant_is_answering(browser):
+    page = open_chat(browser)
+    answering(page)
+    open_history(page, rows=3)
+    page.fill(SEARCH, "index")
+    seen = shown(page, PAST[:2])
+    assert seen["why"] == BUSY and all(row["off"] for row in seen["rows"])
+    page.click(row_of(PAST[0]), force=True)
+    assert page.evaluate("window.opened") == [] and page.evaluate(SEEN)["view"]
+    page.close()
+
+
+def test_a_result_is_renamed_where_it_is_and_keeps_its_excerpt(browser):
+    page = open_chat(browser)
+    open_history(page, rows=3)
+    page.fill(SEARCH, "index")
+    shown(page, PAST[:2])
+    page.click(rename_of(PAST[0]))
+    assert page.evaluate(LISTED)[0]["editing"] == PAST[0]["title"]
+    assert page.evaluate(f"document.querySelector('[data-history-item=\"{PAST[0]['id']}\"] .as-history-excerpt').textContent") == SAID[PAST[0]["id"]]
+    page.keyboard.type("Slow search")
+    page.keyboard.press("Enter")
+    page.wait_for_function("window.renamed.length === 1")
+    page.wait_for_timeout(50)
+    assert calls(page) == [[["demo", PAST[0]["id"], "Slow search", ""]], [], [], []]
+    # The same two results in the same order: the first under its new title, each with the excerpt it had.
+    seen = page.evaluate(SEEN)
+    assert [(row["id"], row["title"], row["excerpt"]) for row in seen["rows"]] == [
+        (PAST[0]["id"], "Slow search", SAID[PAST[0]["id"]]), (PAST[1]["id"], PAST[1]["title"], SAID[PAST[1]["id"]])]
+    listed = page.evaluate(LISTED)
+    assert listed[0]["rename"] == "Rename Slow search" and listed[0]["delete"] == "Delete Slow search"
+    assert page.input_value(SEARCH) == "index" and page.evaluate("window.toasts") == []
+
+    # A title the backend refuses goes back to the one it had, in the results as in the list.
+    page.evaluate("() => { window.refuse = 'Give the conversation a title.'; }")
+    page.click(rename_of(PAST[1]))
+    page.keyboard.type("Another title")
+    page.keyboard.press("Enter")
+    page.wait_for_function("window.toasts.length === 1")
+    page.wait_for_timeout(50)
+    assert [(row["title"], row["excerpt"]) for row in page.evaluate(SEEN)["rows"]] == [("Slow search", SAID[PAST[0]["id"]]), (PAST[1]["title"], SAID[PAST[1]["id"]])]
+    page.close()
+
+
+def test_a_result_is_deleted_and_the_other_results_stay(browser):
+    page = open_chat(browser)
+    open_history(page, rows=3)
+    page.fill(SEARCH, "index")
+    shown(page, PAST[:2])
+    page.click(delete_of(PAST[0]))
+    seen = shown(page, PAST[1:2])
+    assert page.evaluate("window.confirms") == [{"title": "Delete this conversation?", "ok": "Delete",
+                                                 "body": f'"{PAST[0]["title"]}" and its screenshots are removed from this Mac and cannot be brought back.'}]
+    assert calls(page) == [[], [["demo", PAST[0]["id"], ""]], [], []]
+    assert seen["rows"][0]["excerpt"] == SAID[PAST[1]["id"]] and page.input_value(SEARCH) == "index"
+
+    # The last result: nothing matches any more, but the history is not empty, and Clear history says what is left of it.
+    page.click(delete_of(PAST[1]))
+    page.wait_for_function("!document.querySelector('#as-history-view [data-history-item]')")
+    seen = page.evaluate(SEEN)
+    assert seen["text"] == NO_MATCH.format("index") and seen["view"] and not page.is_disabled(CLEAR)
+    page.evaluate("() => { window.answer = false; }")
+    page.click(CLEAR)
+    page.wait_for_function("window.confirms.length === 3")
+    assert page.evaluate("window.confirms[2].body").startswith("This deletes the 1 past conversation of this project and its screenshots ")
+    # With the box emptied, the one that is left is listed.
+    page.evaluate("() => { window.past = () => PAST.slice(2); }")
+    page.fill(SEARCH, "")
+    shown(page, PAST[2:], found=False)
+    assert page.evaluate("window.toasts") == []
+    page.close()
+
+
+def test_a_delete_the_backend_refuses_searches_again(browser):
+    page = open_chat(browser)
+    open_history(page, rows=3)
+    page.fill(SEARCH, "index")
+    shown(page, PAST[:2])
+    page.evaluate("() => { window.refuse = 'That conversation is no longer in the history.'; window.past = () => PAST.slice(1); }")
+    page.click(delete_of(PAST[0]))
+    page.wait_for_function("window.toasts.length === 1")
+    seen = shown(page, PAST[1:2])   # what the history has for the query now
+    assert page.evaluate("window.searched") == [["demo", "index", ""], ["demo", "index", ""]] and page.input_value(SEARCH) == "index"
+    page.evaluate("() => { window.answer = false; }")
+    page.click(CLEAR)
+    page.wait_for_function("window.confirms.length === 2")
+    assert page.evaluate("window.confirms[1].body").startswith("This deletes all 2 past conversations of this project ")
+    page.close()
+
+
+@pytest.mark.parametrize("query, found", [("cached", PAST[:1]), ("index", PAST[:2]), ("nothing has this", [])])
+def test_clear_history_counts_and_deletes_the_whole_history_while_a_search_is_shown(browser, query, found):
+    page = open_chat(browser)
+    open_history(page, rows=3)
+    page.fill(SEARCH, query)
+    if found:
+        before = shown(page, found)
+    else:
+        page.wait_for_function("document.querySelector('#as-history-view .as-history-empty')")
+        before = page.evaluate(SEEN)
+    assert not page.is_disabled(CLEAR)
+    body = "This deletes all 3 past conversations of this project and their screenshots from this Mac. The current conversation stays."
+
+    # Cancel: asked about all three, whatever is shown, and nothing changes.
+    page.evaluate("() => { window.answer = false; }")
+    page.click(CLEAR)
+    page.wait_for_function("window.confirms.length === 1")
+    page.wait_for_timeout(50)
+    assert page.evaluate("window.confirms[0]") == {"title": "Clear history?", "body": body, "ok": "Clear history"}
+    assert calls(page) == [[], [], [], []] and page.evaluate(SEEN)["rows"] == before["rows"]
+
+    # OK: the one call that clears this chat's history, and no call that deletes only what was found.
+    page.evaluate("() => { window.answer = true; }")
+    page.click(CLEAR)
+    page.wait_for_function("window.cleared.length === 1")
+    page.wait_for_function("(empty) => document.querySelector('#as-history-list').innerText.trim() === empty", arg=EMPTY)
+    assert page.evaluate("window.confirms[1].body") == body
+    assert calls(page) == [[], [], [["demo", ""]], []]
+    assert page.evaluate(SEEN)["rows"] == [] and page.is_disabled(CLEAR) and page.evaluate("window.toasts") == []
+    page.close()
+
+
+def test_an_items_chat_searches_that_items_conversations_only(browser):
+    page = open_chat(browser, item="7")
+    open_history(page, rows=1)
+    page.fill(SEARCH, "signing")
+    seen = shown(page, ITEM_PAST)
+    assert page.evaluate("window.searched") == [["demo", "signing", "7"]]
+    assert [(row["title"], row["date"], row["excerpt"]) for row in seen["rows"]] == [("What did the agent change?", "Jun 3, 12:30 PM", SAID["d" * 32])]
+    # What only the project's conversations have is not found here.
+    page.fill(SEARCH, "cached")
+    page.wait_for_function("document.querySelector('#as-history-view .as-history-empty')")
+    assert page.evaluate(SEEN)["text"] == NO_MATCH.format("cached")
+    assert page.evaluate("window.searched") == [["demo", "signing", "7"], ["demo", "cached", "7"]] and page.evaluate("window.asked") == [["demo", "7"]]
+    # A result of it opens, is renamed and is deleted as that item's.
+    page.fill(SEARCH, "agent")
+    shown(page, ITEM_PAST)
+    page.click(rename_of(ITEM_PAST[0]))
+    page.keyboard.type("The redirect")
+    page.keyboard.press("Enter")
+    page.wait_for_function("window.renamed.length === 1")
+    page.click(row_of(ITEM_PAST[0]))
+    page.wait_for_function("document.querySelector('#as-history-view').hidden")
+    open_history(page, rows=1)
+    page.fill(SEARCH, "agent")
+    shown(page, ITEM_PAST)
+    page.click(delete_of(ITEM_PAST[0]))
+    page.wait_for_function("window.deleted.length === 1")
+    assert calls(page) == [[["demo", "d" * 32, "The redirect", "7"]], [["demo", "d" * 32, "7"]], [], [["demo", "d" * 32, "7"]]]
     page.close()
