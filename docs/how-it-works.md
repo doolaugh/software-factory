@@ -900,6 +900,21 @@ Things in it that aren't obvious:
   hidden for 30 seconds (`_factory_closed`); otherwise it would reappear in Backlog and then vanish.
 - **Repainting.** The item panel is redrawn on a timer only when its HTML changed, and scroll
   positions inside it are saved and restored around a repaint.
+- **Action buttons draw their state from `F.busy`.** Every action that calls the factory runs
+  through `act(key, fn)` (`desktop/ui/factory.js`), which keeps the key in `F.busy` until the call
+  has returned and ignores a second click meanwhile. A button for such an action is rendered by one
+  helper, `actionBtn(key, …)`: while its key is in `F.busy` it is disabled and shows the spinner
+  with a short word for what is happening ("Handing over…", "Retrying…", "Closing…"), otherwise
+  it is the ordinary button. Nothing is kept on the DOM node, so the state survives the periodic
+  refresh painting the view again, and a panel being closed and reopened while the call runs. `act`
+  paints again whatever is showing a button of the key (the tab bar, the board or a "See all" list,
+  the open panel, the review's footer) when the action starts and when it ends, whether it worked
+  or failed, and puts the keyboard back where it was when a repaint replaced the element it was on.
+  A new button needs only to be rendered with `actionBtn` under the key its `act` call uses. An
+  action whose result has to be read back before the button can be drawn truthfully (Retry,
+  releasing a plan) does that read inside its `act`, so the button is never idle in between. The
+  buttons that are still drawn by hand are the ones with a flow of their own ("Merge all", the
+  review's two-step merge, "Draft issue") and the submit buttons of the forms.
 - **The checks view** reads `checks.json` and `checks-before.json` from the newest attempt, and
   shows each check as passed, failed, timed out, already failing, or not installed.
 - **The Assistant** (`assistant_api.py`) is a Bedrock model with tools that run on your Mac: read

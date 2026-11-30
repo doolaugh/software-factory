@@ -22,7 +22,8 @@ const item = (id, status, more = {}) => ({ item_id: id, title: `Item ${id}`, sta
                                            priority: 3, attempts: 0, created_at: 1700000000, updated_at: 1700000000, events: [], ...more });
 const state = {
   items: [item("1", "READY"), item("2", "RUNNING", { phase: "coding", claimed_at: 1700000000 }),
-          item("3", "IN_REVIEW", { awaiting_approval: true, branch: "factory/3-item" }), item("5", "FAILED", { error: "The checks never passed." })],
+          item("3", "IN_REVIEW", { awaiting_approval: true, branch: "factory/3-item" }), item("4", "IN_REVIEW", { pr_number: 9, automerge: true }),
+          item("5", "FAILED", { error: "The checks never passed." })],
   backlog: [{ id: "7", title: "For later", labels: [], body: "", url: "" }, { id: "8", title: "A big one", labels: [], body: "", url: "", prd: true }],
 };
 const find = (id) => state.items.find((i) => i.item_id === id);
@@ -57,6 +58,10 @@ const backend = {
     state.backlog.push({ id, title: `Item ${id}`, labels: [], body: "", url: "" });
     return { was: was === "RUNNING" ? "working" : "queued", sandbox_stopped: true };
   }),
+  factory_merge_queue: async () => ({ stopped: [] }),
+  factory_stop_merge_all: held("stop_merge_all", () => { find("4").automerge = false; return {}; }),
+  factory_sync: held("sync", () => ({ synced: 1, started: 0 })),
+  factory_pause: held("pause", (pid, on) => { project.paused = on; return {}; }),
   factory_open_pr: held("open_pr", (pid, id) => { Object.assign(find(id), { awaiting_approval: false, pr_number: 12 }); return { pr_number: 12 }; }),
 };
 window.pywebview = { api: new Proxy(backend, { get: (target, name) => target[name] || (async () => ({})) }) };
@@ -393,5 +398,44 @@ def test_opening_the_pull_request_at_the_review_gate_spins_and_request_changes_w
     page.evaluate("window.answer()")
     page.wait_for_selector("#f-review-modal", state="hidden")
     assert "Opened pull request #12" in page.inner_text("#toasts")
+    assert page.errors == []
+    page.close()
+
+
+@pytest.mark.parametrize("button, call, idle, working, after", [
+    ('#f-tabs [data-f="sync"]', ["sync"], "", "", ""),                                               # an icon: the spinner takes its place
+    ('#f-tabs [data-f="pause-project"]', ["pause", "demo", True], "Pause", "Pausing…", "Resume"),
+    (".c-review [data-stop-merge-all]", ["stop_merge_all", "demo"], "Stop merging", "Stopping…", None),
+])
+def test_the_boards_own_actions_spin_too(browser, button, call, idle, working, after):
+    page = open_board(browser)
+    width = "(selector) => document.querySelector(selector).getBoundingClientRect().width"
+    assert look(page, button) == IDLE | {"label": idle}
+    before = page.evaluate(width, button)
+
+    page.click(button)
+    page.wait_for_function("window.asked.length === 1")
+    assert asked(page) == [call]
+    assert look(page, button) == BUSY | {"label": working}
+    if not idle:
+        assert page.evaluate(width, button) == before   # the icon's button is the size it was
+    refresh(page, f"{CARD_7} .f-card-title")
+    assert look(page, button) == BUSY | {"label": working}
+    page.click(button, force=True)
+    assert len(asked(page)) == 1
+
+    page.evaluate("window.answer('Not now')")
+    page.wait_for_selector(f"{button}:not([disabled])")
+    assert page.inner_text(".toast.error") == "Not now"
+    assert look(page, button) == IDLE | {"label": idle}
+
+    page.click(button)
+    page.wait_for_function("window.asked.length === 2")
+    page.evaluate("window.answer()")
+    if after is None:
+        page.wait_for_selector(button, state="detached")
+    else:
+        page.wait_for_selector(f"{button}:not([disabled])")
+        assert look(page, button) == IDLE | {"label": after}
     assert page.errors == []
     page.close()
