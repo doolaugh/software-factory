@@ -535,7 +535,7 @@ is told before the budget is gone, while there is still enough left to land some
 
 ## 10. Checks and the baseline
 
-`agent/checks.py`, `agent/baseline.py`.
+`agent/checks.py`, `agent/baseline.py`, `agent/depcache.py`.
 
 **Which checks.** First match wins:
 
@@ -671,6 +671,78 @@ final. When the results were reused there is nothing to run alongside, and the r
 - **Tokens.** Every review's usage is added to the run's total, counted as a review round or not.
 - **The cost, accepted:** when checks fail quickly the round waits for the review before the agent
   is sent back, and that review's tokens are spent on a diff that is about to change.
+
+### The dependency cache
+
+The installs above run in a fresh sandbox at the start of every run. What they produce depends only
+on the manifests, the commands and the sandbox, so it can be kept in S3 and unpacked by a later
+run. `agent/depcache.py` holds the decisions: `plan(root, setup, source, project)` takes what
+`checks.load` returned and answers with the key, the directories that hold the result, and the
+setup commands that need not run after a restore. Or with `None`: this setup is not cached. It
+reads the manifests and the environment and writes nothing. Storing and restoring an archive are
+separate from it.
+
+**The key** is the first 40 hex characters of a SHA-256 over:
+
+- a format version (`depcache.VERSION`), to be raised when what an archive holds changes;
+- the sandbox image's id (`FACTORY_IMAGE_ID`): another image is another Node, another Python;
+- the setup commands, all of them, in order;
+- the name and content hash of each file that determines the result, in a fixed order. Node:
+  `package.json`, the lockfile in use (`package-lock.json` or `pnpm-lock.yaml`), and `.npmrc` if
+  there is one. Python: `requirements.txt`, `requirements-dev.txt`, `dev-requirements.txt`,
+  `pyproject.toml`, `setup.py`, `setup.cfg` and `uv.lock`, those that exist.
+
+The files are read from the working tree, not from git. Unlike the baseline's key there is no tree
+hash in it: editing source files doesn't change what gets installed, so it doesn't change the key.
+
+**Nothing is invalidated.** Any of those changing is a different key, and an entry under the old
+one is simply never found again. No code has to notice that a lockfile changed.
+
+**Which setups are covered.** All of this has to hold, or `plan` returns `None`:
+
+- `FACTORY_IMAGE_ID` is set (the baseline's rule).
+- The setup was detected, and every command in it is one the factory writes itself. They are
+  recognised by their text: `npm ci`, `pnpm install --frozen-lockfile`, and the Python installs
+  exactly as `checks._python` produces them (`uv pip install -q ... || pip install -q ...`,
+  `pip install -q ...`, and `python -c 'import pytest' 2>/dev/null || ...`, for a requirements
+  file, the project with its extras, a dependency group, or pytest). One command that is anything
+  else and nothing is cached, the recognised ones included.
+- At least one directory comes out of it. A Go or Rust project has no setup commands and no plan.
+
+Not covered, and why:
+
+- **A project with setup commands of its own**: checks or `setup` in the project's configuration,
+  or `.cloudagent/factory.json`. Nothing is known about what such a command writes, or where, so
+  there is no telling which directories would have to be kept. This holds even for a `setup` entry
+  that reads like a detected install.
+- **yarn** (`yarn install --frozen-lockfile`): not handled.
+- **npm without a lockfile** (`npm install`): the result is whatever the registry serves that day,
+  which no key made from the files can stand for.
+- **Node workspaces**: a `workspaces` field in `package.json`, or a `pnpm-workspace.yaml`. Only the
+  root `node_modules` is cached, and a workspace has more of them below it.
+- **A Node install that detection would not have written**: its lockfile isn't at the root,
+  `package.json` can't be read, or there are two of them.
+
+**What is cached.**
+
+- *Node:* `<root>/node_modules`, under the name `node_modules`. The install command is listed in
+  the plan's `skip_on_hit`: the directory restored for the same lockfile is the one the install
+  would write. What a skipped install does not do is run the root package's own lifecycle scripts
+  (`prepare`, `postinstall`). `plan` does not look for them.
+- *Python:* not the installed packages. The image has no virtualenv (`UV_SYSTEM_PYTHON=1`), so they
+  go into the image's own Python, next to everything the image itself installed there. That
+  directory can't be replaced from an archive. What is cached is what the installers downloaded and
+  built: uv's cache as `uv-cache` and pip's as `pip-cache` (`UV_CACHE_DIR` and `PIP_CACHE_DIR` when
+  set, else `~/.cache/uv` and `~/.cache/pip`), each only if a setup command uses that installer.
+  `skip_on_hit` is empty: the install commands still run, and are served from the restored cache
+  without the downloads and the builds.
+
+That also makes the Python half forgiving. The key can't see a file that `requirements.txt`
+includes, or a new release of an unpinned dependency. Since the install runs every time, a cache
+that is behind costs one download, never a wrong package.
+
+A repository with both ecosystems gets both: `node_modules` and the installer caches in one plan,
+with only the Node install in `skip_on_hit`.
 
 ## 11. Leaving the sandbox: publishing
 

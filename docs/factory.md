@@ -722,6 +722,7 @@ agent/
   context.py              code context: ranking, import graph, API routes
   checks.py               check detection, runner, failure reports
   baseline.py             what the checks did before the agent started, reused between runs
+  depcache.py             the dependency cache: which installs are cacheable, and the key
   review.py               the reviewer agent
 deploy/factory.yaml     the CloudFormation stack
 cli/factory.py          `cloudagent factory ...`
