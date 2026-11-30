@@ -3,6 +3,7 @@ scripted stand-in for the model."""
 
 import asyncio
 import json
+import re
 import subprocess
 import sys
 import time
@@ -2263,7 +2264,12 @@ def _fixed(node):
 
 def _cache(key, saving, outcome="none", reason=""):
     """What a `setup` event says about the dependency cache when nothing was unpacked."""
-    return {"key": key, "outcome": outcome, "reason": reason, "download_seconds": 0, "unpack_seconds": 0, "saving": saving}
+    return {"key": key, "outcome": outcome, "reason": reason, "download_seconds": 0, "wait_seconds": 0, "unpack_seconds": 0,
+            "saving": saving}
+
+
+# What a `setup` event's message was before there was a dependency cache, and still is without one.
+AS_IT_WAS = r"cloned in \d+s; dependencies installed in \d+s"
 
 
 def _next_run(node, monkeypatch):
@@ -2286,7 +2292,8 @@ def test_a_run_that_installed_its_dependencies_leaves_them_in_s3_and_on_the_proj
     event = _setup_event()
     assert event["data"]["installs"][0]["command"] == "npm ci" and event["data"]["installs"][0]["ok"]
     assert event["data"]["deps_cache"] == _cache(node.key, True) and node.downloads == []       # nothing was recorded: no link
-    assert event["message"].startswith("cloned in ") and "cache" not in event["message"]         # the text is as it was
+    # There was nothing to restore, so the text is as it was, and says that what was installed is being kept.
+    assert re.fullmatch(AS_IT_WAS + "; saving them to the cache", event["message"])
     assert depcache.plan(node.work, ["npm ci"], "detected", store.get_project("demo")).key == node.key
 
     stored = node.archives()
@@ -2311,11 +2318,15 @@ def test_a_run_that_installed_its_dependencies_leaves_them_in_s3_and_on_the_proj
     assert (node.work / "node_modules" / "left-pad" / "index.js").read_text() == "module.exports = pad\n"
     event = _setup_event("2")
     said = event["data"]["deps_cache"]
-    assert set(said) == {"key", "outcome", "reason", "download_seconds", "unpack_seconds", "saving"}
+    assert set(said) == {"key", "outcome", "reason", "download_seconds", "wait_seconds", "unpack_seconds", "saving"}
     assert (said["key"], said["outcome"], said["reason"], said["saving"]) == (node.key, "hit", "", False)
-    assert said["download_seconds"] >= 0 and said["unpack_seconds"] >= 0
+    assert said["download_seconds"] >= 0 and said["wait_seconds"] >= 0 and said["unpack_seconds"] >= 0
     assert event["data"]["installs"] == [{"command": "npm ci", "seconds": 0, "ok": True, "restored": True}]
-    assert "failed" not in event["message"] and "already failing: none" in _baseline("2")["message"]
+    # The history says so: restored, how long the run waited for it, and nothing about an install or a save.
+    told = re.fullmatch(r"cloned in \d+s; dependencies restored from the cache in (\d+)s \(download (\d+)s, unpack (\d+)s\)", event["message"])
+    assert told and told.group(1) == f"{float(said['wait_seconds']) + float(said['unpack_seconds']):.0f}"
+    assert told.group(2) == f"{float(said['download_seconds']):.0f}" and told.group(3) == f"{float(said['unpack_seconds']):.0f}"
+    assert "already failing: none" in _baseline("2")["message"]
     # It came through the link and nothing else: the sandbox's own role still read nothing, and wrote nothing new.
     assert node.fetched == [f"deps/demo/{node.key}/{record['sha256']}.tgz"] and len(node.downloads) == 1
     assert len(node.saves) == 1 and node.archives() == stored and store.get_project("demo")["deps_cache"] == record
@@ -2414,6 +2425,7 @@ def test_with_the_setting_off_the_dependency_cache_is_never_called(node, monkeyp
     assert item["status"] == store.IN_REVIEW and len(node.opened) == 1
     assert called == [] and node.stored() == {} and "deps_cache" not in store.get_project("demo")
     assert "deps_cache" not in _setup_event()["data"] and not any("/deps/" in path for _, path in node.s3_calls)
+    assert re.fullmatch(AS_IT_WAS, _setup_event()["message"])                 # and the history reads as it always did
 
 
 def test_with_the_setting_off_a_link_in_the_payload_is_not_followed_and_the_install_runs(node, monkeypatch):
@@ -2434,6 +2446,7 @@ def test_with_the_setting_off_a_link_in_the_payload_is_not_followed_and_the_inst
     assert called == [] and node.downloads == [] and node.fetched == [] and node.installs() == 2
     event = _setup_event("2")
     assert "deps_cache" not in event["data"] and event["data"]["installs"][0].keys() == {"command", "seconds", "ok"}
+    assert re.fullmatch(AS_IT_WAS, event["message"])
     assert len(node.saves) == 1 and node.archives() == stored and store.get_project("demo")["deps_cache"] == record
     assert not any(path.exists() for path in node.scratch)
 
@@ -2460,7 +2473,8 @@ def test_nothing_is_saved_or_recorded_when(node, monkeypatch, why):
     assert item["status"] == store.IN_REVIEW and len(node.opened) == 1
     event = _setup_event()
     assert event["data"].get("deps_cache") == expected            # (an event doesn't store a None)
-    assert ("1 of 1 commands failed" in event["message"]) == (why == "a setup command failed")
+    assert re.fullmatch(AS_IT_WAS + {"a setup command failed": r" \(1 of 1 commands failed\)",
+                                     "the archive exceeds the cap": "; saving them to the cache"}.get(why, ""), event["message"])
     assert len(node.saves) == (1 if why == "the archive exceeds the cap" else 0)
     assert node.archives() == {} and store.get_project("demo").get("deps_cache") == before
     assert not any("/deps/" in path for _, path in node.s3_calls) and not any(path.exists() for path in node.scratch)
@@ -2604,6 +2618,8 @@ def test_a_cache_made_for_other_dependencies_is_dropped_and_the_install_runs(nod
     event = _setup_event("2")
     said = event["data"]["deps_cache"]
     assert (said["outcome"], said["unpack_seconds"]) == ("mismatch", 0) and said["reason"]
+    assert re.fullmatch(AS_IT_WAS + r" \(the cache was for different dependencies\)" + ("; saving them to the cache" if said["saving"] else ""),
+                        event["message"])
     assert all(i["ok"] and "restored" not in i for i in event["data"]["installs"])
     assert (node.work / "node_modules" / "left-pad" / "index.js").exists()
     now = node.archives()
@@ -2706,6 +2722,9 @@ def test_a_cache_that_cannot_be_restored_ends_in_a_normal_install_and_a_fresh_ar
     said = event["data"]["deps_cache"]
     assert (said["key"], said["outcome"], said["saving"]) == (node.key, "error", True) and reason in said["reason"]
     assert "X-Amz-" not in said["reason"] and len(said["reason"]) <= 300
+    # The history says it installed, and why the cache it was offered went unused: the start of that reason.
+    assert re.fullmatch(AS_IT_WAS + r" \(the cache could not be used: (.+)\); saving them to the cache", event["message"])
+    assert f"(the cache could not be used: {said['reason'][:60]}" in event["message"] and "X-Amz-" not in event["message"]
     assert event["data"]["installs"][0]["ok"] and "restored" not in event["data"]["installs"][0]
     assert f"[factory] dependency cache not restored, installing as usual: {said['reason']}" in capsys.readouterr().out
     # Nothing of the archive is in node_modules, or anywhere else.
@@ -2749,3 +2768,72 @@ def test_a_rework_restores_the_cache_only_when_its_own_checkout_needs_exactly_th
     # Either way the project's cache is still the base branch's.
     assert len(node.saves) == 1 and node.archives() == stored and store.get_project("demo")["deps_cache"] == record
     assert not any(path.exists() for path in node.scratch)
+
+
+# ---- what the `setup` history entry says about it ----------------------------
+
+def _install(command="npm ci", seconds=12.4, ok=True):
+    return {"command": command, "seconds": seconds, "ok": ok}
+
+
+def _skipped(command="npm ci"):
+    return {"command": command, "seconds": 0, "ok": True, "restored": True}
+
+
+def _said(outcome="none", saving=False, reason="", download=0.0, wait=0.0, unpack=0.0, key="k" * 40):
+    return {"key": key, "outcome": outcome, "reason": reason, "download_seconds": download, "wait_seconds": wait,
+            "unpack_seconds": unpack, "saving": saving}
+
+
+@pytest.mark.parametrize("deps_cache", [None, _said(), _said(key=None)], ids=["the setting is off", "nothing to restore, nothing saved", "not covered"])
+def test_without_a_cache_the_setup_message_is_what_it_always_was(deps_cache):
+    assert factory_run.setup_message(3.2, [_install()], deps_cache) == "cloned in 3s; dependencies installed in 12s"
+    assert factory_run.setup_message(3.2, [_install(), _install("pip install -q -e .", 4.0)], deps_cache) == "cloned in 3s; dependencies installed in 16s"
+    assert factory_run.setup_message(0.4, [], deps_cache) == "cloned in 0s; dependencies installed in 0s"
+    assert (factory_run.setup_message(3.2, [_install(ok=False), _install("pip install -q -e .", 4.0)], deps_cache)
+            == "cloned in 3s; dependencies installed in 16s (1 of 2 commands failed)")
+
+
+def test_a_first_run_says_it_installed_and_is_saving_what_it_installed():
+    assert (factory_run.setup_message(3.2, [_install()], _said(saving=True))
+            == "cloned in 3s; dependencies installed in 12s; saving them to the cache")
+
+
+def test_a_hit_says_restored_with_what_the_run_waited_for_and_the_downloads_own_time_beside_it():
+    # The download took 5 s, 4 of them while the clone was going: the run waited 1.2 s for it, then 2 s for the unpack.
+    hit = _said("hit", download=5.1, wait=1.2, unpack=2.0)
+    assert (factory_run.setup_message(3.2, [_skipped()], hit)
+            == "cloned in 3s; dependencies restored from the cache in 3s (download 5s, unpack 2s)")
+    # Python, whose installs still run and are served from the restored installer cache.
+    assert (factory_run.setup_message(3.2, [_install("uv pip install -q -e .", 4.0), _install("pip install -q pytest", 0.6)], hit)
+            == "cloned in 3s; dependencies restored from the cache in 3s (download 5s, unpack 2s), then installed in 5s")
+    # A repository with both: the Node install is skipped, the Python one is the time given.
+    mixed = [_skipped(), _install("uv pip install -q -e .", 4.0)]
+    assert (factory_run.setup_message(3.2, mixed, hit)
+            == "cloned in 3s; dependencies restored from the cache in 3s (download 5s, unpack 2s), then installed in 4s")
+    mixed[1]["ok"] = False
+    assert factory_run.setup_message(3.2, mixed, hit).endswith(", then installed in 4s (1 of 2 commands failed)")
+
+
+def test_a_cache_for_other_dependencies_says_installed_and_why_the_cache_was_not_used():
+    mismatch = _said("mismatch", reason="the project's cache is for other dependencies", download=0.3)
+    assert (factory_run.setup_message(3.2, [_install()], mismatch)
+            == "cloned in 3s; dependencies installed in 12s (the cache was for different dependencies)")
+    assert (factory_run.setup_message(3.2, [_install()], {**mismatch, "saving": True})
+            == "cloned in 3s; dependencies installed in 12s (the cache was for different dependencies); saving them to the cache")
+    assert (factory_run.setup_message(3.2, [_install(ok=False)], mismatch)
+            == "cloned in 3s; dependencies installed in 12s (the cache was for different dependencies) (1 of 1 commands failed)")
+
+
+def test_a_cache_that_could_not_be_used_says_installed_and_the_reason_cut_short():
+    error = _said("error", saving=True, reason="the dependency cache was not downloaded: HTTP 403", download=0.2, wait=0.1)
+    assert (factory_run.setup_message(3.2, [_install()], error)
+            == "cloned in 3s; dependencies installed in 12s (the cache could not be used: the dependency cache was not downloaded: HTTP 403)"
+               "; saving them to the cache")
+    long = "what was downloaded is not the archive the project records:\n  its SHA-256 is " + "ab" * 32
+    message = factory_run.setup_message(3.2, [_install()], {**error, "reason": long, "saving": False})
+    start, _, reason = message.partition(" (the cache could not be used: ")
+    assert start == "cloned in 3s; dependencies installed in 12s" and "\n" not in message
+    assert reason.startswith("what was downloaded is not the archive the project records: its SHA-256 is abab") and reason.endswith("…)")
+    assert len(reason) == factory_run.SETUP_REASON_CHARS + 1                   # and the closing bracket
+    assert factory_run.setup_message(3.2, [_install()], {**error, "reason": "", "saving": False}).endswith("(the cache could not be used: no reason was recorded)")

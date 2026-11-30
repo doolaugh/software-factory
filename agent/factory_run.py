@@ -168,6 +168,7 @@ def _download(url: str) -> str:
 # Where the dependency cache is downloaded to, beside the checkout. Not inside `.depcache`, the frozen copy a
 # save makes there: that directory is cleared and then packed whole.
 DEPS_DOWNLOAD = ".depcache-download.tgz"
+SETUP_REASON_CHARS = 100    # of why a cache could not be used, in the `setup` entry's message; the data has all of it
 
 
 class LostLock(Exception):
@@ -627,7 +628,9 @@ async def _restore_dependencies(run: Run, root, setup: list[str], source: str) -
     one this run's installs would produce, and unpack it if so (agent/depcache.py).
 
     Returns the plan for this checkout (None for a setup that isn't covered) and what the `setup` event says
-    about the restore: `outcome`, `reason`, `download_seconds` and `unpack_seconds`.
+    about the restore: `outcome`, `reason`, `download_seconds`, `wait_seconds` and `unpack_seconds`. The
+    download has been going since before the clone: `download_seconds` is how long the transfer took, and
+    `wait_seconds` the part of it the run still had to wait for here, once the clone was done.
 
         none      no download was started: there was no link.
         mismatch  the checkout's key is not the archive's (another lockfile, other setup commands, another
@@ -643,7 +646,7 @@ async def _restore_dependencies(run: Run, root, setup: list[str], source: str) -
     the payload says is never taken for what this checkout needs. Nothing that goes wrong reaches the run;
     after anything but a hit it installs exactly as it would have without a cache."""
     link, download, run.deps_download = run.deps_link or {}, run.deps_download, None
-    said = {"outcome": "none", "reason": "", "download_seconds": 0.0, "unpack_seconds": 0.0}
+    said = {"outcome": "none", "reason": "", "download_seconds": 0.0, "wait_seconds": 0.0, "unpack_seconds": 0.0}
     plan = None
     try:
         try:
@@ -660,7 +663,11 @@ async def _restore_dependencies(run: Run, root, setup: list[str], source: str) -
         # Whole directories the archive would put where there is none now: whatever is there after a failure is half of one.
         fresh = [path for name, path in plan.paths.items() if name in depcache._REPLACED and not os.path.lexists(path)]
         try:
-            archive, sha256 = await asyncio.to_thread(download.wait, depcache.DOWNLOAD_TIMEOUT_SECONDS)
+            started = time.monotonic()
+            try:
+                archive, sha256 = await asyncio.to_thread(download.wait, depcache.DOWNLOAD_TIMEOUT_SECONDS)
+            finally:
+                said["wait_seconds"] = round(time.monotonic() - started, 1)
             said["download_seconds"] = round(download.seconds, 1)
             if sha256 != link.get("sha256"):
                 raise depcache.CacheError(f"what was downloaded is not the archive the project records: its SHA-256 is {sha256}")
@@ -700,6 +707,41 @@ async def _save_dependencies(run: Run, root, plan: depcache.Plan | None, failed:
     return False
 
 
+def setup_message(clone_seconds: float, installs: list[dict], deps_cache: dict | None = None) -> str:
+    """What the `setup` history entry says, from what it carries as data: how long the clone took, and whether
+    the dependencies were restored from the project's cache or installed, with how long that took.
+
+        no cache (the setting is off, the setup isn't covered, or nothing was recorded yet)
+                  dependencies installed in 12s
+        hit       dependencies restored from the cache in 3s (download 5s, unpack 2s)
+                  ..., then installed in 4s          when setup commands still ran (Python, a mixed repo)
+        mismatch  dependencies installed in 12s (the cache was for different dependencies)
+        error     dependencies installed in 12s (the cache could not be used: <the reason, cut short>)
+
+    "Restored in" is what the run waited for: the rest of the download once the clone was done, and the
+    unpack. The download's own time is beside it because most of it passed during the clone. A setup command
+    that failed is counted after either, and "; saving them to the cache" ends the message of a run that
+    started a save. Without `deps_cache` the text is what it was before there was a cache."""
+    cache = deps_cache or {}
+    download, waited, unpack = (float(cache.get(name) or 0) for name in ("download_seconds", "wait_seconds", "unpack_seconds"))
+    ran = [i for i in installs if not i.get("restored")]
+    said = f"installed in {sum(float(i['seconds']) for i in ran):.0f}s"
+    if cache.get("outcome") == "hit":
+        said = (f"restored from the cache in {waited + unpack:.0f}s (download {download:.0f}s, unpack {unpack:.0f}s)"
+                + (f", then {said}" if ran else ""))
+    elif cache.get("outcome") == "mismatch":
+        said += " (the cache was for different dependencies)"
+    elif cache.get("outcome") == "error":
+        reason = " ".join(str(cache.get("reason") or "").split()) or "no reason was recorded"
+        if len(reason) > SETUP_REASON_CHARS:
+            reason = reason[:SETUP_REASON_CHARS - 1].rstrip() + "…"
+        said += f" (the cache could not be used: {reason})"
+    failed = sum(1 for i in installs if not i["ok"])
+    return (f"cloned in {clone_seconds:.0f}s; dependencies {said}"
+            + (f" ({failed} of {len(installs)} commands failed)" if failed else "")
+            + ("; saving them to the cache" if cache.get("saving") else ""))
+
+
 async def _implement(run: Run) -> None:
     root = workspace.WORKSPACE_ROOT
     item, project = run.item, run.project
@@ -728,8 +770,7 @@ async def _implement(run: Run) -> None:
         saving = not restored and await _save_dependencies(run, root, plan, bool(setup_problems))
         deps_cache = {"key": plan.key if plan else None, **cache, "saving": saving}
     # How long the sandbox took to become usable, step by step: the part of a run nobody sees otherwise.
-    run.note("setup", f"cloned in {run.clone_seconds:.0f}s; dependencies installed in {sum(i['seconds'] for i in installs):.0f}s"
-             + (f" ({len(setup_problems)} of {len(setup)} commands failed)" if setup_problems else ""),
+    run.note("setup", setup_message(run.clone_seconds, installs, deps_cache),
              clone_seconds=run.clone_seconds, installs=installs, deps_cache=deps_cache)
     # What the checks do before the agent touches anything. Passes an earlier run recorded for exactly this
     # code are reused, which is most of the wait before the agent starts; the rest are run now.
