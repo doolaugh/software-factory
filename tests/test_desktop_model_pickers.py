@@ -111,6 +111,9 @@ def to_project(page):
 def to_chat(page):
     page.click('[data-ftab="assistant"]')
     page.wait_for_function("(s) => document.querySelector(s)?.options.length > 2", arg=CHAT)
+    # The chat puts the cursor in its message box a moment after it opens (skeleton() in assistant.js). A test
+    # that types elsewhere waits for that, or the cursor can move mid-fill and take the typing with it.
+    page.wait_for_function("document.activeElement?.id === 'as-input'")
 
 
 def to_settings(page):
