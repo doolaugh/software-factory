@@ -468,6 +468,15 @@ keep, change or remove them before filing. Nothing is filed until you press
 instead. If the model can't be reached the form opens with your words as the
 description, and **Write it myself** opens the same form without a draft. The Assistant chat can file issues the same way, and always asks
 before it does.
+Drafting works on whichever model the Assistant uses (see "Asking about the
+code"), an OpenAI GPT model that Bedrock serves included, and the draft you
+get has the same parts. The app asks the model to answer in a fixed form (a
+forced tool call). A model that refuses that, of any provider, is asked a
+second time in plain words to answer in that form, and for the rest of the
+app session only that way; the first draft on such a model takes one more
+request, and nothing else differs. If the second request fails as well, the
+form opens with your words as the description, as it does when the model
+can't be reached.
 Under its description the form has a **Depends on** field, on a tracker whose
 dependency links the factory can set (GitHub, Jira, Linear). Type a number or
 part of a title to choose the issues the new one waits for, among the
@@ -497,6 +506,24 @@ from the next message.
   the model in use and **Other model id…**, so an id can be typed.
 
 The chat in an item's drawer uses the same model and has no picker of its own.
+
+The chat and the issue drafts are not tied to Claude. They also work on an
+OpenAI GPT model that Bedrock serves, such as `us.openai.gpt-6.2-sol`: type
+its id under **Other model id…**. The tools, the approvals, Stop, screenshots
+and the issue drafts work the same way. What differs:
+
+- **Prompt caching.** The chat marks its requests so that Bedrock can read
+  the unchanged part from its cache. A model that refuses those marks (the GPT
+  model above does) is asked again without them, before anything is shown,
+  and is not sent them again until the app restarts. You may notice a slightly
+  slower first answer; no error reaches the chat. Whether such a model's
+  input is cached is then up to Bedrock and the model.
+- **Reasoning.** Some models send their reasoning along with the answer. The
+  chat shows and keeps what the model says and does, not its reasoning.
+- **Screenshots** are sent to any model. One that takes no images refuses the
+  message; the chat says so and leaves the screenshots out of the
+  conversation so that your next message goes through.
+- **Drafting issues** is described under "Describing work in your own words".
 
 Code is changed in one place only: by an agent in a cloud sandbox, where the
 project's checks and the reviewer agent run before anything is published. The

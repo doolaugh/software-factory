@@ -1006,6 +1006,25 @@ Things in it that aren't obvious:
   closed too). `close_issue` is refused while an agent is working on the item, and when the number
   it was given is a pull request's: GitHub numbers those with its issues and reads one as an issue
   (`Issue.pull_request`), and closing it would leave the real issue open and its item on the board.
+- **The Assistant's model.** Every call is Bedrock's Converse API, so the model can be any that
+  Bedrock serves with tool use: a Claude model, or one of another provider such as an OpenAI GPT
+  model (`us.openai.gpt-6.2-sol`). No request depends on the provider; what a model refuses is
+  found out by asking, here and under prompt caching below. The chat's stream reader
+  (`_assistant_converse`) keeps text and tool calls and passes over everything else a model
+  streams, such as its reasoning (`reasoningContent`): that is neither shown nor sent back, and
+  the message is what it would be without it. A tool call's input is JSON text that may arrive
+  whole, in fragments, or empty for a call without arguments. The drafting calls
+  (`_assistant_complete`, behind `assistant_draft_issue` and `assistant_draft_issues`) are not
+  streamed and force the model to answer with one tool (`toolChoice`). Some models refuse that,
+  each provider in its own words, so the words are not read: a forced request that Bedrock turns
+  down with a `ValidationException` is asked once more with the choice left to the model and a
+  line added to the system prompt ("Answer only by calling the … tool"). If that request is taken,
+  the model is not forced again for the rest of the app session (`_assistant_unforced`); if it is
+  refused too, its error is the one the person sees, so a request that is invalid for another
+  reason is sent twice. A model that takes the forced choice is sent one request, as before.
+  Screenshots go to every model as image blocks; when Bedrock calls a request with screenshots
+  invalid, the chat says that not every model takes images and leaves them out of the
+  conversation.
 - **The Assistant's prompt caching.** One question is often many model calls (each file read or
   search is another call over the same, longer conversation), so the chat marks its requests for
   Bedrock's prompt cache with `cachePoint` blocks (`_assistant_converse`). There are three, of the
@@ -1018,16 +1037,25 @@ Things in it that aren't obvious:
   points would pile up. Two things rewrite earlier messages, and the conversation is then written
   to the cache again from that point on: dropping the oldest turns past `MAX_HISTORY_CHARS`
   (`Chat.trim`), and a new screenshot once the conversation holds more than `MAX_HISTORY_IMAGES`,
-  when the oldest becomes a line of text (`Chat.outgoing`). A model that takes no cache points
-  still answers: a request Bedrock turns down as invalid or not allowed is sent once more without
-  them, and if that one is taken the model gets none for the rest of the app session
-  (`_assistant_uncached`). The error's wording is not read, since it differs between models, so
-  a request that is invalid for another reason is also sent twice before its error reaches the
-  chat. The short drafting calls (`_assistant_complete`) are not cached.
+  when the oldest becomes a line of text (`Chat.outgoing`). A model that takes no cache points,
+  of any provider, still answers: a request Bedrock turns down as invalid or not allowed is sent
+  once more without them, before any of the answer has arrived, and if that one is taken the model
+  gets none for the rest of the app session (`_assistant_uncached`). Stop works during the second
+  request as during the first. The error's wording is not read, since it differs between models,
+  so a request that is invalid for another reason is also sent twice before its error reaches the
+  chat. `us.openai.gpt-6.2-sol` is such a model (measured: "This model doesn't support the
+  cachePoint field"): the first call of an app session is asked twice, and from then on its
+  requests carry no cache point. Bedrock still caches for it without being asked and reports what
+  it read and wrote, which the token count below adds up. The short drafting calls
+  (`_assistant_complete`) are not cached.
 - **The Assistant's token count.** Each stream's `metadata.usage` is added to the chat's `usage`
   (`Chat.count`), with the fields the factory's counts have: `input_tokens` is all input,
   `cache_read_tokens` and `cache_write_tokens` are the part of it read from and written to the
-  cache, and `output_tokens`. It is saved with the conversation, starts again with a new chat, and
+  cache, and `output_tokens`. Bedrock reports the cached tokens apart from `inputTokens`, and they
+  are added to it. A report without the cache fields (a model that caches nothing) is input and
+  output alone, and one whose `totalTokens` is input plus output alone has the cached tokens inside
+  `inputTokens` already, so they are not added again (the rule of `count_usage` in
+  `agent/events.py`). It is saved with the conversation, starts again with a new chat, and
   is returned by `assistant_open`, `assistant_poll` and `assistant_send`. The app does not show it
   yet. A call the person stops is not counted: Bedrock reports usage at the end of a stream.
 - **The Claude Code connector** (`mcp_server.py`) has its own part below.
