@@ -662,6 +662,17 @@ the checks in an item's history, to see each check from the last run: the
 command, how it ended, what it printed, and, for one that was already
 failing, what it printed before the agent's change.
 
+### Caching dependencies between runs
+
+Installing a project's dependencies is often the slowest part of starting a
+run, and most runs install exactly what the run before them did. So the
+factory keeps a per-project cache of installed dependencies in S3, and a later
+sandbox run restores them from it instead of installing them again.
+
+This is one setting, `cache_dependencies`, and it is either on or off. It is
+on by default. To change it, open the project's **Configuration** tab and use
+the **Cache dependencies between runs** toggle.
+
 ## Steering it
 
 | From the tracker (comment) | From the CLI | Effect |

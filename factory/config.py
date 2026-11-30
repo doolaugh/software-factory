@@ -41,6 +41,7 @@ DEFAULTS = {
     "approve_before_pr": False,      # a person reads the diff and opens the pull request
     "resolve_conflicts": True,       # send a conflicted pull request back to an agent
     "auto_merge": False,             # merge a finished pull request without waiting for a person
+    "cache_dependencies": True,      # restore a project's installed dependencies from S3 instead of installing them on every run
     "monthly_token_budget": None,    # tokens per calendar month (UTC); None = no limit. New work waits once it is spent
     "paused": False,
 }

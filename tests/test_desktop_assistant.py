@@ -1170,6 +1170,7 @@ def test_project_settings_shows_what_is_stored_without_asking(origin, table):
     text = results(api)[0]["content"][0]["text"]
     assert '"max_tokens": 4000000' in text and "Last saved: 20" in text and "Created: 20" in text
     assert '"max_agents"' in text.split("Not stored")[1]                      # a default, labelled as one
+    assert '"cache_dependencies": true' in text.split("Not stored")[1].split("Model in effect")[0]
     assert "us.anthropic.claude-sonnet-5 (the factory's default)" in text
     assert "s3cret" not in text and '"token": "(hidden)"' in text and '"site": "acme"' in text
     assert [e["state"] for e in events if e["type"] == "tool"] == ["done"]    # read-only: no approval card

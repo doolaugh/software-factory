@@ -8,6 +8,7 @@ import pytest
 
 from desktop.factory_api import FactoryApi
 from factory import store, sync
+from factory.config import DEFAULTS, project_setting
 
 OUTPUTS = {"WebhookUrl": "https://hooks.example/webhook/", "WebhookSecretId": "cloudagent/factory/webhook-secret",
            "TableName": "factory-test", "DashboardUrl": "https://console.example/dash"}
@@ -60,6 +61,30 @@ def test_connecting_a_project_validates_and_reports_the_tracker(api, tracker):
     api.factory_save_project({"id": "web", "repo_url": "https://github.com/acme/web", "checks": "", "review": False})
     web = store.get_project("web")
     assert "checks" not in web and web["review"] is False and web["max_agents"] == 4
+
+
+def test_caching_dependencies_is_on_unless_the_form_turns_it_off_and_a_save_keeps_what_a_sandbox_recorded(api):
+    assert DEFAULTS["cache_dependencies"] is True and project_setting({}, "cache_dependencies") is True
+    form = {"id": "web", "repo_url": "https://github.com/acme/web"}
+    created = api.factory_save_project({**form, "new": True})["project"]
+    assert created["cache_dependencies"] is True and store.get_project("web")["cache_dependencies"] is True
+    # A project connected before the setting existed has nothing stored: the default shows.
+    assert "cache_dependencies" not in store.get_project("demo")
+    assert next(p for p in api.factory_overview()["projects"] if p["id"] == "demo")["cache_dependencies"] is True
+
+    off = api.factory_save_project({**form, "cache_dependencies": False})["project"]
+    assert off["cache_dependencies"] is False and store.get_project("web")["cache_dependencies"] is False
+    assert next(p for p in api.factory_overview()["projects"] if p["id"] == "web")["cache_dependencies"] is False
+    # Not in the form: on, like the reviewer.
+    assert api.factory_save_project(form)["project"]["cache_dependencies"] is True
+    assert store.get_project("web")["cache_dependencies"] is True
+
+    # What a sandbox records about the cache on the project is not the form's to drop.
+    cache = {"key": "deps/web/abc123.tar.zst", "lock": "abc123"}
+    store.update_project("web", deps_cache=cache)
+    api.factory_save_project({**form, "cache_dependencies": False, "max_agents": "2"})
+    web = store.get_project("web")
+    assert web["deps_cache"] == cache and web["cache_dependencies"] is False and web["max_agents"] == 2
 
 
 def test_board_shows_queue_state_and_what_blocks_it(api, tracker):

@@ -168,7 +168,7 @@ class FactoryApi:
             "price_in": float(project.get("price_in") or 0), "price_out": float(project.get("price_out") or 0),
             **{key: project_setting(project, key) for key in (
                 "base_branch", "trigger_label", "prd_label", "auto_approve_plans", "review", "approve_before_pr",
-                "resolve_conflicts", "auto_merge", "paused", *_LIMITS)},
+                "resolve_conflicts", "auto_merge", "cache_dependencies", "paused", *_LIMITS)},
             "monthly_token_budget": token_budget(project),      # None: no limit
         }
         if items is not None:
@@ -669,7 +669,8 @@ class FactoryApi:
                    "review": form.get("review") is not False,
                    "approve_before_pr": bool(form.get("approve_before_pr")),
                    "resolve_conflicts": form.get("resolve_conflicts") is not False,
-                   "auto_merge": bool(form.get("auto_merge"))}
+                   "auto_merge": bool(form.get("auto_merge")),
+                   "cache_dependencies": form.get("cache_dependencies") is not False}
         if "github_account" in form:      # absent: keep whatever the project already uses
             account = text("github_account")
             chosen = None

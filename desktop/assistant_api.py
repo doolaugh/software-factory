@@ -1391,7 +1391,7 @@ class AssistantApi:
         with self._factory_lock:
             settings = store.get_settings()
             default_model = store.default_model()
-        keys = ("base_branch", "trigger_label", "review", "approve_before_pr", "resolve_conflicts", "auto_merge", "auto_approve_plans", "paused", *_LIMITS)
+        keys = ("base_branch", "trigger_label", "review", "approve_before_pr", "resolve_conflicts", "auto_merge", "auto_approve_plans", "cache_dependencies", "paused", *_LIMITS)
         defaults = {key: project_setting(stored, key) for key in keys if key not in stored}
         return ("Stored project record, exactly as it is in the factory's table:\n" + show(stored)
                 + f"\n\nCreated: {stored.get('created_at') or 'unknown'}. Last saved: {stored.get('updated_at') or 'unknown'}. Saving the "

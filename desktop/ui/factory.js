@@ -1012,6 +1012,7 @@
         ${toggle("resolve_conflicts", p ? p.resolve_conflicts : true, "Resolve merge conflicts automatically", "When a pull request stops merging cleanly, an agent merges the base branch in and re-runs the checks.")}
         ${toggle("auto_merge", p?.auto_merge, "Merge pull requests automatically", "A finished pull request is merged once it merges cleanly and the repository's CI has passed, so work that depends on it starts without waiting for you.")}
         ${toggle("auto_approve_plans", p?.auto_approve_plans, "Start planned sub-tasks automatically", "Otherwise sub-tasks from a PRD wait for you to approve the plan.")}
+        ${toggle("cache_dependencies", p ? p.cache_dependencies : true, "Cache dependencies between runs", "A run whose dependencies have not changed restores them from the last run instead of installing them again.")}
         ${isNew ? toggle("webhook", true, "Create the GitHub webhook", "So the factory hears about reviews, CI failures and merges right away. Needs webhook admin rights on the token.") : ""}
       </div>
       <details class="f-more">
