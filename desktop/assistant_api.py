@@ -1113,9 +1113,8 @@ class AssistantApi:
         return str(exc) or type(exc).__name__
 
     def _assistant_project(self, project_id: str) -> dict:
-        with self._factory_lock:
-            self._factory()
-            return self._factory_project(project_id)
+        self._factory()     # a read: it doesn't wait for an action in the app (FactoryApi._factory_lock)
+        return self._factory_project(project_id)
 
     @staticmethod
     def _assistant_head(workspace: Path) -> str:
@@ -1388,9 +1387,8 @@ class AssistantApi:
             return json.dumps(plain(data), indent=1, default=str, sort_keys=True)
 
         stored = self._assistant_project(chat.project_id)   # read again: `project` is from the start of the turn
-        with self._factory_lock:
-            settings = store.get_settings()
-            default_model = store.default_model()
+        settings = store.get_settings()
+        default_model = store.default_model()
         keys = ("base_branch", "trigger_label", "review", "approve_before_pr", "resolve_conflicts", "auto_merge", "auto_approve_plans", "cache_dependencies", "paused", *_LIMITS)
         defaults = {key: project_setting(stored, key) for key in keys if key not in stored}
         return ("Stored project record, exactly as it is in the factory's table:\n" + show(stored)

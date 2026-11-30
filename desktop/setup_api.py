@@ -186,10 +186,12 @@ def apply_aws(profile: str, region: str) -> None:
     boto3.setup_default_session()
     from factory import config as factory_config
     from desktop.factory_api import FactoryApi
-    factory_config.REGION = region
-    FactoryApi._factory_stack = None
-    FactoryApi._factory_backlogs.clear()
-    store.reset()
+    with FactoryApi._factory_state_lock:        # one step for the threads loading the app's views: see the locks on FactoryApi
+        factory_config.REGION = region
+        FactoryApi._factory_switches += 1       # a stack lookup that is still out asked the account just left
+        FactoryApi._factory_stack = None
+        FactoryApi._factory_backlogs.clear()
+        store.reset()                           # last: every thread makes its next table handle from the values above
     secrets.get.cache_clear()
 
 
@@ -830,7 +832,8 @@ class SetupApi:
             if not run["settled"]:                  # once, not again each time an unseen outcome is read
                 self._save_config(arn=run["runtime_arn"])
                 from desktop.factory_api import FactoryApi
-                FactoryApi._factory_stack = None
+                with FactoryApi._factory_state_lock:
+                    FactoryApi._factory_stack = None
                 # The model just deployed becomes the saved default, which is what runs read from now on.
                 try:
                     if getattr(self, "_factory", None) and self._config().get("model_id"):
