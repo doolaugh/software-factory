@@ -469,3 +469,139 @@ def test_the_log_is_followed_line_by_line_and_capped(api, tmp_path, monkeypatch)
     assert status["lines"][-4:] == ["line 120", "step 1", "step 2", "no newline at the end"]
     assert api.setup_deploy_status(since=122)["lines"] == ["step 2", "no newline at the end"]
     assert status["stage"] == "account" and "no newline at the end" in status["error"]
+
+
+class Bedrock:
+    """Stands in for the `bedrock-runtime` client: records each Converse request, and fails the plain
+    call or the one that carries tools with the error it was given."""
+
+    def __init__(self, plain=None, tools=None):
+        self.plain, self.tools, self.requests = plain, tools, []
+
+    def converse(self, **request):
+        self.requests.append(request)
+        error = self.tools if "toolConfig" in request else self.plain
+        if error:
+            raise error
+        return {"output": {"message": {"role": "assistant", "content": [{"text": "Hi"}]}}, "stopReason": "max_tokens"}
+
+
+def aws_error(code, message):
+    from botocore.exceptions import ClientError
+    return ClientError({"Error": {"Code": code, "Message": message}}, "Converse")
+
+
+DENIED = ("AccessDeniedException", "You don't have access to the model with the specified model ID.")
+NO_TOOLS = ("ValidationException", "This model doesn't support tool use.")
+
+
+@pytest.fixture
+def bedrock(monkeypatch):
+    """Puts a `Bedrock` in place of the real client and returns it; no call leaves the machine."""
+    def use(**errors):
+        fake = Bedrock(**{kind: aws_error(*error) for kind, error in errors.items()})
+        real = boto3.client
+        monkeypatch.setattr(setup_api.boto3, "client",
+                            lambda service, **kw: fake if service == "bedrock-runtime" else real(service, **kw))
+        return fake
+    return use
+
+
+def test_a_model_is_asked_twice_and_the_second_request_carries_a_tool(bedrock):
+    fake = bedrock()
+    SetupApi._require_model("us-east-2", "openai.gpt-oss-120b-1:0")
+    plain, with_tool = fake.requests                               # exactly two calls
+    assert "toolConfig" not in plain and plain["inferenceConfig"] == {"maxTokens": 1}
+    assert plain["modelId"] == with_tool["modelId"] == "openai.gpt-oss-120b-1:0"
+    tools = with_tool["toolConfig"]["tools"]
+    assert len(tools) == 1 and tools[0]["toolSpec"]["name"] and tools[0]["toolSpec"]["inputSchema"]["json"]["type"] == "object"
+    assert "toolChoice" not in with_tool["toolConfig"]             # the model need not call it
+    assert with_tool["inferenceConfig"] == {"maxTokens": 1} and with_tool["messages"] == plain["messages"]
+
+
+def test_a_model_bedrock_wont_run_is_refused_with_how_to_enable_it(bedrock):
+    fake = bedrock(plain=DENIED)
+    with pytest.raises(RuntimeError) as refused:
+        SetupApi._require_model("us-east-2", "us.anthropic.claude-opus-5-5")
+    assert str(refused.value) == ("Bedrock wouldn't run us.anthropic.claude-opus-5-5 in us-east-2: AccessDeniedException: "
+                                  "You don't have access to the model with the specified model ID. "
+                                  "Enable access to it in the Bedrock console, or choose another model.")
+    assert len(fake.requests) == 1                                 # the call with a tool is not made
+
+
+def test_a_model_that_takes_no_tool_definitions_is_refused_without_advice_about_access(bedrock):
+    fake = bedrock(tools=NO_TOOLS)
+    with pytest.raises(RuntimeError) as refused:
+        SetupApi._require_model("us-east-2", "acme.text-only-v1:0")
+    message = str(refused.value)
+    assert message.startswith("acme.text-only-v1:0 can't be used by agents: it doesn't accept tool definitions")
+    assert "This model doesn't support tool use." in message and message.endswith("Choose another model.")
+    assert "Enable access" not in message and "console" not in message
+    assert len(fake.requests) == 2
+
+
+@pytest.mark.parametrize("error", [("ThrottlingException", "Too many requests, slow down."),
+                                   ("AccessDeniedException", "Not allowed to call the model with tools."),
+                                   ("ModelTimeoutException", "The model took too long.")])
+def test_another_failure_of_the_call_with_a_tool_does_not_say_the_model_lacks_tools(bedrock, error):
+    bedrock(tools=error)
+    with pytest.raises(RuntimeError) as refused:
+        SetupApi._require_model("us-east-2", "us.anthropic.claude-opus-5-5")
+    message = str(refused.value)
+    assert message.startswith(f"Bedrock wouldn't run us.anthropic.claude-opus-5-5 in us-east-2: {error[0]}: {error[1]}")
+    assert "Enable access" in message and "tool definitions" not in message
+
+
+def test_what_is_not_a_model_id_is_refused_without_a_call(bedrock):
+    fake = bedrock()
+    for typed in ("", "no", "a model id", "us.anthropic.claude; rm -rf", "x" * 201):
+        with pytest.raises(ValueError, match="That isn't a Bedrock model id."):
+            SetupApi._require_model("us-east-2", typed)
+    assert fake.requests == []
+
+
+def test_the_wizards_bedrock_row_says_which_of_the_two_checks_failed(api, bedrock, monkeypatch):
+    monkeypatch.setattr(setup_api, "tool_path", lambda: "")        # no AWS CLI or Docker here: those rows just fail
+    row = lambda model_id="": next(c for c in api.setup_check_requirements(model_id) if c["key"] == "bedrock")  # noqa: E731
+
+    fake = bedrock()
+    assert row(" openai.gpt-oss-120b-1:0 ") == {"key": "bedrock", "label": "Bedrock model access", "ok": True, "blocking": False,
+                                                 "detail": "openai.gpt-oss-120b-1:0", "fix": ""}
+    assert ["toolConfig" in r for r in fake.requests] == [False, True]
+    assert row()["detail"] == "us.anthropic.claude-sonnet-5"       # nothing chosen: the region's default model
+
+    bedrock(plain=DENIED)
+    denied = row("us.anthropic.claude-opus-5-5")
+    assert denied["ok"] is False and denied["blocking"] is False
+    assert denied["detail"] == "AccessDeniedException: You don't have access to the model with the specified model ID."
+    assert denied["fix"] == ("In the AWS console, open Bedrock in us-west-2 and enable access to the model "
+                             "(us.anthropic.claude-opus-5-5), or choose a different model below. Agents can't run without it, "
+                             "but you can deploy first.")
+
+    bedrock(tools=NO_TOOLS)
+    refused = row("acme.text-only-v1:0")
+    assert refused["ok"] is False and refused["blocking"] is False and refused["label"] == "Bedrock model access"
+    assert "acme.text-only-v1:0 doesn't accept tool definitions" in refused["detail"]
+    assert "This model doesn't support tool use." in refused["detail"]
+    assert "Choose a different model below." in refused["fix"] and "console" not in refused["fix"] + refused["detail"]
+
+    bedrock(tools=("ThrottlingException", "Too many requests, slow down."))
+    throttled = row("us.anthropic.claude-opus-5-5")
+    assert throttled["detail"].startswith("ThrottlingException") and "enable access" in throttled["fix"]
+
+
+def test_the_wizard_keeps_the_saved_model_when_the_new_one_takes_no_tools(api, bedrock, monkeypatch):
+    saved = []
+    monkeypatch.setattr(SetupApi, "_saved_model", lambda self: "us.anthropic.claude-sonnet-5")
+    monkeypatch.setattr(setup_api.store, "set_default_model", saved.append)
+    arn = "arn:aws:bedrock-agentcore:us-east-2:123456789012:runtime/cloudagent-y"
+    api._save_config(model_id="us.anthropic.claude-sonnet-5")
+
+    bedrock(tools=NO_TOOLS)
+    with pytest.raises(RuntimeError, match="doesn't accept tool definitions"):
+        api.setup_adopt(arn, "acme.text-only-v1:0")
+    assert saved == [] and api._config()["model_id"] == "us.anthropic.claude-sonnet-5"
+
+    bedrock()
+    api.setup_adopt(arn, "openai.gpt-oss-120b-1:0")
+    assert saved == ["openai.gpt-oss-120b-1:0"] and api._config()["model_id"] == "openai.gpt-oss-120b-1:0"

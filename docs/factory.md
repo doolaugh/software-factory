@@ -284,12 +284,36 @@ review with a "review the diff" chip. Open it and:
 The default model is saved in the factory's settings record in DynamoDB
 (`model_id`), and every run reads it as it starts, so changing it under
 **Default model** in the app's Settings applies from the next run without a
-redeploy. The app makes a one-token call to the model first and refuses one
-Bedrock won't run. A project's own model (Configuration tab) still wins over
+redeploy. The app checks the model first, with two one-token calls, and
+saves nothing if either fails. The first is a plain call: a model Bedrock
+won't run for the account is refused, with the advice to enable access to it
+in the Bedrock console. The second sends the same request with one tool
+definition: a model Bedrock runs but that turns this down as invalid is
+refused because it doesn't accept tool definitions, which agents work
+through, and the only fix is another model. The setup wizard makes the same
+two calls for its **Bedrock model access** row and before it saves a changed
+model. A project's own model (Configuration tab) still wins over
 the default. Deploying from setup saves the model chosen there as the
 default; a runtime with no saved default, such as one deployed before this
 existed, uses the `BEDROCK_MODEL_ID` it was deployed with, and its model can
 only be changed by updating the deployment.
+
+The model pickers (setup's, **Default model** in Settings, a project's
+**Model** in its Configuration tab, and the chat's) group what they list by
+provider, in the order the list arrives:
+
+- The Claude models come first. Setup shows them in a group for each family
+  (Claude Opus, Claude Sonnet and so on), with a note on what the family is
+  good at; the other pickers show them as a plain list.
+- Models from OpenAI, when the list has any, follow in one **OpenAI GPT**
+  group.
+- **Other model id…**, where a picker has it, is last. It takes any Bedrock
+  model id or inference profile your account can call, whoever makes the
+  model.
+
+A saved model that is in the list is shown selected in its group; one that
+is not is shown in the **Other model id…** box (Settings has no such box, and
+lists it by its id above the others).
 
 ### More than one GitHub account
 
@@ -468,6 +492,15 @@ keep, change or remove them before filing. Nothing is filed until you press
 instead. If the model can't be reached the form opens with your words as the
 description, and **Write it myself** opens the same form without a draft. The Assistant chat can file issues the same way, and always asks
 before it does.
+Drafting works on whichever model the Assistant uses (see "Asking about the
+code"), an OpenAI GPT model that Bedrock serves included, and the draft you
+get has the same parts. The app asks the model to answer in a fixed form (a
+forced tool call). A model that refuses that, of any provider, is asked a
+second time in plain words to answer in that form, and for the rest of the
+app session only that way; the first draft on such a model takes one more
+request, and nothing else differs. If the second request fails as well, the
+form opens with your words as the description, as it does when the model
+can't be reached.
 Under its description the form has a **Depends on** field, on a tracker whose
 dependency links the factory can set (GitHub, Jira, Linear). Type a number or
 part of a title to choose the issues the new one waits for, among the
@@ -484,9 +517,11 @@ The **Assistant** tab in a project is a chat with a Bedrock model in your own
 AWS account. The model defaults to the one the agents use; change it in the
 **Model** dropdown at the top of the chat. It lists the same models as a
 project's Configuration tab: every Claude model from 4.5 on that your account
-can call in the factory's region, newest first within each family. The choice
-is saved as `assistant_model_id` in `~/.cloudagent/config.json` and applies
-from the next message.
+can call in the factory's region, newest first within each family. They are
+grouped the same way too (see [The model agents use](#the-model-agents-use)):
+the Claude models, then any OpenAI models in an **OpenAI GPT** group, then
+**Other model id…**. The choice is saved as `assistant_model_id` in
+`~/.cloudagent/config.json` and applies from the next message.
 
 - **Default model** follows the agents' model again (it clears
   `assistant_model_id`).
@@ -497,6 +532,24 @@ from the next message.
   the model in use and **Other model id…**, so an id can be typed.
 
 The chat in an item's drawer uses the same model and has no picker of its own.
+
+The chat and the issue drafts are not tied to Claude. They also work on an
+OpenAI GPT model that Bedrock serves, such as `us.openai.gpt-6.2-sol`: type
+its id under **Other model id…**. The tools, the approvals, Stop, screenshots
+and the issue drafts work the same way. What differs:
+
+- **Prompt caching.** The chat marks its requests so that Bedrock can read
+  the unchanged part from its cache. A model that refuses those marks (the GPT
+  model above does) is asked again without them, before anything is shown,
+  and is not sent them again until the app restarts. You may notice a slightly
+  slower first answer; no error reaches the chat. Whether such a model's
+  input is cached is then up to Bedrock and the model.
+- **Reasoning.** Some models send their reasoning along with the answer. The
+  chat shows and keeps what the model says and does, not its reasoning.
+- **Screenshots** are sent to any model. One that takes no images refuses the
+  message; the chat says so and leaves the screenshots out of the
+  conversation so that your next message goes through.
+- **Drafting issues** is described under "Describing work in your own words".
 
 Code is changed in one place only: by an agent in a cloud sandbox, where the
 project's checks and the reviewer agent run before anything is published. The

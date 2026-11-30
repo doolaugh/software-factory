@@ -442,13 +442,16 @@ tool call ends the turn.
   issue can be followed directly by the next prompt, two user messages in a row, which Bedrock
   accepts. Newer Claude models sign each thinking block against everything before it, and refuse a
   request that replays one after earlier content changed. So whenever the history is cut, the
-  thinking blocks left in it are removed too (`ThinkingSafeWindow`).
+  thinking blocks left in it are removed too (`ThinkingSafeWindow`). A conversation with no
+  thinking blocks in it, which is every conversation with a GPT model as the agents ask it, is
+  left exactly as the library's own window leaves it.
 - **Prompt caching.** On for every agent, the planner and the reviewer:
   `cache_config=CacheConfig(strategy="auto")` in `bedrock_model` (`agent/coding_agent.py`). The
   library marks the end of the system prompt and the end of the conversation so far, and Bedrock
   reads everything up to a mark from its cache when an earlier call sent the same thing. The tool
   definitions come before the system prompt in a request, so they are inside the first mark and
-  get none of their own. A model that takes no cache points is sent none. A trim changes the
+  get none of their own. A model that takes no cache points is sent none: for an OpenAI GPT model
+  the library places none, because Bedrock caches those by itself (below). A trim changes the
   conversation, so the call after one writes the conversation to the cache again.
 - **Library version.** `strands-agents` is pinned (`requirements.txt`, `pyproject.toml`) to the
   version in the sandbox image, because trimming and caching depend on it. A task's setup installs
@@ -457,6 +460,8 @@ tool call ends the turn.
   redeploy together.
 - **Output limit.** A model the agent library has no data on gets `max_tokens = 32000`. Without it
   Bedrock applies a small default, and a response cut off mid tool call fails the turn.
+- **The request depends on the model's provider.** Claude's own request fields are sent to Claude
+  and to nothing that names another provider. See "One request per provider" below.
 
 - **A live stream, so silence means a dead connection.** See below.
 
@@ -473,7 +478,10 @@ What wraps every turn (`Run._ask`):
   every budget like any other. The two cache counts are also kept apart (`cache_read_tokens`,
   `cache_write_tokens`) on the item's `tokens`, in `live.json` and in the month's usage record, to
   show what caching saves. They are a part of `input_tokens`, never an addition to it: a total is
-  `input_tokens + output_tokens` (`total_tokens`). Passing the per-attempt budget (`max_tokens`,
+  `input_tokens + output_tokens` (`total_tokens`). Bedrock reports a GPT model's cached tokens
+  the same way, and a report with no cache fields adds none. A report that instead holds the
+  cached tokens inside `inputTokens` shows it by `totalTokens` being input plus output alone, and
+  its input is taken as it is. Passing the per-attempt budget (`max_tokens`,
   4,000,000) ends the turn and fails the run. Before that point a coding run winds down (below).
 - A response cut off for length doesn't fail the attempt: the agent is told why and asked to take
   smaller steps, up to three times.
@@ -503,14 +511,16 @@ With both, the same request never went quiet for more than 6 seconds, so the 120
 and means what it should. Thinking is billed in full whether or not it is shown, so this adds no cost
 on a model that already thinks.
 
-Not every model takes these fields. Bedrock refuses them with a validation error before the model
-produces anything, so the agent steps down and tries again (`stream`, `invoke`):
+Not every model takes these fields. They are Claude's, so a model whose id names another provider
+is never sent them: it starts at level 2 (`takes_claude_fields`, next section). Anything else starts
+at level 0. A model that doesn't take a level is refused by Bedrock with a validation error before
+it produces anything, so the agent steps down and tries again (`stream`, `invoke`):
 
 | Level | Asked for | Read timeout | Who |
 | --- | --- | --- | --- |
-| 0 | Thinking summaries and tool input as written | 120 s | Claude 4.6 and later |
+| 0 | Thinking summaries and tool input as written | 120 s | Claude 4.6 and later. Also where an id that names no provider starts (an application inference profile ARN) |
 | 1 | Tool input as written | 120 s | Claude 4.5, which doesn't think unless asked to |
-| 2 | Nothing | 900 s | Anything else: a long response is silent, so it has to be waited for |
+| 2 | Nothing | 900 s | A model of any other provider (OpenAI GPT, ...), from its first call. Anything that refused 0 and 1. A long response is silent, so it has to be waited for |
 
 Details that matter:
 
@@ -525,6 +535,78 @@ Details that matter:
 - The coding agent, the planner, the reviewer and interactive sessions all go through this.
 - The coding prompt also asks for a long new file to be written in parts. That is about the output
   limit (a response cut off for length), not about the timeout.
+
+### One request per provider
+
+Every sandbox agent's model is built by `bedrock_model` (`agent/coding_agent.py`): the coding agent
+and the planner through `build_agent`, the reviewer in `agent/review.py`, interactive sessions in
+`agent/main.py`. What it sends depends on the provider the model id names, which `provider_of`
+reads from the id:
+
+- a bare id is `<provider>.<model>`: `anthropic.claude-…`, `openai.gpt-…`;
+- an inference profile id has where it routes in front: `us.`, `eu.`, `apac.`, `global.` (and
+  `us-gov.`, `jp.`, `au.`, `ca.`);
+- the ARN of a foundation model or an inference profile ends in one of those;
+- any other name says nothing about the model behind it (an application inference profile ARN, a
+  provisioned or imported model), and `provider_of` returns `None`.
+
+`takes_claude_fields` is the one decision made from it: Claude's request fields go to a model whose
+provider is `anthropic` **or cannot be told**. So every deployment that worked before providers were
+told apart sends exactly what it sent, and a model hidden behind an opaque ARN is still found out by
+the step-down. Only an id that names another provider changes anything.
+
+| | Claude (`anthropic`), and an id naming no provider | Another provider (`openai`, ...) |
+| --- | --- | --- |
+| Request fields | `LIVE_STREAM_FIELDS`, level 0, stepping down on a refusal | None: no `additionalModelRequestFields` at all, whatever `level` is passed |
+| Thinking | Adaptive, summarized into the stream; blocks are dropped when the history is cut | Not asked for: no reasoning option is sent. The GPT models measured return no thinking blocks; any that came back would be dropped on a trim the same way |
+| Read timeout | 120 s (900 s once stepped down to level 2) | 900 s from the first call |
+| Prompt caching | `CacheConfig(strategy="auto")`: cache points after the system prompt and the conversation | The same configuration, for which the library places no point on a GPT model. Bedrock caches those by itself |
+| A refused cache point | Goes to the caller: Claude takes them | The model is rebuilt without `cache_config` and the call retried |
+| Output limit | The library's figure, else 32,000 | The same rule |
+
+**A refused cache point.** `strands-agents` 1.67.0 resolves `"auto"` per model
+(`BedrockModel._cache_strategy`): cache points for Claude and the Nova models it lists, none for an
+`openai.` id (it records that Converse caches GPT implicitly), none for an id it does not know
+unless the id says Claude. So today no GPT model is sent a cache point. Should a library or a model
+change that, `_ask_for_less` handles the refusal as it handles a refused stream field: for a model
+whose id names another provider than Anthropic, an error about cache points puts the conversation
+back, rebuilds the model with no `cache_config`, and the call is made again. Bedrock's refusal is
+not a validation error but `AccessDeniedException: You invoked an unsupported model or your request
+did not allow prompt caching`; a validation error that names the cache point is treated the same.
+The step lasts for the run, and a model with no `cache_config` left has nothing more to give up.
+
+**What real calls showed.** November 2026, `us-east-1`, with the sandbox's own role, against
+`us.openai.gpt-6.2-sol` and `global.openai.gpt-5.4`:
+
+- *A tool-using turn* through `build_agent` and `stream`, on each model: the tool was called, its
+  result read and the answer given, in two model calls. Neither request held
+  `additionalModelRequestFields` or a cache point; the read timeout was 900 s. The tool call's
+  input arrived in several deltas and the answers held no reasoning block.
+- *Claude's fields, sent on purpose.* `gpt-6.2-sol` refuses them: `ValidationException: … Unknown
+  parameter: 'anthropic_beta'`, which the step-down recognises. `gpt-5.4` accepts and ignores them,
+  so before providers were told apart it would have stayed at level 0, on the 120-second timeout.
+- *Silence.* Asked for one 250-line file in a single tool call, `gpt-6.2-sol` sent nothing for
+  13.9 s and then the whole response within 1.4 s; `gpt-5.4` nothing for 19.3 s, then all of it
+  within a second. A GPT model's response arrives when it is finished, so its silence grows with
+  the response and the patient timeout is the right one.
+- *Cache points, sent on purpose.* `gpt-6.2-sol` accepts one and caches no differently for it.
+  `gpt-5.4` (also as `us.openai.gpt-5.4`) refuses the request with the `AccessDeniedException`
+  above. Forced onto `gpt-5.4` through `stream`, the refusal was stepped down from and the turn
+  completed, with the prompt in the conversation once.
+- *Caching without points.* A 5,240-token prompt sent three times: `gpt-6.2-sol` wrote 5,238
+  tokens to the cache and read them back on both later calls; `gpt-5.4` read 4,958 on the third.
+  Cached tokens are reported outside `inputTokens` and inside `totalTokens`, as for Claude, so
+  `count_usage` needed no change. The streamed reports of the short turns had no cache fields.
+- *Output limit.* Both accept `maxTokens` of 32,000 and of 128,000.
+- *Reasoning.* Not sent by the agents. The option is not the same on the two models:
+  `gpt-6.2-sol` takes `reasoning: {effort}` and refuses `reasoning_effort`; `gpt-5.4` takes
+  `reasoning_effort`, and given `reasoning: {effort}` returns a `reasoningContent` block holding
+  only `redactedContent`. Turning it on is a decision for whoever needs it, per model.
+- A bare `openai.gpt-…` id is refused by Bedrock for on-demand use: a GPT model is named by an
+  inference profile.
+
+Not run: a whole factory run, the planner or the reviewer on a GPT model; a conversation long
+enough to be trimmed; an `eu.` or `apac.` profile; an agent turn on any other provider's model.
 
 ### Running low on budget: winding down
 
@@ -1089,6 +1171,25 @@ Things in it that aren't obvious:
   closed too). `close_issue` is refused while an agent is working on the item, and when the number
   it was given is a pull request's: GitHub numbers those with its issues and reads one as an issue
   (`Issue.pull_request`), and closing it would leave the real issue open and its item on the board.
+- **The Assistant's model.** Every call is Bedrock's Converse API, so the model can be any that
+  Bedrock serves with tool use: a Claude model, or one of another provider such as an OpenAI GPT
+  model (`us.openai.gpt-6.2-sol`). No request depends on the provider; what a model refuses is
+  found out by asking, here and under prompt caching below. The chat's stream reader
+  (`_assistant_converse`) keeps text and tool calls and passes over everything else a model
+  streams, such as its reasoning (`reasoningContent`): that is neither shown nor sent back, and
+  the message is what it would be without it. A tool call's input is JSON text that may arrive
+  whole, in fragments, or empty for a call without arguments. The drafting calls
+  (`_assistant_complete`, behind `assistant_draft_issue` and `assistant_draft_issues`) are not
+  streamed and force the model to answer with one tool (`toolChoice`). Some models refuse that,
+  each provider in its own words, so the words are not read: a forced request that Bedrock turns
+  down with a `ValidationException` is asked once more with the choice left to the model and a
+  line added to the system prompt ("Answer only by calling the … tool"). If that request is taken,
+  the model is not forced again for the rest of the app session (`_assistant_unforced`); if it is
+  refused too, its error is the one the person sees, so a request that is invalid for another
+  reason is sent twice. A model that takes the forced choice is sent one request, as before.
+  Screenshots go to every model as image blocks; when Bedrock calls a request with screenshots
+  invalid, the chat says that not every model takes images and leaves them out of the
+  conversation.
 - **The Assistant's prompt caching.** One question is often many model calls (each file read or
   search is another call over the same, longer conversation), so the chat marks its requests for
   Bedrock's prompt cache with `cachePoint` blocks (`_assistant_converse`). There are three, of the
@@ -1101,18 +1202,42 @@ Things in it that aren't obvious:
   points would pile up. Two things rewrite earlier messages, and the conversation is then written
   to the cache again from that point on: dropping the oldest turns past `MAX_HISTORY_CHARS`
   (`Chat.trim`), and a new screenshot once the conversation holds more than `MAX_HISTORY_IMAGES`,
-  when the oldest becomes a line of text (`Chat.outgoing`). A model that takes no cache points
-  still answers: a request Bedrock turns down as invalid or not allowed is sent once more without
-  them, and if that one is taken the model gets none for the rest of the app session
-  (`_assistant_uncached`). The error's wording is not read, since it differs between models, so
-  a request that is invalid for another reason is also sent twice before its error reaches the
-  chat. The short drafting calls (`_assistant_complete`) are not cached.
+  when the oldest becomes a line of text (`Chat.outgoing`). A model that takes no cache points,
+  of any provider, still answers: a request Bedrock turns down as invalid or not allowed is sent
+  once more without them, before any of the answer has arrived, and if that one is taken the model
+  gets none for the rest of the app session (`_assistant_uncached`). Stop works during the second
+  request as during the first. The error's wording is not read, since it differs between models,
+  so a request that is invalid for another reason is also sent twice before its error reaches the
+  chat. `us.openai.gpt-6.2-sol` is such a model (measured: "This model doesn't support the
+  cachePoint field"): the first call of an app session is asked twice, and from then on its
+  requests carry no cache point. Bedrock still caches for it without being asked and reports what
+  it read and wrote, which the token count below adds up. The short drafting calls
+  (`_assistant_complete`) are not cached.
 - **The Assistant's token count.** Each stream's `metadata.usage` is added to the chat's `usage`
   (`Chat.count`), with the fields the factory's counts have: `input_tokens` is all input,
   `cache_read_tokens` and `cache_write_tokens` are the part of it read from and written to the
-  cache, and `output_tokens`. It is saved with the conversation, starts again with a new chat, and
+  cache, and `output_tokens`. Bedrock reports the cached tokens apart from `inputTokens`, and they
+  are added to it. A report without the cache fields (a model that caches nothing) is input and
+  output alone, and one whose `totalTokens` is input plus output alone has the cached tokens inside
+  `inputTokens` already, so they are not added again (the rule of `count_usage` in
+  `agent/events.py`). It is saved with the conversation, starts again with a new chat, and
   is returned by `assistant_open`, `assistant_poll` and `assistant_send`. The app does not show it
   yet. A call the person stops is not counted: Bedrock reports usage at the end of a stream.
+- **The check on a model for the agents** (`model_problem` in `setup_api.py`) is two Converse calls
+  of one output token each. The first is a plain "hi": if it fails, Bedrock won't run the model for this account (no access, a
+  wrong id, a retired model), and the message says to enable access in the Bedrock console or
+  choose another model. The second is the same request plus a `toolConfig` with one small tool
+  and no tool choice. The model doesn't have to call it; Bedrock only has to take the request. A
+  `ValidationException` here means the model takes no tool definitions, since the tool is the
+  only difference from the request that just passed, and an agent works through tools, so the
+  message says to choose another model and nothing about the console. Any other failure of the
+  second call (throttling, a timeout, access) is reported like a failure of the first: it
+  doesn't show that the model lacks tool support. Two places use it. `_require_model` raises
+  before a model is saved as the default (Settings' **Default model**, and the wizard when the
+  model is changed on a deployment that reads it live), so the model in use stays. The wizard's
+  **Bedrock model access** row (`setup_check_requirements`) shows which check failed and never
+  blocks a deploy. The chat's own model (`assistant_set_model`) and a project's `model_id` are
+  not checked.
 - **The Claude Code connector** (`mcp_server.py`) has its own part below.
 - **Notifications** (`notifier.py`). `osascript display notification` is attributed to Script
   Editor, so the app builds a tiny helper app of its own in `~/.cloudagent/notifier/` and posts

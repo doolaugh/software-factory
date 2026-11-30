@@ -81,6 +81,7 @@ def local_state(tmp_path, monkeypatch):
     monkeypatch.setattr(assistant_api.secrets, "github_token", lambda project=None: "")
     monkeypatch.setattr(AssistantApi, "_assistant_chats", {})
     monkeypatch.setattr(AssistantApi, "_assistant_uncached", set())
+    monkeypatch.setattr(AssistantApi, "_assistant_unforced", set())
 
 
 def finish(api, timeout=20):
@@ -1536,3 +1537,414 @@ def test_the_chat_keeps_count_of_its_tokens_and_what_the_cache_did(origin, monke
     assert api.assistant_poll("demo")["usage"] == {"input_tokens": 1968, "output_tokens": 25, "cache_read_tokens": 1800, "cache_write_tokens": 60}
     api.assistant_reset("demo")
     assert api.assistant_open("demo")["usage"] == {"input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0}
+
+
+# ---- a model of another provider (an OpenAI GPT model served by Bedrock) --------
+#
+# The streams, the refusals' wording and the usage reports below are what Bedrock sent for
+# us.openai.gpt-6.2-sol and openai.gpt-oss-120b-1:0 (measured in us-east-1), shortened.
+
+GPT = "us.openai.gpt-6.2-sol"
+CLAUDE = "us.anthropic.claude-sonnet-5"
+NO_CACHE_POINTS = "This model doesn't support the cachePoint field. Remove cachePoint and try again."
+NO_IMAGES = "This model doesn't support the image content block that you provided. Update the content block and try again."
+CHAT_SYSTEM = assistant_api.SYSTEM + "\n\nProject: demo\nLocal checkout: nothing checked out yet"
+
+
+def refusal(message, code="ValidationException", operation="ConverseStream"):
+    return ClientError({"Error": {"Code": code, "Message": message}}, operation)
+
+
+def text_block(text, index=0):
+    """A text block as it is streamed: a few words at a time, then the block's end. Text has no start event."""
+    pieces = [word if n == 0 else " " + word for n, word in enumerate(text.split(" "))]
+    return [*({"contentBlockDelta": {"delta": {"text": piece}, "contentBlockIndex": index}} for piece in pieces),
+            {"contentBlockStop": {"contentBlockIndex": index}}]
+
+
+def tool_block(tool_id, name, *fragments, index=1):
+    """A tool call as it is streamed: its start, its input as JSON text in as many pieces as given, its end."""
+    return [{"contentBlockStart": {"start": {"toolUse": {"toolUseId": tool_id, "name": name}}, "contentBlockIndex": index}},
+            *({"contentBlockDelta": {"delta": {"toolUse": {"input": fragment}}, "contentBlockIndex": index}} for fragment in fragments),
+            {"contentBlockStop": {"contentBlockIndex": index}}]
+
+
+def reasoning_block(text, index, start=None):
+    """A reasoning block. Bedrock streams it without a start event; `start` adds one, for a model that sends it."""
+    return [*([{"contentBlockStart": {"start": start, "contentBlockIndex": index}}] if start is not None else []),
+            *({"contentBlockDelta": {"delta": {"reasoningContent": {"text": piece}}, "contentBlockIndex": index}} for piece in text.split(". ")),
+            {"contentBlockDelta": {"delta": {"reasoningContent": {"signature": "c2lnbmVk"}}, "contentBlockIndex": index}},
+            {"contentBlockStop": {"contentBlockIndex": index}}]
+
+
+def stream_end(reason, usage=None):
+    return [{"messageStop": {"stopReason": reason}},
+            {"metadata": {"usage": usage or {"inputTokens": 240, "outputTokens": 74, "totalTokens": 314}, "metrics": {"latencyMs": 631}}}]
+
+
+class StreamedBedrock:
+    """A model behind the real request that streams exactly the events it is given, one list for each call, and
+    keeps every request as it was sent. `refuses` reads a request and says what is wrong with it, if anything."""
+
+    def __init__(self, streams, refuses=None):
+        self.streams, self.refuses, self.requests, self.clients = list(streams), refuses, [], []
+
+    def client(self, *args, **kwargs):
+        self.clients.append((args, kwargs))
+        return self
+
+    def converse_stream(self, **kwargs):
+        self.requests.append(copy.deepcopy(kwargs))
+        problem = self.refuses(kwargs) if self.refuses else None
+        if problem:
+            raise refusal(problem)
+        return {"stream": iter([{"messageStart": {"role": "assistant"}}, *self.streams.pop(0)])}
+
+
+def no_cache_points(request):
+    return NO_CACHE_POINTS if cache_points(request) else None
+
+
+def converse(model_id, messages, system=CHAT_SYSTEM):
+    """One call of the real _assistant_converse: the message, the stop reason, the text as it arrived, the tool
+    calls as they were announced, and the usage that was reported."""
+    pieces, announced, usage = [], [], []
+    message, reason = RealStreamApi("", [])._assistant_converse(
+        model_id, system, messages, pieces.append, lambda: False, on_tool=lambda tool_id, name: announced.append((tool_id, name)),
+        on_usage=usage.append)
+    return message, reason, pieces, announced, usage
+
+
+def test_a_gpt_model_streams_text_calls_a_tool_and_answers_from_its_result(monkeypatch):
+    first_usage = {"inputTokens": 2, "outputTokens": 35, "totalTokens": 2498, "cacheReadInputTokens": 0, "cacheWriteInputTokens": 2461}
+    bedrock = StreamedBedrock([
+        [*text_block("I’ll read the file."), *tool_block("call_8c2a7bd8", "read_file", '{"path": "src/game.js"}'), *stream_end("tool_use", first_usage)],
+        [*text_block("It drops by `ROWS`."), *stream_end("end_turn")]], refuses=no_cache_points)
+    monkeypatch.setattr(assistant_api.boto3, "client", bedrock.client)
+    asked = [{"role": "user", "content": [{"text": "how does tetris drop pieces?"}]}]
+
+    message, reason, pieces, announced, usage = converse(GPT, asked)
+    assert pieces == ["I’ll", " read", " the", " file."]                       # shown as it arrives
+    assert message == {"role": "assistant", "content": [
+        {"text": "I’ll read the file."}, {"toolUse": {"toolUseId": "call_8c2a7bd8", "name": "read_file", "input": {"path": "src/game.js"}}}]}
+    assert reason == "tool_use" and announced == [("call_8c2a7bd8", "read_file")] and usage == [first_usage]
+
+    # The next turn sends the call back with its result, and the model answers from it.
+    result = {"toolResult": {"toolUseId": "call_8c2a7bd8", "status": "success", "content": [{"text": "function drop() { return ROWS; }"}]}}
+    conversation = [*asked, message, {"role": "user", "content": [result]}]
+    answer, reason, pieces, announced, _ = converse(GPT, conversation)
+    assert answer == {"role": "assistant", "content": [{"text": "It drops by `ROWS`."}]} and reason == "end_turn" and announced == []
+    assert "".join(pieces) == "It drops by `ROWS`."
+    # It refused the cache points once, before anything was shown, and was not sent them again.
+    assert [bool(cache_points(r)) for r in bedrock.requests] == [True, False, False]
+    assert bedrock.requests[-1] == {"modelId": GPT, "system": [{"text": assistant_api.SYSTEM}, {"text": CHAT_SYSTEM[len(assistant_api.SYSTEM):]}],
+                                    "messages": conversation, "toolConfig": {"tools": assistant_api.TOOLS},
+                                    "inferenceConfig": {"maxTokens": assistant_api.MAX_OUTPUT_TOKENS}}
+    assert AssistantApi._assistant_uncached == {GPT}
+
+
+def test_a_gpt_model_that_refuses_cache_points_is_asked_again_before_any_output_and_remembered(origin, monkeypatch):
+    usage = iter([{"inputTokens": 2, "outputTokens": 35, "totalTokens": 2498, "cacheReadInputTokens": 0, "cacheWriteInputTokens": 2461},
+                  {"inputTokens": 61, "outputTokens": 4, "totalTokens": 2535, "cacheReadInputTokens": 2470, "cacheWriteInputTokens": 0},
+                  {"inputTokens": 30, "outputTokens": 3, "totalTokens": 33}])
+    bedrock = StreamedBedrock([[*text_block("Looking."), *tool_block("call_1", "factory_items", "{}"), *stream_end("tool_use", next(usage))],
+                               [*text_block("One item."), *stream_end("end_turn", next(usage))]], refuses=no_cache_points)
+    monkeypatch.setattr(assistant_api.boto3, "client", bedrock.client)
+    api = RealStreamApi(origin, [])
+    api.settings["model_id"] = GPT
+    api.assistant_send("demo", "what is on the board?")
+    events = finish(api)
+    # No error reached the chat, and nothing was shown twice: the refusal came before any of the answer.
+    assert [(e["type"], e.get("text") or e.get("name")) for e in events] == [
+        ("user", "what is on the board?"), ("text", "Looking."), ("tool", "factory_items"), ("text", "One item.")]
+    assert [bool(cache_points(r)) for r in bedrock.requests] == [True, False, False]
+    refused, retried = bedrock.requests[:2]
+    assert retried["messages"] == [{"role": "user", "content": [{"text": "what is on the board?"}]}]
+    assert retried["toolConfig"] == {"tools": assistant_api.TOOLS} and refused["toolConfig"]["tools"][:-1] == assistant_api.TOOLS
+    assert [b["text"] for b in retried["system"]] == [b["text"] for b in refused["system"] if "text" in b]       # told the same
+    assert AssistantApi._assistant_uncached == {GPT}
+    # The model caches on its own account and says so: what it read and wrote is input, counted once.
+    assert api.assistant_poll("demo")["usage"] == {"input_tokens": 2 + 2461 + 61 + 2470, "output_tokens": 39,
+                                                   "cache_read_tokens": 2470, "cache_write_tokens": 2461}
+
+    # Later calls send it no cache point: one request for one answer.
+    bedrock.streams = [[*text_block("Still one."), *stream_end("end_turn", next(usage))]]
+    api.assistant_send("demo", "and now?")
+    assert finish(api)[-1]["text"] == "Still one."
+    assert len(bedrock.requests) == 4 and not cache_points(bedrock.requests[-1])
+    assert api.assistant_poll("demo")["usage"]["input_tokens"] == 2 + 2461 + 61 + 2470 + 30
+
+
+class QuietAfterRefusal:
+    """A model that refuses cache points and then goes quiet on the request without them: either before it
+    answers at all (`quiet="before"`) or after announcing a tool call, as SlowBedrock does."""
+
+    def __init__(self, release, quiet):
+        self.release, self.quiet, self.requests = release, quiet, []
+
+    def converse_stream(self, **kwargs):
+        self.requests.append(copy.deepcopy(kwargs))
+        if cache_points(kwargs):
+            raise refusal(NO_CACHE_POINTS)
+        if self.quiet == "before":
+            self.release.wait(30)
+            return {"stream": iter([{"messageStart": {"role": "assistant"}}, *text_block("Too late."), *stream_end("end_turn")])}
+        return SlowBedrock(self.release).converse_stream(**kwargs)
+
+
+@pytest.mark.parametrize("quiet", ["before", "during"])
+def test_stop_works_while_a_request_is_asked_again_without_cache_points(origin, monkeypatch, quiet):
+    release = threading.Event()
+    bedrock = QuietAfterRefusal(release, quiet)
+    monkeypatch.setattr(assistant_api.boto3, "client", lambda *a, **k: bedrock)
+    api = RealStreamApi(origin, [])
+    api.settings["model_id"] = GPT
+    try:
+        api.assistant_send("demo", "rewrite everything")
+        chat = api._assistant_chat("demo")
+        deadline = time.time() + 5
+        while time.time() < deadline and (len(bedrock.requests) < 2 or (quiet == "during" and not any(e["type"] == "tool" for e in chat.events))):
+            time.sleep(0.02)
+        assert [bool(cache_points(r)) for r in bedrock.requests] == [True, False]       # the second request is the one in flight
+
+        started = time.time()
+        api.assistant_stop("demo")
+        while chat.running and time.time() - started < 5:
+            time.sleep(0.02)
+        assert not chat.running and time.time() - started < 1.5
+        assert [e["type"] for e in chat.events] == ["user", *(["tool"] if quiet == "during" else []), "note"]
+        assert chat.events[-1]["text"] == "Stopped." and [e["state"] for e in chat.events if e["type"] == "tool"] == ["stopped"] * (quiet == "during")
+        assert chat.messages == [{"role": "user", "content": [{"text": "rewrite everything"}]}]       # still sendable
+    finally:
+        release.set()
+
+
+def test_a_reasoning_block_in_the_stream_changes_nothing_about_the_message(monkeypatch):
+    text, call = "Looking at the file.", ("call_2", "read_file", '{"path": "src/', 'game.js"}')
+    said, end = text_block(text), stream_end("tool_use")
+    plain = [*said, *tool_block(*call), *end]
+    streams = {
+        "between the text and the tool call": [
+            *said, *reasoning_block("The user asks how pieces drop. Read the file", 1), *tool_block(*call, index=2), *end],
+        "with a start event of its own": [*said, *reasoning_block("Read the file", 1, start={}), *tool_block(*call, index=2), *end],
+        "with a start event that names it": [
+            *said, *reasoning_block("Read the file", 1, start={"reasoningContent": {}}), *tool_block(*call, index=2), *end],
+        # As openai.gpt-oss-120b streams: an empty piece of text first, then its reasoning, then what it says and does.
+        "ahead of everything": [*text_block("", 0), *reasoning_block("Read the file", 1), *text_block(text, 2), *tool_block(*call, index=3), *end],
+        "redacted, and after the tool call too": [
+            *said, {"contentBlockDelta": {"delta": {"reasoningContent": {"redactedContent": b"\x00\x01"}}, "contentBlockIndex": 1}},
+            {"contentBlockStop": {"contentBlockIndex": 1}}, *tool_block(*call, index=2), *reasoning_block("Done", 3), *end],
+    }
+    bedrock = StreamedBedrock([plain, *streams.values()])
+    monkeypatch.setattr(assistant_api.boto3, "client", bedrock.client)
+    asked = [{"role": "user", "content": [{"text": "how does tetris drop pieces?"}]}]
+    expected = converse(GPT, asked)
+    assert expected[0] == {"role": "assistant", "content": [
+        {"text": text}, {"toolUse": {"toolUseId": "call_2", "name": "read_file", "input": {"path": "src/game.js"}}}]}
+    assert expected[1:4] == ("tool_use", ["Looking", " at", " the", " file."], [("call_2", "read_file")])
+    for where in streams:
+        assert converse(GPT, asked) == expected, where       # the message, the stop reason, what was shown, the usage
+
+    # An answer that is reasoning and nothing else is an empty message, which the chat does not keep.
+    bedrock.streams = [[*reasoning_block("Nothing to add", 0), *stream_end("end_turn")]]
+    assert converse(GPT, asked)[:3] == ({"role": "assistant", "content": []}, "end_turn", [])
+
+
+@pytest.mark.parametrize("fragments, parsed", [
+    (['{"path": "src/game.js", "start_line": 1}'], {"path": "src/game.js", "start_line": 1}),                     # in one piece
+    (['{"pa', 'th": "src/', 'game.js", "start', '_line": 1}'], {"path": "src/game.js", "start_line": 1}),          # as it is written
+    (["", '{"path": "src/game.js", ', '"start_line": 1}', ""], {"path": "src/game.js", "start_line": 1}),
+    (["{}"], {}), ([""], {}), ([], {}),                                                                            # a call without arguments
+    (['{"path": "src/ga'], {"_truncated": True}),                                                                  # cut off by the output limit
+])
+def test_tool_input_parses_whether_it_arrives_whole_or_in_fragments(monkeypatch, fragments, parsed):
+    bedrock = StreamedBedrock([[*text_block("Reading."), *tool_block("call_3", "read_file", *fragments), *tool_block("call_4", "factory_items", index=2),
+                                *stream_end("tool_use")]])
+    monkeypatch.setattr(assistant_api.boto3, "client", bedrock.client)
+    message, reason, _, announced, _ = converse(GPT, [{"role": "user", "content": [{"text": "read it"}]}])
+    assert message["content"] == [{"text": "Reading."}, {"toolUse": {"toolUseId": "call_3", "name": "read_file", "input": parsed}},
+                                  {"toolUse": {"toolUseId": "call_4", "name": "factory_items", "input": {}}}]
+    assert reason == "tool_use" and announced == [("call_3", "read_file"), ("call_4", "factory_items")]
+
+
+def test_a_screenshot_is_sent_to_a_gpt_model_as_to_any_other_and_a_refusal_is_explained(origin, monkeypatch):
+    bedrock = StreamedBedrock([[*text_block("A red header."), *stream_end("end_turn")]], refuses=no_cache_points)
+    monkeypatch.setattr(assistant_api.boto3, "client", bedrock.client)
+    api = RealStreamApi(origin, [])
+    api.settings["model_id"] = GPT
+    api.assistant_send("demo", "what colour is the header?", images=[shot(JPEG, "header.jpg")])
+    assert finish(api)[-1]["text"] == "A red header."
+    image = {"image": {"format": "jpeg", "source": {"bytes": JPEG}}}
+    assert bedrock.requests[0]["messages"] == [{"role": "user", "content": [image, {"text": "what colour is the header?"}, assistant_api.CACHE_POINT]}]
+    assert bedrock.requests[1]["messages"] == [{"role": "user", "content": [image, {"text": "what colour is the header?"}]}]
+
+    # A model that takes no images (openai.gpt-oss-120b-1:0 answers like this) refuses the request with or without
+    # cache points. The person is told, the screenshots leave the conversation, and the model is not taken for one
+    # that refuses cache points.
+    api.settings["model_id"] = "openai.gpt-oss-120b-1:0"
+    bedrock.refuses, before = lambda request: NO_IMAGES, len(bedrock.requests)
+    api.assistant_send("demo", "and this one?", images=[shot()])
+    events = finish(api)
+    assert [e["type"] for e in events[-3:]] == ["user", "error", "note"] and NO_IMAGES in events[-2]["text"]
+    assert "not every model takes images" in events[-1]["text"]
+    assert [bool(cache_points(r)) for r in bedrock.requests[before:]] == [True, False]
+    assert AssistantApi._assistant_uncached == {GPT}
+    assert api._assistant_chat("demo").messages[-1]["content"] == [{"text": assistant_api.IMAGE_GONE}, {"text": "and this one?"}]
+
+
+@pytest.mark.parametrize("reported, counted", [
+    # No cache fields: a model that caches nothing (openai.gpt-oss-120b-1:0), with Bedrock's total and without it.
+    ({"inputTokens": 240, "outputTokens": 74, "totalTokens": 314}, (240, 74, 0, 0)),
+    ({"inputTokens": 240, "outputTokens": 74}, (240, 74, 0, 0)),
+    # Cache fields that are all zero (us.openai.gpt-6.2-sol on a short request).
+    ({"inputTokens": 9, "outputTokens": 5, "totalTokens": 14, "cacheReadInputTokens": 0, "cacheWriteInputTokens": 0}, (9, 5, 0, 0)),
+    # Cached tokens apart from inputTokens, as Bedrock reports them for Claude and for us.openai.gpt-6.2-sol alike.
+    ({"inputTokens": 2, "outputTokens": 35, "totalTokens": 2498, "cacheReadInputTokens": 0, "cacheWriteInputTokens": 2461}, (2463, 35, 0, 2461)),
+    ({"inputTokens": 4, "outputTokens": 10, "cacheReadInputTokens": 900, "cacheWriteInputTokens": 30}, (934, 10, 900, 30)),
+    # Cached tokens inside inputTokens, which the total shows: they are input once, not twice.
+    ({"inputTokens": 2463, "outputTokens": 35, "totalTokens": 2498, "cacheReadInputTokens": 2400, "cacheWriteInputTokens": 61}, (2463, 35, 2400, 61)),
+    ({"inputTokens": 2463, "outputTokens": 35, "totalTokens": 2498, "cacheReadInputTokens": 2400}, (2463, 35, 2400, 0)),
+])
+def test_the_token_count_is_right_however_the_model_reports_what_it_cached(reported, counted):
+    chat = assistant_api.Chat("demo")
+    chat.count(reported)
+    assert chat.usage == dict(zip(("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens"), counted))
+    chat.count(reported)                                                             # and they add up over calls
+    assert chat.usage["input_tokens"] == 2 * counted[0] and chat.usage["cache_read_tokens"] == 2 * counted[2]
+
+
+class DraftingBedrock:
+    """The model behind a drafting call: answers each non-streamed request with the next content it was given,
+    and keeps every request. `refuses` reads a request and says what is wrong with it, if anything."""
+
+    def __init__(self, answers, refuses=None, code="ValidationException"):
+        self.answers, self.refuses, self.code, self.requests, self.clients = list(answers), refuses, code, [], []
+
+    def client(self, *args, **kwargs):
+        self.clients.append((args, kwargs))
+        return self
+
+    def converse(self, **kwargs):
+        self.requests.append(copy.deepcopy(kwargs))
+        problem = self.refuses(kwargs) if self.refuses else None
+        if problem:
+            raise refusal(problem, self.code, "Converse")
+        return {"output": {"message": {"role": "assistant", "content": self.answers.pop(0)}}, "stopReason": "tool_use",
+                "usage": {"inputTokens": 180, "outputTokens": 117, "totalTokens": 297}}
+
+
+DRAFT = {"title": "Pause the game with P", "body": "Pressing `P` pauses.\n\n- [ ] P toggles pause", "kind": "task"}
+DRAFT_CALL = {"toolUse": {"toolUseId": "call_b082abd4", "name": "draft_issue", "input": DRAFT}}
+DRAFT_ASK = [{"role": "user", "content": [{"text": "let me pause the game with P"}]}]
+# Not Anthropic's wording: neither `tool_choice` nor `toolChoice` is in it.
+NO_FORCED_TOOL = "This model can't be made to call one particular function. Remove that setting and try again."
+
+
+def forced(request):
+    return "tool" in request["toolConfig"]["toolChoice"]
+
+
+def drafted_by(model_id):
+    return Api("", [])._assistant_complete(model_id, "Draft an issue.", DRAFT_ASK, [assistant_api.DRAFT_TOOL], "draft_issue")
+
+
+def test_a_model_that_refuses_a_forced_tool_choice_in_its_own_words_is_asked_unforced_and_remembered(monkeypatch):
+    bedrock = DraftingBedrock([[DRAFT_CALL], [DRAFT_CALL]], refuses=lambda request: NO_FORCED_TOOL if forced(request) else None)
+    monkeypatch.setattr(assistant_api.boto3, "client", bedrock.client)
+    assert drafted_by(GPT) == DRAFT
+    refused, unforced = bedrock.requests
+    assert refused["toolConfig"]["toolChoice"] == {"tool": {"name": "draft_issue"}} and refused["system"] == [{"text": "Draft an issue."}]
+    assert unforced == {"modelId": GPT, "messages": DRAFT_ASK, "inferenceConfig": {"maxTokens": 2000},
+                        "system": [{"text": "Draft an issue.\n\nAnswer only by calling the draft_issue tool. Do not reply in text."}],
+                        "toolConfig": {"tools": [assistant_api.DRAFT_TOOL], "toolChoice": {"auto": {}}}}
+    assert AssistantApi._assistant_unforced == {GPT}
+    # The refused call isn't repeated: the next draft is one unforced request. Another model is still forced.
+    assert drafted_by(GPT) == DRAFT and bedrock.requests[2:] == [unforced]
+    bedrock.answers, bedrock.refuses = [[DRAFT_CALL]], None
+    assert drafted_by(CLAUDE) == DRAFT and forced(bedrock.requests[-1]) and len(bedrock.requests) == 4
+
+
+def test_a_refusal_that_is_not_about_the_forced_choice_is_raised_and_nothing_is_remembered(monkeypatch):
+    # Invalid with and without the forced choice: asked twice, and the second error is the one raised.
+    bedrock = DraftingBedrock([], refuses=lambda request: "The input is too long." if forced(request) else "The input is still too long.")
+    monkeypatch.setattr(assistant_api.boto3, "client", bedrock.client)
+    with pytest.raises(ClientError, match="The input is still too long."):
+        drafted_by(GPT)
+    assert [forced(r) for r in bedrock.requests] == [True, False] and AssistantApi._assistant_unforced == set()
+
+    # Anything but a request Bedrock calls invalid is raised as it is, after one request.
+    for code in ("ThrottlingException", "AccessDeniedException", "ModelTimeoutException"):
+        bedrock = DraftingBedrock([], refuses=lambda request: "Not now.", code=code)
+        monkeypatch.setattr(assistant_api.boto3, "client", bedrock.client)
+        with pytest.raises(ClientError, match="Not now."):
+            drafted_by(GPT)
+        assert [forced(r) for r in bedrock.requests] == [True] and AssistantApi._assistant_unforced == set()
+
+
+def test_a_draft_is_read_from_an_answer_that_holds_more_than_the_tool_call(origin, monkeypatch):
+    # As openai.gpt-oss-120b-1:0 answers a forced call: its reasoning, then the tool call.
+    reasoning = {"reasoningContent": {"reasoningText": {"text": "The user wants a pause key. Draft a task."}}}
+    bedrock = DraftingBedrock([[reasoning, DRAFT_CALL], [{"text": "Here is a draft."}], [reasoning, {"text": "Calling it."}, DRAFT_CALL]])
+    monkeypatch.setattr(assistant_api.boto3, "client", bedrock.client)
+    api = Api(origin, [])
+    api.settings["model_id"] = GPT
+    drafted = api.assistant_draft_issue("demo", "let me pause the game with P")
+    assert drafted == {**DRAFT, "depends_on": [], "model_id": GPT} and [forced(r) for r in bedrock.requests] == [True]
+    # A model that took the forced choice and still answered in text is asked again, unforced, and is not remembered.
+    assert api.assistant_draft_issue("demo", "let me pause the game with P")["title"] == DRAFT["title"]
+    assert [forced(r) for r in bedrock.requests] == [True, True, False] and AssistantApi._assistant_unforced == set()
+    # One that never calls the tool is given up on: forced once, then unforced twice, as before.
+    bedrock.answers = [[{"text": "No."}]] * 3
+    with pytest.raises(RuntimeError, match="didn't return a draft"):
+        api.assistant_draft_issue("demo", "let me pause the game with P")
+    assert [forced(r) for r in bedrock.requests[3:]] == [True, False, False]
+    # And one that refuses the forced choice gets the same two unforced attempts.
+    bedrock.requests, bedrock.answers = [], [[{"text": "No."}], [DRAFT_CALL]]
+    bedrock.refuses = lambda request: NO_FORCED_TOOL if forced(request) else None
+    assert api.assistant_draft_issue("demo", "let me pause the game with P")["title"] == DRAFT["title"]
+    assert [forced(r) for r in bedrock.requests] == [True, False, False] and AssistantApi._assistant_unforced == {GPT}
+
+
+def test_what_a_claude_model_is_sent_has_not_changed(monkeypatch):
+    """The two requests, written out as they were before the Assistant worked on any other provider's model."""
+    point = {"cachePoint": {"type": "default"}}
+    asked = [{"role": "user", "content": [{"text": "how does tetris drop pieces?"}]}]
+    bedrock = StreamedBedrock([[*text_block("It drops by `ROWS`."), *stream_end("end_turn")]])
+    monkeypatch.setattr(assistant_api.boto3, "client", bedrock.client)
+    assert converse(CLAUDE, asked)[0] == {"role": "assistant", "content": [{"text": "It drops by `ROWS`."}]}
+    assert bedrock.requests == [{
+        "modelId": CLAUDE,
+        "system": [{"text": assistant_api.SYSTEM}, point, {"text": "\n\nProject: demo\nLocal checkout: nothing checked out yet"}],
+        "messages": [{"role": "user", "content": [{"text": "how does tetris drop pieces?"}, point]}],
+        "toolConfig": {"tools": [*assistant_api.TOOLS, point]},
+        "inferenceConfig": {"maxTokens": 16_000}}]
+    assert asked == [{"role": "user", "content": [{"text": "how does tetris drop pieces?"}]}]       # the caller's list is left alone
+    (args, kwargs), = bedrock.clients
+    assert args == ("bedrock-runtime",) and kwargs["region_name"] == "us-west-2" and sorted(kwargs) == ["config", "region_name"]
+    assert (kwargs["config"].read_timeout, kwargs["config"].retries) == (300, {"max_attempts": 3})
+    assert AssistantApi._assistant_uncached == set()
+
+    drafting = DraftingBedrock([[DRAFT_CALL], [DRAFT_CALL]])
+    monkeypatch.setattr(assistant_api.boto3, "client", drafting.client)
+    assert drafted_by(CLAUDE) == DRAFT
+    assert Api("", [])._assistant_complete(CLAUDE, "Draft the issues.", DRAFT_ASK, [assistant_api.DRAFTS_TOOL, assistant_api.DRAFT_TOOL],
+                                           "draft_issue", max_tokens=8000) == DRAFT
+    assert drafting.requests == [
+        {"modelId": CLAUDE, "system": [{"text": "Draft an issue."}], "messages": DRAFT_ASK,
+         "toolConfig": {"tools": [assistant_api.DRAFT_TOOL], "toolChoice": {"tool": {"name": "draft_issue"}}},
+         "inferenceConfig": {"maxTokens": 2000}},
+        {"modelId": CLAUDE, "system": [{"text": "Draft the issues."}], "messages": DRAFT_ASK,
+         "toolConfig": {"tools": [assistant_api.DRAFTS_TOOL, assistant_api.DRAFT_TOOL], "toolChoice": {"tool": {"name": "draft_issue"}}},
+         "inferenceConfig": {"maxTokens": 8000}}]
+    (args, kwargs), _ = drafting.clients
+    assert args == ("bedrock-runtime",) and kwargs["region_name"] == "us-west-2" and sorted(kwargs) == ["config", "region_name"]
+    assert (kwargs["config"].read_timeout, kwargs["config"].retries) == (120, {"max_attempts": 3})
+    assert AssistantApi._assistant_unforced == set()
+
+    # A Claude model that does refuse the forced choice, in Anthropic's words, is asked as it was: once unforced.
+    drafting = DraftingBedrock([[DRAFT_CALL]], refuses=lambda request: "tool_choice: forced tool use is not supported" if forced(request) else None)
+    monkeypatch.setattr(assistant_api.boto3, "client", drafting.client)
+    assert drafted_by("us.anthropic.claude-fable-5-2") == DRAFT and AssistantApi._assistant_unforced == {"us.anthropic.claude-fable-5-2"}
+    assert [r["toolConfig"]["toolChoice"] for r in drafting.requests] == [{"tool": {"name": "draft_issue"}}, {"auto": {}}]
+    assert [r["system"][0]["text"] for r in drafting.requests] == [
+        "Draft an issue.", "Draft an issue.\n\nAnswer only by calling the draft_issue tool. Do not reply in text."]
