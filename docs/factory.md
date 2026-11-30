@@ -660,6 +660,19 @@ with the reason, so **Try the rest again** files them in order. If an issue is
 filed but one of its links can't be set, it is not handed to the agents, and
 the chat's note says which link is missing and why.
 
+Past conversations are kept on this Mac until you delete them. To have old
+ones removed for you, open the app's Settings and, under **Chat history**,
+tick **Delete past conversations not used for** and give a number of days
+(1 to 3650; 90 is offered). It is off by default, and a change is saved as
+soon as you make it, without the dialog's **Save** button. The check runs
+each time the app starts, not when you turn the setting on, so nothing is
+deleted before the next start. It then removes, with their screenshots, the
+past conversations whose last message is older than that many days. Only
+past conversations are removed: the current conversation of a project or of
+a work item never is, however old it is. The number is saved as
+`assistant_history_days` in `~/.cloudagent/config.json`; 0, or no such key,
+means off.
+
 ### From Claude Code
 
 If you work in Claude Code, it can hand work to the factory from your own

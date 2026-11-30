@@ -1417,6 +1417,10 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 .as-draft-deps .f-dep.off .t { color: var(--muted); text-decoration: line-through; }
 /* The Settings dialog's command to copy: one block as wide as its field. The command scrolls sideways in the room
    left of the icon, which stays at the right end; the button is drawn over the block's padding and adds no height. */
+/* Settings' chat history: the checkbox, the days box and "days" on one line, wrapping where the dialog is narrow. */
+.set-history { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 12.5px; }
+.set-history input[type="number"] { width: 84px; }
+#settings-modal .modal-card { overflow-y: auto; }   /* with the field, the dialog is taller than the window the app opens in */
 .set-copy { display: flex; align-items: center; gap: 8px; padding: 7px 10px; border-radius: var(--radius); background: var(--bg-subtle); }
 .set-copy code { flex: 1; min-width: 0; font: 12px var(--mono); overflow-x: auto; white-space: nowrap; user-select: text; -webkit-user-select: text; }
 .set-copy button {

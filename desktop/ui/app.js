@@ -1205,6 +1205,7 @@
     openModal("#settings-modal");
     window.Factory?.accounts($("#set-accounts"));
     renderModelSetting();
+    renderHistorySetting();
     api().factory_mcp_command().then((r) => { $("#set-mcp").textContent = r.command; }).catch(() => { $("#set-mcp").textContent = "Unavailable"; });
     $("#set-mcp-copy").innerHTML = ICONS.copy;
     $("#set-mcp-copy").onclick = async () => { await copyText($("#set-mcp").textContent); toast("Copied. Paste it into Terminal.", "success"); };
@@ -1243,6 +1244,39 @@
       sel.value = cur.model_id;
       sel.disabled = false;
     };
+  }
+
+  /** The Settings dialog's "Chat history": after how many days without use a past conversation is deleted when the
+      app starts. Nothing saved, or 0, is off and keeps them all. Changed in place; a save that is refused, here or by
+      the Python side, puts the box and the number back to what is saved. */
+  function renderHistorySetting() {
+    const on = $("#set-history-on"), days = $("#set-history-days");
+    const saved = () => { const d = S.settings.assistant_history_days; return typeof d === "number" && d > 0 ? d : 0; };
+    const show = () => {
+      on.checked = saved() > 0;
+      days.value = saved() || 90;
+      on.disabled = false;
+      days.disabled = !on.checked;
+    };
+    const save = async (n) => {
+      on.disabled = days.disabled = true;
+      try {
+        n = await call("assistant_set_history_days", n);
+        S.settings.assistant_history_days = n;
+        toast(n ? `Past conversations are deleted after ${n} ${n === 1 ? "day" : "days"} without use` : "Past conversations are kept until you delete them", "success");
+      } catch { /* shown */ }
+      show();
+    };
+    // While it is on the number is a whole one from 1: an empty box or a 0 must not turn it off unasked.
+    const saveDays = () => {
+      const n = days.value.trim() === "" ? NaN : Number(days.value);
+      if (Number.isInteger(n) && n >= 1 && n <= 3650) return save(n);
+      toast("Give a number of days between 1 and 3650, or turn it off.", "error");
+      show();
+    };
+    on.onchange = () => (on.checked ? saveDays() : save(0));
+    days.onchange = saveDays;
+    show();
   }
 
   function renderMotionSeg() {

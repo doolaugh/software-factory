@@ -116,8 +116,8 @@ def test_the_icon_is_a_named_button_the_keyboard_reaches_with_a_focus_ring(brows
     rest = page.evaluate(MEASURE)["looks"]["button"]
     assert rest["outline"] == "none"
 
-    page.focus("#set-model")   # a field above it; Tab from there, past whatever the account rows hold
-    for _ in range(6):
+    page.focus("#set-model")   # a field above it; Tab from there, past the chat history's checkbox and whatever the account rows hold
+    for _ in range(8):
         page.keyboard.press("Tab")
         if page.evaluate(MEASURE)["focused"]:
             break
