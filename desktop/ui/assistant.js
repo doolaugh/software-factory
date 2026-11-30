@@ -45,7 +45,8 @@
     shots: new Map(),     // image id -> the <img> showing it, kept so re-renders don't reload it
     // The History view, shown in place of the conversation: `list` is what assistant_history() returned (null
     // while it loads), `error` why it didn't, `asked` counts the loads so that only the latest one is shown.
-    history: { open: false, list: null, error: "", asked: 0, scroll: null },
+    // `opening` holds the chats that have an assistant_history_open call in flight.
+    history: { open: false, list: null, error: "", asked: 0, scroll: null, opening: new Set() },
   };
   const chatKey = (project = A.project, item = A.item) => `${project}#${item || ""}`;
 
@@ -65,6 +66,7 @@
   // model. Bedrock takes PNG, JPEG, GIF and WebP up to 3.75 MB each; anything else the webview can
   // draw, and anything bigger (a Retina screenshot easily is), is redrawn smaller here first.
   const SHOT = { max: 4, bytes: 3_750_000, edge: 2560, types: ["image/png", "image/jpeg", "image/gif", "image/webp"] };
+  const HISTORY_BUSY = "The assistant is still answering, or a command is waiting for your OK. Stop it or let it finish, then open another conversation.";
   const HISTORY_ICON = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 5.7A5.5 5.5 0 1 1 2.8 9.9M2.9 2.6v3.2h3.2M8 5.2V8l1.9 1.3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   const SHOT_ICON = '<svg viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/><circle cx="5.75" cy="6.5" r="1.1" fill="currentColor"/><path d="m2.5 11.5 3.5-3 2.5 2 2-1.75 3 2.75" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>';
   const attached = (key = chatKey()) => A.attached[key] || (A.attached[key] = []);
@@ -333,6 +335,7 @@
             <h3>History</h3>
             <button type="button" class="btn btn-secondary btn-sm" id="as-history-back">Back to chat</button>
           </div>
+          <p class="as-history-note" id="as-history-note" role="status" hidden></p>
           <div class="as-history-list" id="as-history-list"></div>
         </section>
         <form class="composer" id="as-form">
@@ -389,6 +392,10 @@
     $("#as-issues").onclick = draftIssues;
     $("#as-history").onclick = () => (A.history.open ? closeHistory(true) : openHistory());
     $("#as-history-back").onclick = () => closeHistory(true);
+    $("#as-history-list").addEventListener("click", (e) => {
+      const row = e.target.closest("[data-history-open]");
+      if (row && !row.disabled) openPast(row.dataset.historyOpen);
+    });
     $("#as-convo").addEventListener("click", (e) => {
       const approve = e.target.closest("[data-approve]");
       if (approve) {
@@ -422,6 +429,7 @@
       if (was && !A.running) refreshInfo();
       renderConvo();
     }
+    if (was !== A.running) syncHistory();
     schedule();
   }
 
@@ -643,6 +651,52 @@
       : !H.list ? '<div class="loading"><span class="spinner"></span>Loading…</div>'
       : !H.list.length ? '<p class="as-history-empty">No past conversations yet. New chat saves the current one here.</p>'
       : `<div class="as-history-rows" role="list">${H.list.map(historyRowHtml).join("")}</div>`;
+    syncHistory();
+  }
+
+  /** Whether the rows can be opened now, and the line that says why not. A conversation is not switched away
+      from while the assistant answers or a command waits for an OK (A.running is true in both), and one click
+      opens once. Called whenever the list is drawn, and when a poll changes A.running under an open view. */
+  function syncHistory() {
+    const note = $("#as-history-note"), list = $("#as-history-list");
+    if (!note || !list) return;
+    const rows = [...list.querySelectorAll("[data-history-open]")];
+    const why = A.running && rows.length > 0;
+    note.hidden = !why;
+    note.textContent = why ? HISTORY_BUSY : "";
+    const off = A.running || A.history.opening.has(chatKey());
+    for (const row of rows) {
+      row.disabled = off;
+      row.setAttribute("aria-disabled", String(off));
+      if (why) row.setAttribute("aria-describedby", "as-history-note"); else row.removeAttribute("aria-describedby");
+    }
+  }
+
+  /** Make a past conversation the current one and show it. The backend puts the conversation that was current
+      into the history first, so nothing is lost and nothing is asked. If it refuses, call() has said why and
+      the view stays as it is. */
+  async function openPast(id) {
+    const H = A.history, key = chatKey();
+    if (!H.open || A.running || H.opening.has(key)) return;
+    H.opening.add(key);
+    syncHistory();
+    let info = null;
+    try { info = await call("assistant_history_open", A.project, id, A.item); } catch { /* call() has said why */ }
+    H.opening.delete(key);
+    if (key !== chatKey() || !A.shown) return;
+    if (!info) {
+      // Refused: what is on screen was out of date. The poll brings what the assistant is doing, and with it
+      // the line that says why; the list is read again in case the conversation is no longer in it.
+      poll();
+      if (H.open) loadHistory();
+      return;
+    }
+    closeHistory(true);
+    A.info = info;
+    A.events = []; A.v = 0; A.open.clear(); A.answered.clear();
+    merge(info);
+    renderConvo(true);
+    schedule();
   }
 
   /** Read the list for the chat that is open now. An answer that comes back after the view was closed, or after

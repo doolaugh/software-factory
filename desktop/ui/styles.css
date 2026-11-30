@@ -1409,16 +1409,19 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 .as .conversation { padding-top: 20px; }
 /* The History view (assistant.js): the chat's past conversations, in place of the conversation and the composer. */
 .as-history { flex: 1; min-height: 0; display: flex; flex-direction: column; }
-.as-history-head, .as-history-list > * { width: min(820px, 100% - 48px); margin-inline: auto; }
+.as-history-head, .as-history-note, .as-history-list > * { width: min(820px, 100% - 48px); margin-inline: auto; }
 .as-history-head { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 18px 0 12px; }
 .as-history-head h3 { margin: 0; min-width: 0; font: 700 17px var(--display); letter-spacing: -0.01em; }
 .as-history-head .btn { flex: none; }
+/* Why no row can be opened just now: the assistant is answering, or a command waits for an OK. */
+.as-history-note { flex: none; margin-block: 0 12px; padding: 10px 12px; border-radius: 12px; background: var(--amber-soft); font-size: 12.5px; line-height: 1.5; }
 .as-history-list { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; padding-bottom: 24px; }
 .as-history-rows { flex: none; display: flex; flex-direction: column; border: 1.5px solid var(--line); border-radius: 14px; overflow: hidden; }
 .as-history-item + .as-history-item { border-top: 1.5px solid var(--line); }
 /* The title has the row to itself in a narrow panel: the date and the count go under it. */
 .as-history-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 16px; width: 100%; padding: 11px 14px; border: 0; background: var(--panel); text-align: left; font-size: 13px; }
 .as-history-row:hover { background: var(--bg-hover); }
+.as-history-row:disabled { background: var(--panel); color: var(--text-muted); cursor: default; }
 .as-history-row:focus-visible { outline: 2.5px solid var(--accent); outline-offset: -2.5px; }
 .as-history-item:first-child .as-history-row { border-radius: 12px 12px 0 0; }
 .as-history-item:last-child .as-history-row { border-radius: 0 0 12px 12px; }
@@ -1529,7 +1532,7 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 .as-bar.compact > .btn { flex: none; }   /* the checkout path gives way to the buttons (.as-ws-slot), never the other way round */
 .dr-main .as .turn, .dr-main .as .composer, .dr-main .as-empty { width: calc(100% - 32px); }
 .dr-main .as .composer { margin-bottom: 14px; }
-.dr-main .as-history-head, .dr-main .as-history-list > * { width: calc(100% - 32px); }
+.dr-main .as-history-head, .dr-main .as-history-note, .dr-main .as-history-list > * { width: calc(100% - 32px); }
 .dr-main .as-history-head { padding-top: 14px; }
 .dr-main .as-empty { margin-top: 5vh; }
 .dr-main .as-empty h3 { font-size: 18px; }

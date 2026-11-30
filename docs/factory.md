@@ -658,6 +658,17 @@ still in the box. An item's chat has its own history: History there lists that
 item's past conversations only, and the project's chat lists the project's.
 Past conversations are kept on this Mac only and are never uploaded.
 
+Click a past conversation to reopen it. The conversation you were in is saved
+to the history first, as **New chat** saves it (anything the assistant left
+running is stopped), so nothing is lost and nothing is asked. The reopened
+conversation is then shown in full, with its screenshots, and the next message
+you send continues it. What you had typed and not yet sent, and screenshots
+you had attached, stay in the box: they belong to the chat, not to a
+conversation. A conversation cannot be reopened while the assistant is
+answering or a command is waiting for your OK: the rows are then greyed out
+and a line above them says why. Go back to the chat, stop the assistant or
+answer the request, and the rows can be used again as soon as it has finished.
+
 **Turn into issues**, at the top of the chat, reads the conversation and drafts
 the issues it adds up to: one per change that can ship as its own pull request,
 leaving out ideas you rejected and work already on the board. Nothing is filed
