@@ -287,10 +287,59 @@ def test_the_model_picker_lists_every_model_whichever_is_in_use(origin, monkeypa
     ]
     assert got["models"] == setup_api.claude_models(Bedrock.FOUNDATION, Bedrock.PROFILES, "us-west-2")
     assert got["models"][4]["legacy"] and got["models"][5]["scope"] == "global"
+    assert all(m["provider"] == "anthropic" for m in got["models"])
     # Until a model is chosen for the assistant it follows the agents' one: the picker's "Default model".
     opened = api.assistant_open("demo")
     assert (opened["model_id"], opened["assistant_model_id"], opened["default_model_id"]) == (
         "us.anthropic.claude-fable-5-2", "", "us.anthropic.claude-fable-5-2")
+
+
+class BedrockWithGpt(Bedrock):
+    """Bedrock in an account that is also offered OpenAI's models. It keeps the providers it was asked for
+    and, like Bedrock above, answers every one of them with the whole list."""
+
+    FOUNDATION = Bedrock.FOUNDATION + [
+        {"modelId": "openai.gpt-5.4", "modelName": "GPT-5.4", "inputModalities": ["TEXT", "IMAGE"], "modelLifecycle": {"status": "LEGACY"}},
+        {"modelId": "openai.gpt-6.2-sol", "modelName": "GPT-6.2 Sol", "inputModalities": ["TEXT", "IMAGE"]},
+        {"modelId": "openai.gpt-7.3-nova", "modelName": "GPT-7.3 Nova", "inputModalities": ["TEXT", "IMAGE"]},
+        {"modelId": "openai.gpt-6.2-text", "modelName": "GPT-6.2 Text", "inputModalities": ["TEXT"]},              # takes no screenshots
+        {"modelId": "openai.gpt-oss-safeguard-20b", "modelName": "GPT OSS Safeguard", "inputModalities": ["TEXT", "IMAGE"]},
+    ]
+    PROFILES = Bedrock.PROFILES + [{"inferenceProfileId": f"{scope}.{m}"} for scope in ("us", "global") for m in (
+        "openai.gpt-5.4", "openai.gpt-6.2-sol", "openai.gpt-6.2-text", "openai.gpt-oss-safeguard-20b")] + [
+        {"inferenceProfileId": "global.openai.gpt-7.3-nova"}]
+
+    def __init__(self, error=None):
+        super().__init__(error)
+        self.providers = []
+
+    def list_foundation_models(self, byProvider=None, **_):
+        self.providers.append(byProvider)
+        return super().list_foundation_models()
+
+
+def test_the_chat_and_setup_list_the_same_models_claude_and_then_gpt(origin, monkeypatch):
+    bedrock = BedrockWithGpt()
+    monkeypatch.setattr(assistant_api.boto3, "client", lambda service, **_: bedrock)
+    api = Api(origin, [])
+    got = api.assistant_models()
+    assert bedrock.providers == ["Anthropic", "OpenAI"]
+    # The Claude models are what they are in an account with no OpenAI ones, and the GPT ones follow, newest first.
+    claude = setup_api.claude_models(Bedrock.FOUNDATION, Bedrock.PROFILES, "us-west-2")
+    assert got["error"] == "" and got["models"][:6] == claude and all(m["provider"] == "anthropic" for m in claude)
+    assert [(m["id"], m["name"], m["family"], m["provider"], m["scope"], m["legacy"]) for m in got["models"][6:]] == [
+        ("global.openai.gpt-7.3-nova", "GPT-7.3 Nova", "gpt", "openai", "global", False),
+        ("us.openai.gpt-6.2-sol", "GPT-6.2 Sol", "gpt", "openai", "us", False),
+        ("us.openai.gpt-5.4", "GPT-5.4", "gpt", "openai", "us", True),
+    ]
+
+    class Setup(setup_api.SetupApi):
+        def _config(self):
+            return dict(api.settings)
+
+    listed = Setup().setup_models()
+    assert listed["models"] == got["models"] and listed["error"] == ""
+    assert listed["current"] == "us.anthropic.claude-sonnet-5"          # the default is still Claude
 
 
 def test_the_chosen_model_is_saved_and_used_and_the_default_clears_it(origin):
