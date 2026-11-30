@@ -48,8 +48,9 @@
     // found for it. In the project's chat that search also finds conversations of the project's work items: such
     // a row has the item's id as its `item_id`, and is renamed, deleted and opened in that item's chat (pastItem).
     // `total` is how many past conversations the chat has, found or not (null while that is not known): what
-    // Clear history deletes, so an item's result is not counted. `error` is why the rows couldn't be read, `asked` counts the reads so
-    // that only the latest one is shown, and `timer` is the pause before a search for what is being typed.
+    // Clear history deletes, so an item's result is not counted. `error` is why the rows couldn't be read, `asked`
+    // counts the reads so that only the latest one is shown, and `timer` is the pause before a search for what is
+    // being typed.
     // `opening` holds the chats that have an assistant_history_open call in flight. `renaming` is the id of the
     // conversation whose title is a text box, and `saving` the ids whose new title is on its way to the backend.
     history: { open: false, list: null, total: null, query: "", timer: 0, error: "", asked: 0, scroll: null, opening: new Set(), renaming: null, saving: new Set() },
