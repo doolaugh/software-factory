@@ -284,12 +284,36 @@ review with a "review the diff" chip. Open it and:
 The default model is saved in the factory's settings record in DynamoDB
 (`model_id`), and every run reads it as it starts, so changing it under
 **Default model** in the app's Settings applies from the next run without a
-redeploy. The app makes a one-token call to the model first and refuses one
-Bedrock won't run. A project's own model (Configuration tab) still wins over
+redeploy. The app checks the model first, with two one-token calls, and
+saves nothing if either fails. The first is a plain call: a model Bedrock
+won't run for the account is refused, with the advice to enable access to it
+in the Bedrock console. The second sends the same request with one tool
+definition: a model Bedrock runs but that turns this down as invalid is
+refused because it doesn't accept tool definitions, which agents work
+through, and the only fix is another model. The setup wizard makes the same
+two calls for its **Bedrock model access** row and before it saves a changed
+model. A project's own model (Configuration tab) still wins over
 the default. Deploying from setup saves the model chosen there as the
 default; a runtime with no saved default, such as one deployed before this
 existed, uses the `BEDROCK_MODEL_ID` it was deployed with, and its model can
 only be changed by updating the deployment.
+
+The model pickers (setup's, **Default model** in Settings, a project's
+**Model** in its Configuration tab, and the chat's) group what they list by
+provider, in the order the list arrives:
+
+- The Claude models come first. Setup shows them in a group for each family
+  (Claude Opus, Claude Sonnet and so on), with a note on what the family is
+  good at; the other pickers show them as a plain list.
+- Models from OpenAI, when the list has any, follow in one **OpenAI GPT**
+  group.
+- **Other model id…**, where a picker has it, is last. It takes any Bedrock
+  model id or inference profile your account can call, whoever makes the
+  model.
+
+A saved model that is in the list is shown selected in its group; one that
+is not is shown in the **Other model id…** box (Settings has no such box, and
+lists it by its id above the others).
 
 ### More than one GitHub account
 
@@ -484,9 +508,11 @@ The **Assistant** tab in a project is a chat with a Bedrock model in your own
 AWS account. The model defaults to the one the agents use; change it in the
 **Model** dropdown at the top of the chat. It lists the same models as a
 project's Configuration tab: every Claude model from 4.5 on that your account
-can call in the factory's region, newest first within each family. The choice
-is saved as `assistant_model_id` in `~/.cloudagent/config.json` and applies
-from the next message.
+can call in the factory's region, newest first within each family. They are
+grouped the same way too (see [The model agents use](#the-model-agents-use)):
+the Claude models, then any OpenAI models in an **OpenAI GPT** group, then
+**Other model id…**. The choice is saved as `assistant_model_id` in
+`~/.cloudagent/config.json` and applies from the next message.
 
 - **Default model** follows the agents' model again (it clears
   `assistant_model_id`).
@@ -710,6 +736,14 @@ Per project, all adjustable in its config (`factory/config.py:DEFAULTS`):
   token in factory runs; the harness pushes after the gate. The sandbox's
   IAM role can still read the token from Secrets Manager, so the microVM and
   the token's scope remain the real boundaries, as in the interactive agent.
+- **What sandboxes share.** Every project's sandbox runs with the same IAM
+  role. It can only write to the artifacts bucket (run artifacts under
+  `runs/`, cached dependencies under `deps/`) and cannot read or list it, so
+  an agent on one project cannot fetch another project's runs or packages
+  from the bucket. It can, however, write under another project's prefix,
+  and read and write every project's rows in the table: the dependency
+  cache is no more isolated between projects than the item table already
+  is.
 - **Webhooks** are verified with HMAC-SHA256 against a generated secret
   before anything is queued; unsigned requests get a 401.
 - **Monitoring.** The `cloudagent-factory` CloudWatch dashboard shows
@@ -733,6 +767,7 @@ agent/
   context.py              code context: ranking, import graph, API routes
   checks.py               check detection, runner, failure reports
   baseline.py             what the checks did before the agent started, reused between runs
+  depcache.py             the dependency cache: which installs are cacheable, and the key
   review.py               the reviewer agent
 deploy/factory.yaml     the CloudFormation stack
 cli/factory.py          `cloudagent factory ...`

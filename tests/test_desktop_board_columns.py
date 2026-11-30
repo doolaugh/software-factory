@@ -136,7 +136,8 @@ MEASURE = """async (width) => {
         ...box(card), starts: box(card).top,   // `top` is the card's top row, so `starts` is its top edge
         id: card.dataset.item || card.dataset.backlogCard, inner: inner(card), across: [card.clientWidth, card.scrollWidth],
         rows: [...card.children].map((row) => ({ ...box(row), name: row.className })),
-        top: [...card.querySelectorAll(".f-card-top > :not(.spacer)")].map(label),
+        top: [...card.querySelectorAll(".f-card-top > *")].map(label),   // the id, the PRD tag if it has one, and the age: nothing empty between them
+        gap: parseFloat(getComputedStyle(card.querySelector(".f-card-top")).columnGap),   // between two parts of the top row
         title: words(card.querySelector(".f-card-title")),
         error: card.querySelector(".f-card-err") && words(card.querySelector(".f-card-err")),
         chips: [...card.querySelectorAll(".f-chip, .f-hand")].map(label),
@@ -170,6 +171,11 @@ def measure(page, width):
 
 def card(board, item):
     return next(c for col in board["columns"] for c in col["cards"] if c["id"] == item)
+
+
+def same_line(left, right):
+    """Whether two parts of a card's top row are side by side on one line, `left` before `right`."""
+    return abs((left["top"] + left["bottom"]) / 2 - (right["top"] + right["bottom"]) / 2) <= 1.5 and left["right"] <= right["left"]
 
 
 def assert_columns_are_equal(board, width, columns):
@@ -347,9 +353,6 @@ def test_a_long_id_takes_a_line_of_its_own_and_one_wider_than_the_card_ends_in_a
     wide, narrow = boards[1700], boards[760]
     assert narrow["columns"][0]["width"] == narrow["frame"]["narrowest"]
 
-    def same_line(left, right):
-        return abs((left["top"] + left["bottom"]) / 2 - (right["top"] + right["bottom"]) / 2) <= 1.5 and left["right"] <= right["left"]
-
     for width, board in boards.items():
         for item in ("13", "PLATFORM-10482", "PLATFORM-10501", "PLATFORM-10511", "INFRASTRUCTURE-PLATFORM-10483"):
             found = card(board, item)
@@ -380,6 +383,51 @@ def test_a_long_id_takes_a_line_of_its_own_and_one_wider_than_the_card_ends_in_a
     assert not card(wide, "INFRASTRUCTURE-PLATFORM-10483")["top"][0]["cut"]
     measure(page, 760)
     assert draws_an_ellipsis(page.locator('.f-card[data-item="INFRASTRUCTURE-PLATFORM-10483"] .f-id'))
+    assert not page.errors
+    page.close()
+
+
+def test_the_age_is_on_the_first_line_when_it_fits_there_with_one_gap_before_it(browser):
+    page = open_board(browser, "short", True)
+    item = "PLATFORM-10501"                             # a PRD: an id, the tag and the age
+    wide = measure(page, 1700)
+    found = card(wide, item)
+    top, gap = found["top"], found["gap"]
+    assert [part["text"] for part in top] == [item, "PRD", "Nov 14"] and all(same_line(left, right) for left, right in zip(top, top[1:])), top
+    parts = sum(part["width"] for part in top)
+    assert gap > 0 and found["inner"]["right"] - found["inner"]["left"] > parts + 3 * gap, (gap, top)   # room to spare
+
+    def at(room):
+        """The board with its columns just wide enough for the card's top row to be `room` wide, and that card."""
+        columns = len(wide["columns"])
+        width = round(1700 - columns * (found["inner"]["right"] - found["inner"]["left"] - room))   # the columns share the board's width
+        board = measure(page, width)
+        assert_columns_are_equal(board, width, SEVEN)
+        assert_cards_hold_their_parts(board, width)
+        here = card(board, item)
+        assert here["inner"]["right"] - here["inner"]["left"] == pytest.approx(room, abs=0.5), (width, here["inner"])
+        return here
+
+    # Room for the three parts and the two gaps between them, and less than another gap to spare: one line, the age at its end.
+    fits = parts + 2 * gap + gap / 2
+    here = at(fits)
+    top, inner = here["top"], here["inner"]
+    assert [part["text"] for part in top] == [item, "PRD", "Nov 14"] and not any(part["cut"] for part in top), top
+    assert all(same_line(left, right) for left, right in zip(top, top[1:])), top
+    assert top[0]["left"] == pytest.approx(inner["left"], abs=0.5) and top[2]["right"] == pytest.approx(inner["right"], abs=0.5), top
+    assert top[2]["left"] - top[1]["right"] >= gap - 0.5, top
+
+    # Half a gap short of that, the age is on the next line, still at the right, under the id and the tag.
+    here = at(parts + 2 * gap - gap / 2)
+    (name, tag, age), inner = here["top"], here["inner"]
+    assert same_line(name, tag) and not name["cut"] and tag["bottom"] <= age["top"], here["top"]
+    assert name["left"] == pytest.approx(inner["left"], abs=0.5) and age["right"] == pytest.approx(inner["right"], abs=0.5), here["top"]
+
+    # An empty spacer before the age, as the row used to have, is a third gap: with it the row that fitted does not.
+    page.evaluate("""(item) => { const spacer = document.createElement("span"); spacer.className = "spacer";
+      document.querySelector(`.f-card[data-item="${item}"] .f-age`).before(spacer); }""", item)
+    name, tag, _, age = at(fits)["top"]
+    assert same_line(name, tag) and tag["bottom"] <= age["top"], (name, tag, age)
     assert not page.errors
     page.close()
 

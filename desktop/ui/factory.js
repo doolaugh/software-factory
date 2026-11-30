@@ -37,7 +37,7 @@
     openPlan: new Set(),   // expanded sub-tasks in the open item's plan (see planRowKey), survives re-renders
     planIssues: {},        // issue id -> { loading } | { issue } | { error }: factory_issue() for each sub-task expanded since the item was opened
     seen: {},              // project -> { item id -> status }, to notice transitions
-    busy: new Set(),       // buttons mid-request
+    busy: new Set(),       // keys of the actions under way: see act() and actionBtn()
     describe: {},          // project -> text in the board's "describe a task" box
     timer: null,
     sig: {},               // region -> last rendered JSON, to skip identical re-renders
@@ -130,10 +130,55 @@
     return `<span class="slots" title="${p.busy} of ${p.max_agents} agent slots in use"><span class="pips">${pips}</span>${p.busy}/${p.max_agents} agents</span>`;
   }
 
+  /** Run one of the factory's actions under a key. While it runs the key is in F.busy: a second click is
+   *  ignored, and every button drawn for the key by actionBtn() is disabled and says so. The buttons are
+   *  drawn again when it starts and when it ends, whether it worked or failed. */
   async function act(key, fn) {
     if (F.busy.has(key)) return;
+    const held = keyboardAt();
     F.busy.add(key);
-    try { return await fn(); } catch { /* call() already showed it */ } finally { F.busy.delete(key); }
+    redrawAction(key, held);
+    try { return await fn(); } catch { /* call() already showed it */ } finally { F.busy.delete(key); redrawAction(key, held); }
+  }
+
+  /** The button (or, with `tag`, another element) that starts the action act() runs under `key`. Its state is
+   *  read from F.busy every time it is drawn, never kept on the element, so it survives the view being painted
+   *  again and a panel being closed and reopened. Busy, it is disabled and shows a spinner with `busy`, a short
+   *  word for what is happening, in place of `html`; `off` disables it as it is (something else is under way).
+   *  A control that stands for more than one action takes a list of keys, and is busy while any of them is.
+   *  `attrs` holds what routes its click, and stays while it is busy: an element that can't be disabled (the
+   *  pill on a backlog card) still hands its click to the action, where act() ignores it. */
+  function actionBtn(key, { cls, html, busy = "", attrs = "", off = false, tag = "button" }) {
+    const keys = [].concat(key);
+    const on = keys.some((k) => F.busy.has(k));
+    const disabled = !on && !off ? "" : tag === "button" ? " disabled" : ' aria-disabled="true"';
+    return `<${tag} class="${cls}" ${attrs} data-act="${esc(keys.join(" "))}"${on ? ' aria-busy="true"' : ""}${disabled}>${on ? `<span class="spinner"></span>${busy}` : html}</${tag}>`;
+  }
+
+  // Where action buttons are drawn, and what paints each again.
+  const ACTION_VIEWS = [
+    ["#f-tabs", () => renderHeader()],
+    ["#f-body", () => renderColumns()],
+    ["#f-drawer", () => (F.backlogItem ? renderBacklogDrawer() : renderDrawer())],
+    ["#f-review-foot", () => renderReviewFoot()],
+  ];
+
+  /** An action started or ended: paint again whatever is showing a button of its. Only that: a view without
+   *  one is left alone. `held` (keyboardAt) is where the keyboard was when the action started; a repaint
+   *  replaces that element, so the keyboard goes back to it when it has ended up nowhere. */
+  function redrawAction(key, held) {
+    const shown = `[data-act~="${CSS.escape(key)}"]`;
+    for (const [view, draw] of ACTION_VIEWS) if ($(shown, $(view))) draw();
+    if (!held || (document.activeElement && document.activeElement !== document.body)) return;
+    const el = $(held);
+    if (el && !$$(".modal").some((m) => !m.hidden && !m.contains(el))) el.focus({ preventScroll: true });
+  }
+
+  /** How to find the element the keyboard is on again once a repaint has replaced it: by its tag and its data attributes. */
+  function keyboardAt() {
+    const el = document.activeElement?.closest?.("#view-factory, #f-review-modal") && document.activeElement;
+    const data = el ? [...el.attributes].filter((a) => a.name.startsWith("data-")) : [];
+    return data.length ? el.tagName.toLowerCase() + data.map((a) => `[${a.name}="${CSS.escape(a.value)}"]`).join("") : null;
   }
 
   // ---------------------------------------------------------------- loading
@@ -312,9 +357,11 @@
 
   async function stopMergeAll() {
     const pid = F.project;
-    try { await call("factory_stop_merge_all", pid); } catch { return; }
-    toast("Stopped. Nothing else will merge on its own.");
-    await refresh();
+    await act(`stop-merge:${pid}`, async () => {
+      await call("factory_stop_merge_all", pid);
+      toast("Stopped. Nothing else will merge on its own.");
+      await refresh();
+    });
   }
 
   function startPolling() {
@@ -389,9 +436,12 @@
   function renderHeader() {
     const o = F.overview;
     const p = project();
-    const sync = `<button class="btn btn-secondary btn-sm btn-icon" data-f="sync" aria-label="Sync now" title="Sync now: check the tracker and start agents now instead of waiting for the next minute">${IC.sync}</button>`;
+    const sync = actionBtn("sync", { cls: "btn btn-secondary btn-sm btn-icon", attrs: 'data-f="sync" aria-label="Sync now" title="Sync now: check the tracker and start agents now instead of waiting for the next minute"', html: IC.sync });
     // Pause keeps its words while the row has room for them; fitTabs() leaves only the icon when it doesn't.
-    const pause = (action, on, label, title) => `<button class="btn btn-secondary btn-sm f-pause" data-f="${action}" aria-label="${label}" title="${title}">${on ? IC.play : IC.pause}<span class="lbl">${label}</span></button>`;
+    const pause = (action, on, label, title) => actionBtn("pause", {
+      cls: "btn btn-secondary btn-sm f-pause", attrs: `data-f="${action}" aria-label="${label}" title="${title}"`,
+      html: `${on ? IC.play : IC.pause}<span class="lbl">${label}</span>`, busy: `<span class="lbl">${on ? "Resuming…" : "Pausing…"}</span>`,
+    });
     const bar = (html) => { if (paint($("#f-tabs"), html, "tabs")) fitTabs(); };
     if (!p) {
       $("#f-title").textContent = o.needs.length ? `${o.needs.length} ${o.needs.length === 1 ? "thing needs" : "things need"} you` : "Nothing needs you";
@@ -555,7 +605,7 @@
     const when = working ? i.claimed_at : i.updated_at || i.created_at;
     return `
       <button class="f-card${i.item_id === F.item ? " active" : ""}${i.status === "CANCELLED" ? " dim" : ""}${fresh ? " enter" : ""}" data-item="${esc(i.item_id)}">
-        <div class="f-card-top"><span class="f-id">${esc(ref(i.item_id))}</span>${i.kind === "prd" ? '<span class="f-kind">PRD</span>' : ""}<span class="spacer"></span><span>${timeAgo(when)}</span></div>
+        <div class="f-card-top"><span class="f-id">${esc(ref(i.item_id))}</span>${i.kind === "prd" ? '<span class="f-kind">PRD</span>' : ""}<span class="f-age">${timeAgo(when)}</span></div>
         <div class="f-card-title">${esc(i.title || "(untitled)")}</div>
         ${i.status === "FAILED" && i.error ? `<div class="f-card-err">${esc(firstLine(i.error))}</div>` : ""}
         ${chips.length ? `<div class="f-card-foot">${chips.join("")}</div>` : ""}
@@ -567,7 +617,7 @@
   function mergeAllHtml(items) {
     if (F.mergingAll) return `<button class="btn btn-secondary btn-sm col-act" disabled><span class="spinner"></span>Merging…</button>`;
     const queued = items.filter((i) => i.automerge).length;
-    if (queued) return `<button class="btn btn-ghost btn-sm col-act" data-stop-merge-all title="${plural(queued, "pull request")} will merge as soon as ${queued === 1 ? "it" : "they"} can">Stop merging</button>`;
+    if (queued) return actionBtn(`stop-merge:${F.project}`, { cls: "btn btn-ghost btn-sm col-act", attrs: `data-stop-merge-all title="${plural(queued, "pull request")} will merge as soon as ${queued === 1 ? "it" : "they"} can"`, html: "Stop merging", busy: "Stopping…" });
     const n = items.filter(mergeable).length;
     return n > 1 ? `<button class="btn btn-secondary btn-sm col-act" data-merge-all title="Merge all ${n} pull requests; conflicts are resolved by an agent">Merge all</button>` : "";
   }
@@ -773,7 +823,7 @@
             <span class="f-id">${esc(ref(i.id))}</span>
             <span class="t">${esc(i.title || "(untitled)")}</span>
             <span class="pr">${i.prd ? '<span class="f-kind">PRD</span>' : ""}</span>
-            <span class="st"><span class="f-hand" data-backlog="hand" data-id="${esc(i.id)}" title="${i.prd ? "A planning agent breaks it into sub-tasks" : "Queue it for an agent now"}">${i.prd ? "Plan it" : "Hand to agents"}</span></span>
+            <span class="st">${handPillHtml(i)}</span>
           </button>`);
         empty = b.error ? `Couldn't read the tracker: ${esc(b.error)}` : `No open issues are waiting to be handed to the agents${p ? ` (ones without the “${esc(p.trigger_label)}” label)` : ""}.`;
       }
@@ -805,6 +855,20 @@
   // ---------------------------------------------------------------- backlog
   // Open issues in the tracker that nobody has handed to the agents yet. They are the
   // board's first column, so the whole life of an issue reads left to right.
+  /** The key a backlog issue's hand-off runs under: the panel's "Plan as PRD" has its own, so that the button
+   *  pressed is the one that says so. An issue is only ever handed over one way at a time (backlogAction).
+   *  Issue ids have no spaces in them, which is what lets actionBtn() list several keys on one element. */
+  const handKey = (id, prd = false) => `${prd ? "plan" : "hand"}:${id}`;
+
+  /** "Hand to agents" (for a PRD, "Plan it") on a backlog issue's card and on its row in "See all". It sits
+   *  inside the button that opens the issue, so it is not a button itself. */
+  function handPillHtml(i) {
+    return actionBtn([handKey(i.id), handKey(i.id, true)], {
+      tag: "span", cls: "f-hand", attrs: `data-backlog="hand" data-id="${esc(i.id)}" title="${i.prd ? "A planning agent breaks it into sub-tasks" : "Queue it for an agent now"}"`,
+      html: i.prd ? "Plan it" : "Hand to agents", busy: "Handing over…",
+    });
+  }
+
   function backlogColumnHtml() {
     const b = F.backlog;
     const p = project();
@@ -820,7 +884,7 @@
       <button class="f-card f-card-backlog${i.id === F.backlogItem ? " active" : ""}" data-backlog-card="${esc(i.id)}">
         <div class="f-card-top"><span class="f-id">${esc(ref(i.id))}</span>${i.prd ? '<span class="f-kind">PRD</span>' : ""}</div>
         <div class="f-card-title">${esc(i.title || "(untitled)")}</div>
-        <div class="f-card-foot"><span class="f-hand" data-backlog="hand" data-id="${esc(i.id)}" title="${i.prd ? "A planning agent breaks it into sub-tasks" : "Queue it for an agent now"}">${i.prd ? "Plan it" : "Hand to agents"}</span></div>
+        <div class="f-card-foot">${handPillHtml(i)}</div>
       </button>`;
     const empty = b.error ? `Couldn't read the tracker: ${esc(b.error)}`
       : `Issues not yet handed to the agents wait here: ones you save for later, or open on GitHub without the “${esc(p.trigger_label)}” label.`;
@@ -848,7 +912,10 @@
     if (!i) return void closeDrawer();   // handed over, closed or labelled elsewhere
     const p = project();
     const closing = F.busy.has(`close:${i.id}`);   // being closed in the tracker: nothing else can be started on it meanwhile
-    const btn = (action, label, cls, title = "") => `<button class="btn ${cls} btn-sm" data-backlog="${action}" data-id="${esc(i.id)}" title="${title}"${closing ? " disabled" : ""}>${label}</button>`;
+    const handing = F.busy.has(handKey(i.id)) || F.busy.has(handKey(i.id, true));   // one of the two buttons is handing it over: the other waits
+    const btn = (action, label, cls, title = "") => actionBtn(handKey(i.id, action === "prd"), {
+      cls: `btn ${cls} btn-sm`, attrs: `data-backlog="${action}" data-id="${esc(i.id)}" title="${title}"`, html: label, busy: "Handing over…", off: closing || handing,
+    });
     paint($("#f-drawer"), `
       <div class="dr-head">
         <div class="dr-top">
@@ -861,7 +928,7 @@
         <div class="dr-actions">
           ${btn("hand", i.prd ? "Plan it" : "Hand to agents", "btn-primary", i.prd ? "A planning agent breaks it into sub-tasks" : "One agent takes it from here to a pull request")}
           ${i.prd ? "" : btn("prd", "Plan as PRD", "btn-secondary", "Have a planning agent break this into sub-tasks instead")}
-          <span class="spacer"></span>${closing ? CLOSING_BTN : `<button class="dr-quiet" data-backlog="close" data-id="${esc(i.id)}" title="Close the issue in the tracker as not planned">Close issue</button>`}
+          <span class="spacer"></span>${closeBtnHtml(i.id, `data-backlog="close" data-id="${esc(i.id)}"`)}
         </div>
       </div>
       <div class="dr-main"><div class="dr-body">
@@ -882,7 +949,8 @@
     if (action === "close") return void closeIssue(F.project, id, issue.title, null);
     if (F.busy.has(`close:${id}`)) return;   // its card's "Hand to agents" still shows while it is being closed
     const prd = action === "prd";
-    await act(`hand:${id}`, async () => {
+    if (F.busy.has(handKey(id, !prd))) return;   // already being handed over the other way
+    await act(handKey(id, prd), async () => {
       await call("factory_hand_off", F.project, id, prd);
       toast(prd || issue.prd ? `${ref(id)} is queued for planning` : `${ref(id)} handed to the agents`, "success");
       F.backlog.issues = F.backlog.issues.filter((i) => i.id !== id);
@@ -1045,7 +1113,8 @@
   }
 
   // ---------------------------------------------------------------- model
-  /** The "Model" picker in a project form. `selected` is a model id; "" means the factory's default model. */
+  /** The "Model" picker in a project form. `selected` is a model id; "" means the factory's default model.
+      The Claude models are listed as they come; the OpenAI ones (`provider: "openai"`) follow in a group of their own. */
   function modelFieldHtml(selected) {
     const M = F.models;
     const list = M?.models || [];
@@ -1053,15 +1122,17 @@
     const fallback = M?.default?.model_id ? `Default model (${name(M.default.model_id)})` : "Default model";
     const custom = F.customModel || (!!selected && !!M && !list.some((m) => m.id === selected));
     const option = (value, label) => `<option value="${esc(value)}" ${!custom && value === selected ? "selected" : ""}>${esc(label)}</option>`;
+    const options = (models) => models.map((m) => option(m.id, `${m.name}${m.legacy ? " (legacy)" : ""}${m.scope === "global" ? " · global routing" : ""}`)).join("");
+    const openai = list.filter((m) => m.provider === "openai");
     return `
       <span>Model</span>
       <select ${custom ? "data-model-pick" : 'name="model_id" data-model-pick'}>
         ${option("", fallback)}
-        ${list.map((m) => option(m.id, `${m.name}${m.legacy ? " (legacy)" : ""}${m.scope === "global" ? " · global routing" : ""}`)).join("")}
+        ${options(list.filter((m) => m.provider !== "openai"))}${openai.length ? `<optgroup label="OpenAI GPT">${options(openai)}</optgroup>` : ""}
         ${!M && selected ? option(selected, selected) : ""}
         <option value="__other" ${custom ? "selected" : ""}>Other model id…</option>
       </select>
-      ${custom ? `<input name="model_id" class="code" value="${esc(selected)}" placeholder="us.anthropic.claude-sonnet-5-5" spellcheck="false" style="margin-top:6px">` : ""}
+      ${custom ? `<input name="model_id" class="code" value="${esc(selected)}" placeholder="Bedrock model id or inference profile" spellcheck="false" style="margin-top:6px">` : ""}
       <small>${custom ? "Any Bedrock model id or inference profile your account can call."
         : "The model this project's agents think with. The default is the one set in Settings, and follows it when that changes."}</small>`;
   }
@@ -1529,6 +1600,10 @@
     const working = i.status === "CLAIMED" || i.status === "RUNNING";
     const closing = F.busy.has(`close:${i.item_id}`);   // being closed in the tracker: nothing else can be started on it meanwhile
     const btn = (action, label, cls = "btn-secondary", icon = "") => `<button class="btn ${cls} btn-sm" data-item-action="${action}"${closing ? " disabled" : ""}>${icon}${label}</button>`;
+    // The ones that call the factory: `key` is what itemAction() runs them under, `busy` what they say meanwhile.
+    const run = (key, busy, action, label, cls = "btn-secondary", icon = "") => actionBtn(`${key}:${i.item_id}`, {
+      cls: `btn ${cls} btn-sm`, attrs: `data-item-action="${action}"`, html: `${icon}${label}`, busy, off: closing,
+    });
     const actions = [];
     const diff = i.artifacts.filter((a) => a.name === "diff.patch").sort((x, y) => Number(y.attempt) - Number(x.attempt))[0];   // the latest run's
     // Reviewing happens in the app: the diff, comments on its lines, and the pull request's open/merge button.
@@ -1536,23 +1611,24 @@
     else if (diff || i.pr_number) actions.push(btn("review", "View changes", "btn-ghost", ICONS.file));
     if (i.status === "IN_REVIEW" && !i.rework_exhausted) actions.push(btn("fix", "Request changes", "btn-secondary", ICONS.pencil));
     if ((working || i.status === "READY") && i.kind !== "prd") actions.push(btn("fix", "Send note to agent", "btn-secondary", ICONS.pencil));
-    if (i.status === "FAILED" || i.status === "CANCELLED") actions.push(btn("retry", "Retry", "btn-primary", IC.sync));
+    if (i.status === "FAILED" || i.status === "CANCELLED") actions.push(run("retry", "Retrying…", "retry", "Retry", "btn-primary", IC.sync));
     if (i.status === "FAILED" && i.kind !== "prd") actions.push(btn("fix", "Retry with instructions", "btn-secondary", ICONS.pencil));
     if (i.pr_url) actions.push(btn("open-pr", `PR #${i.pr_number} on GitHub`, "btn-ghost", IC.link));
-    if (working) actions.push(btn("stop", "Stop agent", "btn-secondary", IC.close));
-    if (i.status === "READY") actions.push(btn("stop", "Remove from queue", "btn-secondary", IC.close));
+    if (working) actions.push(run("cancel", "Stopping…", "stop", "Stop agent", "btn-secondary", IC.close));
+    if (i.status === "READY") actions.push(run("cancel", "Removing…", "stop", "Remove from queue", "btn-secondary", IC.close));
     const unreleased = i.plan_detail.filter((s) => !s.status).length;
-    if (i.status === "PLANNED" && unreleased) actions.push(F.busy.has(`approve:${i.item_id}`)
-      ? '<button class="btn btn-primary btn-sm" disabled><span class="spinner"></span>Releasing…</button>'
-      : btn("approve", `Approve plan (${unreleased})`, "btn-primary", ICONS.check));
+    if (i.status === "PLANNED" && unreleased) actions.push(run("approve", "Releasing…", "approve", `Approve plan (${unreleased})`, "btn-primary", ICONS.check));
     if (i.pr_number || i.awaiting_approval) actions.push(btn("ask", "Try it locally", "btn-secondary", ICONS.terminal));
     const github = !!project(pid)?.has_backlog;   // every tracker that lists a backlog can also close issues
     const quiet = [];   // ways to drop the item sit beside the tabs, out of the way of the main actions
     if (["FAILED", "IN_REVIEW"].includes(i.status)) {
-      quiet.push(`<button class="dr-quiet" data-item-action="cancel"${closing ? " disabled" : ""} title="Take it back from the agents. The issue stays open${github ? " and returns to the Backlog column" : ""}.">${github ? "Move to backlog" : "Cancel"}</button>`);
+      quiet.push(actionBtn(`cancel:${i.item_id}`, {
+        cls: "dr-quiet", attrs: `data-item-action="cancel" title="Take it back from the agents. The issue stays open${github ? " and returns to the Backlog column" : ""}."`,
+        html: github ? "Move to backlog" : "Cancel", busy: github ? "Moving…" : "Cancelling…", off: closing,
+      }));
     }
     if (github && ["READY", "FAILED", "IN_REVIEW", "CANCELLED"].includes(i.status)) {
-      quiet.push(closing ? CLOSING_BTN : `<button class="dr-quiet" data-item-action="close-issue" title="Close the issue in the tracker as not planned">Close issue</button>`);
+      quiet.push(closeBtnHtml(i.item_id, 'data-item-action="close-issue"'));
     }
 
     const facts = [];
@@ -1727,17 +1803,14 @@
    *  each one, which takes a few seconds: the buttons say so meanwhile, and the result is what
    *  was really queued, not what was asked for. */
   async function releasePlan(pid, id, only) {
-    const redraw = () => { delete F.sig.drawer; if (F.item === id && F.itemProject === pid) renderDrawer(); };
-    const done = act(`approve:${id}`, async () => {
-      const r = await (only ? call("factory_approve", pid, id, only) : call("factory_approve", pid, id));
-      if (r.failed.length) toast(`Released ${plural(r.released, "sub-task")}; ${r.failed.map((f) => `${ref(f.id)} wasn't (${f.reason})`).join(", ")}`, "error");
-      else toast(`Released ${plural(r.released, "sub-task")} to the agents`, "success");
-      if (r.released) world?.celebrate();
+    await act(`approve:${id}`, async () => {
+      try {
+        const r = await (only ? call("factory_approve", pid, id, only) : call("factory_approve", pid, id));
+        if (r.failed.length) toast(`Released ${plural(r.released, "sub-task")}; ${r.failed.map((f) => `${ref(f.id)} wasn't (${f.reason})`).join(", ")}`, "error");
+        else toast(`Released ${plural(r.released, "sub-task")} to the agents`, "success");
+        if (r.released) world?.celebrate();
+      } finally { await refresh(); }   // still busy while the plan is read back: the buttons never show what was true before
     });
-    redraw();                 // the key is in F.busy by now: show it
-    await done;
-    await refresh();
-    redraw();
   }
 
   async function itemAction(action) {
@@ -1762,7 +1835,10 @@
         world?.celebrate();
       });
     } else if (action === "retry") {
-      await act(`retry:${id}`, async () => { await call("factory_retry", pid, id); toast(`${ref(id)} is queued again`, "success"); });
+      return void act(`retry:${id}`, async () => {
+        try { await call("factory_retry", pid, id); toast(`${ref(id)} is queued again`, "success"); }
+        finally { await refresh(); }   // still busy while the item is read back: Retry never shows as it was in between
+      });
     } else if (action === "close-issue") {
       return void closeIssue(pid, id, i.title, i.status === "IN_REVIEW" ? i.pr_number : null);
     } else if (action === "stop") {
@@ -1785,17 +1861,14 @@
     refresh();
   }
 
-  /** The "Close issue" button while the tracker is closing the issue. */
-  const CLOSING_BTN = '<button class="dr-quiet" disabled><span class="spinner"></span>Closing…</button>';
+  /** A panel's "Close issue": "Closing…" while the tracker is closing the issue. `attrs` is what routes its click. */
+  const closeBtnHtml = (id, attrs) => actionBtn(`close:${id}`, {
+    cls: "dr-quiet", attrs: `${attrs} title="Close the issue in the tracker as not planned"`, html: "Close issue", busy: "Closing…",
+  });
 
   /** Drop an issue for good: closed on GitHub as not planned, gone from the board. The tracker is
    *  written to up to three times, which takes a few seconds: the open panel's button says so meanwhile. */
   async function closeIssue(pid, id, title, prNumber) {
-    const redraw = () => {   // whichever panel shows this issue: an item's, or a backlog issue's
-      delete F.sig.drawer;
-      if (F.item === id && F.itemProject === pid) renderDrawer();
-      else if (F.backlogItem === id && F.project === pid) renderBacklogDrawer();
-    };
     const ok = await confirmDialog({
       title: `Close ${ref(id)}?`,
       body: `“${title || "(untitled)"}” is closed in ${TRACKER_LABEL[project(pid)?.tracker_type] || "the tracker"} as not planned and leaves the board. You can reopen it there.`,
@@ -1805,7 +1878,7 @@
     });
     if (!ok) return;
     const closePr = !!prNumber && $("#confirm-option").checked;
-    const done = act(`close:${id}`, async () => {
+    await act(`close:${id}`, async () => {
       const r = await call("factory_close_issue", pid, id, closePr);
       if (r.pr_error) toast(`Closed ${ref(id)}, but pull request #${prNumber} couldn't be closed: ${r.pr_error}`, "error");
       else toast(`Closed ${ref(id)}${r.pr_closed ? ` and pull request #${prNumber}` : ""}`);
@@ -1814,9 +1887,6 @@
       renderColumns();
       await Promise.all([refresh(), loadBacklog(true)]);
     });
-    redraw();                 // the key is in F.busy by now: show it
-    await done;
-    redraw();                 // it failed and the panel is still open: the button is back
   }
 
   const FILE_STATUS = { A: "new file", D: "deleted", R: "renamed", M: "" };
@@ -2009,7 +2079,7 @@
     return `
       <section class="dr-section"><h5>Plan</h5>
         <div class="plan">${i.plan.map(row).join("")}</div>
-        ${open.length ? `<div class="plan-actions"><span class="muted">Untick what shouldn’t start yet. A task brings the tasks it depends on with it.</span>${releasing ? '<button class="btn btn-primary btn-sm" disabled><span class="spinner"></span>Releasing…</button>' : `<button class="btn btn-primary btn-sm" data-item-action="approve-some" ${picks.size && !F.busy.has(`close:${i.item_id}`) ? "" : "disabled"}>Release ${picks.size} of ${open.length}</button>`}</div>` : ""}
+        ${open.length ? `<div class="plan-actions"><span class="muted">Untick what shouldn’t start yet. A task brings the tasks it depends on with it.</span>${actionBtn(`approve:${i.item_id}`, { cls: "btn btn-primary btn-sm", attrs: 'data-item-action="approve-some"', html: `Release ${picks.size} of ${open.length}`, busy: "Releasing…", off: !picks.size || F.busy.has(`close:${i.item_id}`) })}</div>` : ""}
       </section>`;
   }
 
@@ -2236,7 +2306,8 @@
     if (!d) return;
     const n = R.comments.length;
     let primary = "";
-    if (i.awaiting_approval) primary = '<button class="btn btn-primary" data-rv="open-pr">Open pull request</button>';
+    const [opening, sending] = [`pr:${i.item_id}`, `rework:${i.item_id}`];   // what reviewAction() runs the two under: while one is, the other waits
+    if (i.awaiting_approval) primary = actionBtn(opening, { cls: "btn btn-primary", attrs: 'data-rv="open-pr"', html: "Open pull request", busy: "Opening…", off: F.busy.has(sending) });
     else if (i.status === "IN_REVIEW" && d.pr_number && d.state === "open") {
       const opt = (v, label) => `<option value="${v}" ${R.method === v ? "selected" : ""}>${label}</option>`;
       primary = `<select id="f-review-method" aria-label="How to merge">${opt("squash", "Squash and merge")}${opt("merge", "Merge commit")}${opt("rebase", "Rebase and merge")}</select>
@@ -2255,7 +2326,7 @@
     $("#f-review-foot").innerHTML = canComment()
       ? `<textarea id="f-review-text" rows="2" placeholder="${n ? "Anything to add to your line comments? (optional)" : "Click a line number to comment on that line, or say here what should change…"}">${esc(R.text || "")}</textarea>
          <div class="rv-actions"><span class="muted">${n ? `${plural(n, "line comment")} will go to the agent` : ""}</span><span class="spacer"></span>
-           <button class="btn btn-secondary" data-rv="request">Request changes</button>${primary}</div>`
+           ${actionBtn(sending, { cls: "btn btn-secondary", attrs: 'data-rv="request"', html: "Request changes", busy: "Sending…", off: F.busy.has(opening) })}${primary}</div>`
       : `<div class="rv-actions"><span class="muted">${i.status === "IN_REVIEW" ? "This item has been reworked as many times as the project allows." : `This item is ${(STATUS_LABEL[i.status] || i.status).toLowerCase()}; there is nothing to decide here.`}</span><span class="spacer"></span>${primary}</div>`;
   }
 
@@ -2281,12 +2352,16 @@
         if (!text && !R.comments.length) return void toast("Comment on a line, or say what should change.", "error");
         const lines = R.comments.map((c) => `- \`${c.path}:${c.line}\`${c.removed ? " (a removed line)" : ""} \`${c.code.trim().slice(0, 140)}\`: ${c.text}`);
         const feedback = [text, lines.length ? `Comments on specific lines:\n${lines.join("\n")}` : ""].filter(Boolean).join("\n\n");
-        await call("factory_tell_agent", R.pid, R.id, feedback, false);
-        done(`${ref(R.id)} is queued for an agent to rework`);
+        await act(`rework:${R.id}`, async () => {
+          await call("factory_tell_agent", R.pid, R.id, feedback, false);
+          done(`${ref(R.id)} is queued for an agent to rework`);
+        });
       } else if (action === "open-pr") {
-        const r = await call("factory_open_pr", R.pid, R.id);
-        done(`Opened pull request #${r.pr_number}`);
-        world?.celebrate();
+        await act(`pr:${R.id}`, async () => {
+          const r = await call("factory_open_pr", R.pid, R.id);
+          done(`Opened pull request #${r.pr_number}`);
+          world?.celebrate();
+        });
       } else if (action === "merge") {
         if (!R.confirmMerge) { R.confirmMerge = true; return void renderReviewFoot(); }
         R.merging = true;
@@ -2562,12 +2637,9 @@
     }
     if (action === "sync") {
       return void act("sync", async () => {
-        el.disabled = true;
-        try {
-          const r = await call("factory_sync");
-          toast(r.paused ? "The factory is paused, so nothing was started." : `Synced ${plural(r.synced || 0, "project")}, started ${plural(r.started || 0, "agent")}${r.reaped ? `, reassigned ${r.reaped}` : ""}.`, "success");
-          await Promise.all([refresh(), F.tab === "board" || seeingAll("backlog") ? loadBacklog(true) : null]);
-        } finally { el.disabled = false; }
+        const r = await call("factory_sync");
+        toast(r.paused ? "The factory is paused, so nothing was started." : `Synced ${plural(r.synced || 0, "project")}, started ${plural(r.started || 0, "agent")}${r.reaped ? `, reassigned ${r.reaped}` : ""}.`, "success");
+        await Promise.all([refresh(), F.tab === "board" || seeingAll("backlog") ? loadBacklog(true) : null]);
       });
     }
     if (action === "pause-all") {

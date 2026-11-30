@@ -20,7 +20,7 @@
     identity: null,       // setup_use_account() result once the account is confirmed
     checks: null, deploy: null,
     accounts: null,       // setup_github_accounts(): the GitHub tokens stored in this AWS account, by whose they are
-    models: null,         // setup_models(): the Claude models this account can use, for the picker
+    models: null,         // setup_models(): the models this account can use, for the picker
     customModel: false,   // "Other model id" chosen in the picker
     lines: [], logOpen: false, timer: null, busy: false, done: false,
     hasProjects: false,   // set when setup finishes: a redeploy keeps the projects already connected
@@ -111,7 +111,7 @@
     const blocked = W.checks && !complete.requirements();
     return `
       <h1>A few things the deploy needs</h1>
-      <p class="setup-lede">The agent's sandbox image is built on this Mac and uploaded to your account, so Docker has to be running. Agents think with a Claude model on Amazon Bedrock, which your account has to have access to.</p>
+      <p class="setup-lede">The agent's sandbox image is built on this Mac and uploaded to your account, so Docker has to be running. Agents think with a model on Amazon Bedrock, which your account has to have access to.</p>
       <div class="setup-card">
         ${rows}
         ${modelPickerHtml()}
@@ -123,21 +123,27 @@
   const FAMILY_NOTE = {
     fable: "Most capable", mythos: "Most capable, for approved organizations", opus: "Strongest reasoning",
     sonnet: "Balanced speed and quality", haiku: "Fastest and cheapest",
+    gpt: "OpenAI models served by Bedrock",
   };
 
-  /** The model agents think with: every Claude model from 4.5 on that Bedrock offers this account. */
+  /** The model agents think with, from the models Bedrock offers this account: the Claude models in a group for
+      each family, then the OpenAI ones in a group of their own. An entry with no `provider` is a Claude model.
+      The list comes ordered, and is grouped here, never sorted. */
   function modelPickerHtml() {
     const M = W.models;
     const current = W.state.model_id;
-    if (!M) return `<div class="su-model"><b>Model</b><div class="loading" style="justify-content:flex-start">${spinner}Listing the Claude models on Bedrock…</div></div>`;
+    if (!M) return `<div class="su-model"><b>Model</b><div class="loading" style="justify-content:flex-start">${spinner}Listing the models on Bedrock…</div></div>`;
     const known = M.models.some((m) => m.id === current);
     const custom = W.customModel || (!known && !!current);
+    const openai = M.models.filter((m) => m.provider === "openai");
     const groups = {};
-    for (const m of M.models) (groups[m.family] ||= []).push(m);
-    const options = Object.entries(groups).map(([family, list]) => `
-      <optgroup label="Claude ${esc(family[0].toUpperCase() + family.slice(1))} · ${esc(FAMILY_NOTE[family] || "")}">
+    for (const m of M.models) if (m.provider !== "openai") (groups[m.family] ||= []).push(m);
+    const group = (label, list) => `
+      <optgroup label="${esc(label)}">
         ${list.map((m) => `<option value="${esc(m.id)}" ${!custom && m.id === current ? "selected" : ""}>${esc(m.name)}${m.legacy ? " (legacy)" : ""}${m.scope === "global" ? " · global routing" : ""}</option>`).join("")}
-      </optgroup>`).join("");
+      </optgroup>`;
+    const options = Object.entries(groups).map(([family, list]) => group(`Claude ${family[0].toUpperCase() + family.slice(1)} · ${FAMILY_NOTE[family] || ""}`, list)).join("")
+      + (openai.length ? group(`OpenAI GPT · ${FAMILY_NOTE.gpt}`, openai) : "");
     const chosen = M.models.find((m) => m.id === current);
     return `
       <div class="su-model">
@@ -145,10 +151,10 @@
           <select id="su-model-pick">${options}<option value="__other" ${custom ? "selected" : ""}>Other model id…</option></select>
           <small>${M.error ? `Couldn't list the models (${esc(M.error)}). Enter a model id instead.`
             : custom ? "Any Bedrock model id or inference profile your account can call."
-            : `${esc(chosen ? FAMILY_NOTE[chosen.family] || "" : "")}. Inference profile <code>${esc(current)}</code>. The check above confirms your account can call it.`}</small>
+            : `${esc(chosen ? FAMILY_NOTE[chosen.provider === "openai" ? "gpt" : chosen.family] || "" : "")}. Inference profile <code>${esc(current)}</code>. The check above confirms your account can call it.`}</small>
           <small>Agents use this model unless their project chooses another: each project can override it when you connect it or in its Configuration tab. You can change the default at any time in Settings, without redeploying.</small>
         </label>
-        ${custom || M.error ? `<label class="field"><span>Model id</span><input id="su-model" class="code" value="${esc(current)}" spellcheck="false" placeholder="us.anthropic.claude-sonnet-5-5"></label>` : ""}
+        ${custom || M.error ? `<label class="field"><span>Model id</span><input id="su-model" class="code" value="${esc(current)}" spellcheck="false" placeholder="Bedrock model id or inference profile"></label>` : ""}
       </div>`;
   }
 

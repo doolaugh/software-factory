@@ -222,6 +222,18 @@ In order:
    item in the same write as the claim. If the sandbox can't be started, the item goes back to
    `READY` and the slot is released.
 
+   The payload a sandbox starts with carries `deps_cache`: the `key`, `sha256` and `bytes` of the
+   project's current dependency cache archive (what a sandbox last recorded on the project record
+   as `deps_cache`), and a `url` to download it from. The URL is a presigned GET for the one object
+   `deps/<project id>/<key>/<sha256>.tgz`, valid for 15 minutes (`DEPS_LINK_SECONDS`) and signed by
+   the Lambda role, which may read `deps/*`. The sandbox's own role still cannot read the bucket,
+   only write to it, so one project's sandbox can't fetch another project's packages; like the
+   links to a failed attempt's work (section 15), this link is the only way it gets the archive.
+   The dispatcher builds the object key itself and signs it only when the recorded key and checksum
+   are plain hex, because sandboxes can write the table. With `cache_dependencies` off, no cache
+   recorded, or a PRD (planning installs nothing), `deps_cache` is None and no link is sent; the
+   same when signing fails, which never holds up the dispatch.
+
    A queued item held by a dependency carries `factory:blocked` on its issue, so people watching
    the tracker see why it isn't moving. The dispatcher adds the label the first time it finds the
    item waiting and notes on the item that it is there (`blocked_label`), so later ticks call the
@@ -345,8 +357,11 @@ The code always lives on GitHub whatever the tracker, so pull requests and CI al
   the container to Bedrock.
 
 The sandbox's IAM role can: call Bedrock models, read its GitHub tokens from Secrets Manager, read
-and write the factory table, put objects under `runs/` in the bucket (it cannot read them back),
-and write logs and metrics.
+and write the factory table, put objects under `runs/` and `deps/` in the bucket (it cannot read
+either back, or list them), and write logs and metrics. `deps/` is the dependency cache: archives
+of installed dependencies, `deps/<project>/<key>/<sha256>.tgz`. They are big enough to be uploaded
+in parts, so under `deps/` the role may also abort a multipart upload, which is how a failed
+upload clears its parts.
 
 The same container also serves interactive sessions (a person chatting with one agent from the CLI
 or the desktop app's session view): `prompt`, `diff`, `exec`, `preview` and `open_pr` actions. While
@@ -542,7 +557,7 @@ is told before the budget is gone, while there is still enough left to land some
 
 ## 10. Checks and the baseline
 
-`agent/checks.py`, `agent/baseline.py`.
+`agent/checks.py`, `agent/baseline.py`, `agent/depcache.py`.
 
 **Which checks.** First match wins:
 
@@ -678,6 +693,108 @@ final. When the results were reused there is nothing to run alongside, and the r
 - **Tokens.** Every review's usage is added to the run's total, counted as a review round or not.
 - **The cost, accepted:** when checks fail quickly the round waits for the review before the agent
   is sent back, and that review's tokens are spent on a diff that is about to change.
+
+### The dependency cache
+
+The installs above run in a fresh sandbox at the start of every run. What they produce depends only
+on the manifests, the commands and the sandbox, so it can be kept in S3 and unpacked by a later
+run. `agent/depcache.py` holds the decisions: `plan(root, setup, source, project)` takes what
+`checks.load` returned and answers with the key, the directories that hold the result, and the
+setup commands that need not run after a restore. Or with `None`: this setup is not cached. It
+reads the manifests and the environment and writes nothing. Making an archive and unpacking one
+are separate functions, at the end of this section; the S3 part is not written yet.
+
+**The key** is the first 40 hex characters of a SHA-256 over:
+
+- a format version (`depcache.VERSION`), to be raised when what an archive holds changes;
+- the sandbox image's id (`FACTORY_IMAGE_ID`): another image is another Node, another Python;
+- the setup commands, all of them, in order;
+- the name and content hash of each file that determines the result, in a fixed order. Node:
+  `package.json`, the lockfile in use (`package-lock.json` or `pnpm-lock.yaml`), and `.npmrc` if
+  there is one. Python: `requirements.txt`, `requirements-dev.txt`, `dev-requirements.txt`,
+  `pyproject.toml`, `setup.py`, `setup.cfg` and `uv.lock`, those that exist.
+
+The files are read from the working tree, not from git. Unlike the baseline's key there is no tree
+hash in it: editing source files doesn't change what gets installed, so it doesn't change the key.
+
+**Nothing is invalidated.** Any of those changing is a different key, and an entry under the old
+one is simply never found again. No code has to notice that a lockfile changed.
+
+**Which setups are covered.** All of this has to hold, or `plan` returns `None`:
+
+- `FACTORY_IMAGE_ID` is set (the baseline's rule).
+- The setup was detected, and every command in it is one the factory writes itself. They are
+  recognised by their text: `npm ci`, `pnpm install --frozen-lockfile`, and the Python installs
+  exactly as `checks._python` produces them (`uv pip install -q ... || pip install -q ...`,
+  `pip install -q ...`, and `python -c 'import pytest' 2>/dev/null || ...`, for a requirements
+  file, the project with its extras, a dependency group, or pytest). One command that is anything
+  else and nothing is cached, the recognised ones included.
+- At least one directory comes out of it. A Go or Rust project has no setup commands and no plan.
+
+Not covered, and why:
+
+- **A project with setup commands of its own**: checks or `setup` in the project's configuration,
+  or `.cloudagent/factory.json`. Nothing is known about what such a command writes, or where, so
+  there is no telling which directories would have to be kept. This holds even for a `setup` entry
+  that reads like a detected install.
+- **yarn** (`yarn install --frozen-lockfile`): not handled.
+- **npm without a lockfile** (`npm install`): the result is whatever the registry serves that day,
+  which no key made from the files can stand for.
+- **Node workspaces**: a `workspaces` field in `package.json`, or a `pnpm-workspace.yaml`. Only the
+  root `node_modules` is cached, and a workspace has more of them below it.
+- **A Node install that detection would not have written**: its lockfile isn't at the root,
+  `package.json` can't be read, or there are two of them.
+
+**What is cached.**
+
+- *Node:* `<root>/node_modules`, under the name `node_modules`. The install command is listed in
+  the plan's `skip_on_hit`: the directory restored for the same lockfile is the one the install
+  would write. What a skipped install does not do is run the root package's own lifecycle scripts
+  (`prepare`, `postinstall`). `plan` does not look for them.
+- *Python:* not the installed packages. The image has no virtualenv (`UV_SYSTEM_PYTHON=1`), so they
+  go into the image's own Python, next to everything the image itself installed there. That
+  directory can't be replaced from an archive. What is cached is what the installers downloaded and
+  built: uv's cache as `uv-cache` and pip's as `pip-cache` (`UV_CACHE_DIR` and `PIP_CACHE_DIR` when
+  set, else `~/.cache/uv` and `~/.cache/pip`), each only if a setup command uses that installer.
+  `skip_on_hit` is empty: the install commands still run, and are served from the restored cache
+  without the downloads and the builds.
+
+That also makes the Python half forgiving. The key can't see a file that `requirements.txt`
+includes, or a new release of an unpinned dependency. Since the install runs every time, a cache
+that is behind costs one download, never a wrong package.
+
+A repository with both ecosystems gets both: `node_modules` and the installer caches in one plan,
+with only the Node install in `skip_on_hit`.
+
+**The frozen copy, packing and unpacking.** The cache is saved in the background, after the
+installs, while the agent is already working. By then the agent may be installing more packages,
+and build tools write into `node_modules`. So what is saved is not the working directories but a
+copy of them made in an instant. These are local operations in `agent/depcache.py`; nothing calls
+them yet, and S3 is not involved.
+
+- `freeze(plan, into)` makes a hard-link copy of each of the plan's directories that exists, at
+  `into/<name>`. Hard links, because they take no time and no space: the copy is new directories
+  with new names for the same files. A package added later, a file deleted and a file replaced
+  (written new, then renamed over the old one, which is how installers do it) are not in the copy.
+  **The caveat:** a file rewritten in place is the same file under both names, so that change does
+  reach the copy. Links are kept as links and never followed (pnpm and `node_modules/.bin` are
+  made of them). `node_modules/.cache` is left out: build tools keep their caches there, and they
+  are not dependencies. `into` has to be on the same filesystem and outside the checkout (beside
+  the workspace). If hard links can't be made, or there is nothing to copy, it returns `None` and
+  leaves nothing behind. There is no slow real copy instead.
+- `pack(frozen, archive)` runs `tar` into `gzip -1` under `nice -n 19` (and `ionice -c3` where
+  there is one): fast compression at the lowest priority, so the run doesn't feel it. It returns
+  the archive's SHA-256 and size. An archive over `depcache.MAX_ARCHIVE_BYTES` (1 GiB) is not
+  kept: packing stops when it gets there, the file is deleted and the answer is `None`. The same
+  if tar fails, which includes tar seeing a file change while it reads it.
+- `unpack(archive, plan, sha256)` **checks the checksum first.** A file whose SHA-256 is not the
+  expected one is never opened as an archive. Then each top-level name goes into its directory:
+  `node_modules` replaces one that is there, the installer caches are merged into and keep the
+  files they already have. A member with an absolute path, a `..`, a top-level name the plan
+  doesn't have, or a path that passes through a link is refused, so nothing is written outside
+  those directories. Any failure raises `CacheError` and removes the `node_modules` it had begun,
+  so the caller can install as usual.
+- `discard(...)` removes a frozen copy or an archive.
 
 ## 11. Leaving the sandbox: publishing
 
@@ -907,6 +1024,21 @@ Things in it that aren't obvious:
   hidden for 30 seconds (`_factory_closed`); otherwise it would reappear in Backlog and then vanish.
 - **Repainting.** The item panel is redrawn on a timer only when its HTML changed, and scroll
   positions inside it are saved and restored around a repaint.
+- **Action buttons draw their state from `F.busy`.** Every action that calls the factory runs
+  through `act(key, fn)` (`desktop/ui/factory.js`), which keeps the key in `F.busy` until the call
+  has returned and ignores a second click meanwhile. A button for such an action is rendered by one
+  helper, `actionBtn(key, …)`: while its key is in `F.busy` it is disabled and shows the spinner
+  with a short word for what is happening ("Handing over…", "Retrying…", "Closing…"), otherwise
+  it is the ordinary button. Nothing is kept on the DOM node, so the state survives the periodic
+  refresh painting the view again, and a panel being closed and reopened while the call runs. `act`
+  paints again whatever is showing a button of the key (the tab bar, the board or a "See all" list,
+  the open panel, the review's footer) when the action starts and when it ends, whether it worked
+  or failed, and puts the keyboard back where it was when a repaint replaced the element it was on.
+  A new button needs only to be rendered with `actionBtn` under the key its `act` call uses. An
+  action whose result has to be read back before the button can be drawn truthfully (Retry,
+  releasing a plan) does that read inside its `act`, so the button is never idle in between. The
+  buttons that are still drawn by hand are the ones with a flow of their own ("Merge all", the
+  review's two-step merge, "Draft issue") and the submit buttons of the forms.
 - **The checks view** reads `checks.json` and `checks-before.json` from the newest attempt, and
   shows each check as passed, failed, timed out, already failing, or not installed.
 - **The Assistant** (`assistant_api.py`) is a Bedrock model with tools that run on your Mac: read
@@ -952,6 +1084,21 @@ Things in it that aren't obvious:
   yet. A call the person stops is not counted: Bedrock reports usage at the end of a stream.
 - **Calls overlap.** What runs one at a time, what doesn't, and the two locks: "What waits for what"
   below.
+- **The check on a model for the agents** (`model_problem` in `setup_api.py`) is two Converse calls
+  of one output token each. The first is a plain "hi": if it fails, Bedrock won't run the model for this account (no access, a
+  wrong id, a retired model), and the message says to enable access in the Bedrock console or
+  choose another model. The second is the same request plus a `toolConfig` with one small tool
+  and no tool choice. The model doesn't have to call it; Bedrock only has to take the request. A
+  `ValidationException` here means the model takes no tool definitions, since the tool is the
+  only difference from the request that just passed, and an agent works through tools, so the
+  message says to choose another model and nothing about the console. Any other failure of the
+  second call (throttling, a timeout, access) is reported like a failure of the first: it
+  doesn't show that the model lacks tool support. Two places use it. `_require_model` raises
+  before a model is saved as the default (Settings' **Default model**, and the wizard when the
+  model is changed on a deployment that reads it live), so the model in use stays. The wizard's
+  **Bedrock model access** row (`setup_check_requirements`) shows which check failed and never
+  blocks a deploy. The chat's own model (`assistant_set_model`) and a project's `model_id` are
+  not checked.
 - **The Claude Code connector** (`mcp_server.py`) has its own part below.
 - **Notifications** (`notifier.py`). `osascript display notification` is attributed to Script
   Editor, so the app builds a tiny helper app of its own in `~/.cloudagent/notifier/` and posts
@@ -1068,6 +1215,12 @@ and hand work to the agents, without the desktop app being open.
 
 The image tag is always `:latest`, so it can't tell two builds apart. `FACTORY_IMAGE_ID` (the
 deployment's timestamp) is what does.
+
+The bucket has one expiry for everything in it: run artifacts and the dependency cache's archives
+under `deps/` are both deleted after `ArtifactRetentionDays` (30 by default). An expired archive
+is a cache miss and nothing worse: the next run installs normally and uploads a fresh one. A
+second lifecycle rule aborts multipart uploads left incomplete for a day, so an upload cut off by
+a sandbox ending leaves nothing behind.
 
 What takes effect when:
 
@@ -1192,6 +1345,7 @@ rules:
 | Sandbox idle / lifetime | 15 min / 8 h | `deploy/create_runtime.py` |
 | History kept | 90 days | `EVENT_TTL_DAYS` |
 | Baseline results kept | 7 days | `baseline.TTL_DAYS` |
+| Dependency cache archive, at most | 1 GiB (larger is not cached) | `depcache.MAX_ARCHIVE_BYTES` |
 
 Every project setting has a default in `factory/config.py` and can be overridden per project.
 
@@ -1227,9 +1381,16 @@ before it. Clone and install weren't recorded separately then; the `setup` histo
 - **Event sort keys are only second-precise.** Two events in the same second can come back in
   either order; compare `at`, and don't rely on position.
 - **The sandbox can write artifacts but not read them.** Anything a later sandbox needs to read
-  goes in the table, which is why the baseline cache lives there and not in S3. The one exception
-  is a failed attempt's work, too big for the table: the dispatcher hands the next sandbox signed
-  links to it (section 15). A test with a fake bucket won't notice a read the role doesn't allow.
+  goes in the table, which is why the baseline cache lives there and not in S3. There are two
+  exceptions, both too big for the table, and both reach the next sandbox as short-lived signed
+  links from the dispatcher, never through the sandbox's own role: a failed attempt's work
+  (section 15), and the dependency cache's archives under `deps/`. The Lambda role may read
+  exactly those names (`tests/test_deploy_permissions.py` holds both policies to this). A test
+  with a fake bucket won't notice a read the role doesn't allow. One known limit: all projects'
+  sandboxes share one IAM role, so any of them can write under any project's `deps/` prefix, as
+  any of them can already read and write any project's rows in the item table. The cache is no
+  more isolated between projects than the table is. What the write-only role does keep is that
+  no sandbox can read another project's packages from the bucket.
 - **A model that is working can send nothing for minutes.** Thinking is hidden by default and tool
   input is delivered whole. Don't tune a timeout around that; ask the model for a live stream
   (section 9). Three identical failures in three sandboxes are the signature of a task that hits the

@@ -1210,7 +1210,8 @@
     $("#set-mcp-copy").onclick = async () => { await copyText($("#set-mcp").textContent); toast("Copied. Paste it into Terminal.", "success"); };
   }
 
-  /** The Settings dialog's "Default model": the default for every project, changed in place. */
+  /** The Settings dialog's "Default model": the default for every project, changed in place.
+      The Claude models are listed as they come; the OpenAI ones (`provider: "openai"`) follow in a group of their own. */
   async function renderModelSetting() {
     const sel = $("#set-model"), note = $("#set-model-note");
     sel.disabled = true;
@@ -1224,8 +1225,10 @@
     }
     const models = listed.models || [];
     const option = (id, name) => `<option value="${esc(id)}" ${id === cur.model_id ? "selected" : ""}>${esc(name)}</option>`;
+    const options = (group) => group.map((m) => option(m.id, `${m.name}${m.legacy ? " (legacy)" : ""}${m.scope === "global" ? " · global routing" : ""}`)).join("");
+    const openai = models.filter((m) => m.provider === "openai");
     sel.innerHTML = (models.some((m) => m.id === cur.model_id) || !cur.model_id ? "" : option(cur.model_id, cur.model_id))
-      + models.map((m) => option(m.id, `${m.name}${m.legacy ? " (legacy)" : ""}${m.scope === "global" ? " · global routing" : ""}`)).join("");
+      + options(models.filter((m) => m.provider !== "openai")) + (openai.length ? `<optgroup label="OpenAI GPT">${options(openai)}</optgroup>` : "");
     sel.disabled = !cur.live;
     note.textContent = cur.live
       ? "Used by every project that doesn't set its own in its Configuration tab, and by Tasks. A change applies from the next run; nothing is redeployed."

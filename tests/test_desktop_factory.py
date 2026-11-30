@@ -920,6 +920,33 @@ def test_the_default_model_is_saved_in_the_factory_and_read_by_each_run(api, mon
     assert store.get_settings().get("paused") in (None, False)   # the pause switch shares the record and is untouched
 
 
+def test_a_default_model_that_takes_no_tool_definitions_is_not_saved(api, monkeypatch):
+    import boto3
+    from botocore.exceptions import ClientError
+
+    from desktop import setup_api
+
+    class Bedrock:
+        requests = []
+
+        def converse(self, **request):
+            self.requests.append(request)
+            if "toolConfig" in request and "text-only" in request["modelId"]:
+                raise ClientError({"Error": {"Code": "ValidationException", "Message": "This model doesn't support tool use."}}, "Converse")
+
+    real = boto3.client
+    monkeypatch.setattr(setup_api.boto3, "client", lambda service, **kw: Bedrock() if service == "bedrock-runtime" else real(service, **kw))
+    store.set_default_model("us.anthropic.claude-sonnet-5")
+
+    with pytest.raises(RuntimeError, match="doesn't accept tool definitions") as refused:
+        api.factory_set_default_model("acme.text-only-v1:0")
+    assert "Enable access" not in str(refused.value)
+    assert api.factory_default_model() == {"model_id": "us.anthropic.claude-sonnet-5", "live": True}     # the one before stays
+
+    assert api.factory_set_default_model("openai.gpt-oss-120b-1:0")["model_id"] == "openai.gpt-oss-120b-1:0"
+    assert ["toolConfig" in r for r in Bedrock.requests] == [False, True, False, True]
+
+
 def test_projects_are_listed_in_the_order_they_were_connected(api, monkeypatch):
     real = store._iso
     for name, stamp in (("zebra", "2031-03-01T00:00:00Z"), ("apple", "2031-04-01T00:00:00Z")):     # connected in this order
