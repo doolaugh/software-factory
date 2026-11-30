@@ -85,6 +85,13 @@ The item is the source of truth. Labels and comments on the tracker issue are a 
 looking at the tracker (`factory/board.py`): every write there is best effort and never fails the
 work it reports on.
 
+`store.table()` gives each thread its own handle on the table: a boto3 resource is not safe to share
+between threads, and a sandbox and the desktop app both read from several. `store.reset()` makes
+every thread build a new one the next time it asks. Code that points the store somewhere else
+changes `config.REGION` and `config.TABLE_NAME` first and calls `reset()` after, so no handle made
+from the old values is used again. In the desktop app a thread is one call from the window
+(section 16), so each call that reads the table opens a connection of its own.
+
 ## 3. The life of an item
 
 | Status | Meaning |
@@ -943,6 +950,8 @@ Things in it that aren't obvious:
   cache, and `output_tokens`. It is saved with the conversation, starts again with a new chat, and
   is returned by `assistant_open`, `assistant_poll` and `assistant_send`. The app does not show it
   yet. A call the person stops is not counted: Bedrock reports usage at the end of a stream.
+- **Calls overlap.** What runs one at a time, what doesn't, and the two locks: "What waits for what"
+  below.
 - **The Claude Code connector** (`mcp_server.py`) has its own part below.
 - **Notifications** (`notifier.py`). `osascript display notification` is attributed to Script
   Editor, so the app builds a tiny helper app of its own in `~/.cloudagent/notifier/` and posts
@@ -951,6 +960,48 @@ Things in it that aren't obvious:
 - **The demo server** (`python -m desktop.dev_server`) serves the real UI over the real `Api` on a
   pretend factory: moto for AWS, no network, a throwaway home folder. It is for reproducing UI
   behaviour in a browser, by hand or from a test.
+
+### What waits for what
+
+Every call from the window runs on its own thread, so calls overlap: the board polls every five
+seconds while a button's action is still running. `FactoryApi` has two locks for that.
+
+- **Actions run one at a time** (`_factory_lock`, taken by the `_locked` decorator). An action is
+  anything that changes the factory: hand off, file or close an issue, release a plan, open or merge
+  a pull request, retry, stop, send back, pause, save a project. The lock is held from start to
+  finish, tracker and code-host requests included, because the steps of an action belong together:
+  two actions never interleave, and the second of a double click runs after the first and meets
+  what it left (an item that is no longer failed, an issue already labelled).
+- **Reads take no lock on the way to the table.** The board, an item's panel, the overview, Activity,
+  Done, the backlog, one issue from the tracker and the chat's lookups all run while an action is in
+  the middle of its requests. Releasing a plan can take a minute, and a panel opened meanwhile must
+  not say "Loading" for that long. A read made during an action sees each item either before or
+  after one of the action's writes, which is what it sees whenever a Lambda writes: the table is
+  shared with the tick and the sandboxes, and conditional writes keep it right, not this lock.
+- **What the process remembers between calls has its own lock** (`_factory_state_lock`): the stack's
+  outputs (`_factory_stack`), the backlog cache (`_factory_backlogs`), the issues just closed
+  (`_factory_closed`), when GitHub may be asked about a conflict again (`_factory_conflict_checks`),
+  and where the factory package points (`config.REGION`, `TABLE_NAME`, `BUCKET_NAME`, which
+  `_factory()` and `setup_api.apply_aws` set, each followed by `store.reset()`). It is held for a few
+  statements: look something up, or put an answer in.
+- **Why that lock is never held across a request.** A request to AWS, a tracker or GitHub can take
+  seconds, and far longer when it is failing, and every view passes through this lock on each call.
+  Held while a request is out, it would stop the whole Factory view for as long as the request
+  takes. So the pattern is always: read under the lock, let go, ask, take the lock again to store
+  the answer. The answer may be out of date by then, and each place has its own way of telling:
+  - `_factory()` notes `_factory_switches` before it asks CloudFormation. If the account or region
+    was switched meanwhile, it throws the answer away and asks again.
+  - `factory_backlog` keeps hold of the project's entry in the cache while the tracker answers. An
+    action that changes the backlog drops that entry (`_backlog_changed`); the list is then shown
+    once and not cached.
+  - `_refresh_conflicts` claims the next check of an item before asking GitHub, so of two views
+    loading at once only one asks.
+- **Switching the account or region** (the setup wizard, `apply_aws`) changes the region, forgets the
+  stack and the backlogs and resets the store in one step under the state lock. From then on every
+  thread makes its next request to the table with a new handle, a call that was already running
+  included. The switch does not wait for a running action.
+- The order is always action lock, then state lock. Nothing takes the action lock while holding the
+  state lock.
 
 ### The Claude Code connector
 
@@ -1089,6 +1140,10 @@ they run, until it is merged.
   the adapters.
 - `tests/test_item_state.py` covers what each text reader says about an item's state (section 3),
   on the real desktop API over the table.
+- `tests/test_desktop_locking.py` runs desktop calls that overlap: reads while an action waits for
+  the tracker, two actions at once, a switch of region under threads that are reading. moto's tables
+  are not safe to use from two threads at once, so where calls really run together the mock answers
+  one request at a time.
 - `tests/test_desktop_*.py` cover the desktop API. Those that drive a page need Playwright and are
   skipped without it; `tests/test_dev_server.py` drives the demo server with the app's own headless
   browser client and needs only Chrome.
@@ -1156,6 +1211,14 @@ before it. Clone and install weren't recorded separately then; the `setup` histo
   Code that has just labelled an issue reads that issue and queues it (`sync.queue_issue`).
 - **Sync never moves an item an agent holds.** To take work away from a running agent, revoke the
   lock (`sync.stop`); don't write the status.
+- **A desktop method that only reads is not `@_locked`.** That lock is for actions and is held
+  through their tracker and GitHub requests, so a read that takes it shows "Loading" until the
+  slowest action is done. The other lock, `_factory_state_lock`, guards the caches and the `config`
+  values and is never held while a request is out: read under it, let go, ask, then take it again
+  to store the answer, having checked that the answer is still wanted (section 16). Don't read or
+  write `FactoryApi._factory_*` or `config.BUCKET_NAME` outside it.
+- **Change the config, then `store.reset()`.** The other way round, a thread can build its new
+  table handle from the old values in between and keep it.
 - **Don't print an item's `phase` next to its status.** It is the last thing a sandbox wrote, true
   only while an agent holds the item. Describe an item with `store.item_state` (section 3).
 - **Never retry the call that starts a sandbox.**
