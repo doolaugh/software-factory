@@ -16,9 +16,13 @@ KEPT = "Past conversations are kept until you delete them"
 
 # What app.js asks the Python side for (window.pywebview.api); anything else answers {}. Every save that reaches
 # it is kept in window.saves, and it refuses them all, as the real one refuses a bad number, while window.refuse is set.
+# It takes window.slow milliseconds over one. The form's Save answers with the whole config file, as the real one does;
+# window.calls has when each of the two began and ended.
 BRIDGE = """
+const config = { arn: "arn:aws:bedrock-agentcore:us-west-2:1:runtime/demo", region: "us-west-2", ui: {}, ...SAVED };
 const backend = {
-  get_settings: async () => ({ arn: "arn:aws:bedrock-agentcore:us-west-2:1:runtime/demo", region: "us-west-2", ui: {}, ...SAVED }),
+  get_settings: async () => ({ ...config }),
+  save_settings: async () => { window.calls.push("form"); return { ...config }; },
   list_sessions: async () => [], recent_repos: async () => [],
   factory_overview: async () => ({ connected: true, paused: false, projects: [], working: [], needs: [] }),
   factory_mcp_command: async () => ({ command: "claude mcp add software-factory" }),
@@ -26,20 +30,26 @@ const backend = {
   factory_default_model: async () => ({ model_id: "a-model" }), setup_models: async () => ({ models: [{ id: "a-model", name: "A model" }] }),
   assistant_set_history_days: async (days) => {
     window.saves.push(days);
+    window.calls.push("days");
+    if (window.slow) await new Promise((done) => setTimeout(done, window.slow));
+    window.calls.push("days done");
     if (window.refuse) throw new Error("ValueError: " + REFUSAL);
+    config.assistant_history_days = days;
     return days;
   },
 };
 window.pywebview = { api: new Proxy(backend, { get: (target, name) => target[name] || (async () => ({})) }) };
 window.saves = [];
+window.calls = [];
 """
 
 # The field as a person finds it, what has been saved, and the toasts on screen.
 STATE = """() => {
   const on = document.querySelector("#set-history-on"), days = document.querySelector("#set-history-days");
   const toasts = (kind) => [...document.querySelectorAll(`.toast.${kind}`)].map((t) => t.textContent.trim());
-  return { on: on.checked, days: days.value, locked: days.disabled, busy: on.disabled, saves: window.saves,
-           said: toasts("success"), errors: toasts("error"), open: !document.querySelector("#settings-modal").hidden };
+  return { on: on.checked, days: days.value, locked: days.disabled, busy: on.disabled, saves: window.saves, calls: window.calls,
+           said: toasts("success"), errors: toasts("error"), open: !document.querySelector("#settings-modal").hidden,
+           focus: document.activeElement.id || document.activeElement.tagName };
 }"""
 
 
@@ -189,5 +199,69 @@ def test_a_number_that_is_not_a_count_of_days_is_refused_without_turning_it_off(
     at = state(page, toasts=1)
     # An empty box or a 0 would otherwise be saved as "off" while the box is ticked.
     assert looks(at) == (True, "30", False) and at["saves"] == [] and at["errors"] == [REFUSAL] and at["said"] == [], at
+    assert page.errors == []
+    page.close()
+
+
+# ---- Enter, and the form's Save ------------------------------------------------------------------------------------
+# The number box is inside the Settings form, where Enter in a field presses Save: that would save the ARN and
+# region again, close the dialog and say "Settings saved", for a field the form does not save.
+
+def test_enter_in_the_number_box_saves_the_number_and_leaves_the_form_alone(browser):
+    page = open_settings(browser, assistant_history_days=30)
+    page.fill("#set-history-days", "45")
+    page.keyboard.press("Enter")
+    at = state(page, saves=1, toasts=1)
+    assert looks(at) == (True, "45", False) and at["saves"] == [45], at
+    assert at["said"] == ["Past conversations are deleted after 45 days without use"] and at["errors"] == [], at
+    assert at["open"] and "form" not in at["calls"], at       # the dialog is still open and save_settings was not called
+    assert at["focus"] == "set-history-days", at              # and the person is still in the box
+
+    page.keyboard.press("Enter")                              # nothing new to save
+    page.keyboard.press("Tab")                                # nor when the box is left: Enter has saved it
+    page.wait_for_timeout(150)
+    at = state(page)
+    assert at["saves"] == [45] and len(at["said"]) == 1 and at["open"] and "form" not in at["calls"], at
+    assert at["focus"] != "set-history-days" and page.errors == []
+    page.close()
+
+
+@pytest.mark.parametrize("typed", ["", "0", "3651"])
+def test_enter_on_a_number_that_is_refused_says_only_that(browser, typed):
+    page = open_settings(browser, assistant_history_days=30)
+    page.fill("#set-history-days", typed)
+    page.keyboard.press("Enter")
+    at = state(page, toasts=1)
+    assert looks(at) == (True, "30", False) and at["errors"] == [REFUSAL] and at["said"] == [], at   # no "Settings saved" after it
+    assert at["open"] and at["calls"] == [] and at["focus"] == "set-history-days", at
+    page.keyboard.press("Tab")                                # leaving the box, put back to 30, says nothing more
+    page.wait_for_timeout(150)
+    assert len(page.query_selector_all(".toast")) == 1 and page.errors == []
+    page.close()
+
+
+def test_enter_on_a_number_the_python_side_refuses_puts_it_back_with_the_dialog_open(browser):
+    page = open_settings(browser, assistant_history_days=30)
+    page.evaluate("window.refuse = true")
+    page.fill("#set-history-days", "45")
+    page.keyboard.press("Enter")
+    at = state(page, saves=1, toasts=1)
+    assert looks(at) == (True, "30", False) and at["errors"] == [REFUSAL] and at["said"] == [], at
+    assert at["open"] and "form" not in at["calls"] and at["focus"] == "set-history-days", at
+    page.close()
+
+
+def test_the_forms_save_waits_for_a_number_that_is_still_being_saved(browser):
+    # Typing a number and clicking Save leaves the box, which saves the number, and then submits the form.
+    # Both rewrite the same config file on the Python side, so they must not overlap.
+    page = open_settings(browser, assistant_history_days=30)
+    page.evaluate("window.slow = 300")
+    page.fill("#set-history-days", "45")
+    page.click("#settings-form [type=submit]")
+    page.wait_for_function("document.querySelector('#settings-modal').hidden")
+    assert page.evaluate("window.calls") == ["days", "days done", "form"]
+
+    page.click("#settings-btn")                               # and what the form's Save answered with has the number
+    assert looks(state(page)) == (True, "45", False)
     assert page.errors == []
     page.close()
