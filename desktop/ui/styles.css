@@ -1018,7 +1018,7 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
    the title and the error line break inside a long word, a chip's text and a long id are cut with an ellipsis, and the top
    row goes onto a second line (the id above the tag and the age) when a tracker's id is too long to share one. */
 .f-card-top { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; font-size: 11.5px; color: var(--text-faint); white-space: nowrap; }
-.f-card-top .spacer ~ * { margin-left: auto; }   /* the age stays at the right when it is on a line without the spacer */
+.f-card-top .f-age { margin-left: auto; }   /* the age ends the row, on the first line or on one below; no spacer before it, which would cost the row a second gap */
 .f-card-top .f-id { overflow: hidden; text-overflow: ellipsis; }
 .f-id { font: 650 11.5px var(--mono); color: var(--muted); }
 .f-kind { padding: 0 6px; border-radius: 5px; background: color-mix(in srgb, #6a47e8 16%, transparent); color: #6a47e8; font-size: 10px; font-weight: 800; letter-spacing: 0.04em; }

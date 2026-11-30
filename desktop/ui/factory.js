@@ -555,7 +555,7 @@
     const when = working ? i.claimed_at : i.updated_at || i.created_at;
     return `
       <button class="f-card${i.item_id === F.item ? " active" : ""}${i.status === "CANCELLED" ? " dim" : ""}${fresh ? " enter" : ""}" data-item="${esc(i.item_id)}">
-        <div class="f-card-top"><span class="f-id">${esc(ref(i.item_id))}</span>${i.kind === "prd" ? '<span class="f-kind">PRD</span>' : ""}<span class="spacer"></span><span>${timeAgo(when)}</span></div>
+        <div class="f-card-top"><span class="f-id">${esc(ref(i.item_id))}</span>${i.kind === "prd" ? '<span class="f-kind">PRD</span>' : ""}<span class="f-age">${timeAgo(when)}</span></div>
         <div class="f-card-title">${esc(i.title || "(untitled)")}</div>
         ${i.status === "FAILED" && i.error ? `<div class="f-card-err">${esc(firstLine(i.error))}</div>` : ""}
         ${chips.length ? `<div class="f-card-foot">${chips.join("")}</div>` : ""}
