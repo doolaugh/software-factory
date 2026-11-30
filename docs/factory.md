@@ -774,6 +774,30 @@ that. The same happens again whenever the dependencies on the base branch
 change (a new lockfile, say). Only a run that starts from the base branch
 saves; a rework of an open pull request never does.
 
+**Did a run use the cache?** Open the item and look at its **History** (or
+run `cloudagent factory show <project> <item>`). Every run on a task writes
+one entry there when its dependencies are in place. It starts with how long the clone
+took, `cloned in 4s; `, and then says one of these:
+
+| The entry says | What happened |
+| --- | --- |
+| `dependencies restored from the cache in 3s (download 5s, unpack 2s)` | The cache was used and nothing was installed (Node). |
+| `dependencies restored from the cache in 3s (download 5s, unpack 2s), then installed in 4s` | The cache was used and install commands still ran: a Python project, whose install is served from the restored cache, or a repo with both Node and Python. |
+| `dependencies installed in 40s (the cache was for different dependencies)` | The project has a cache, but not for what this run needs: the lockfile, the setup commands or the sandbox image changed since it was saved, or this is a rework of a branch with dependencies of its own. The run installed as usual. |
+| `dependencies installed in 40s (the cache could not be used: ...)` | The cache was the right one and could not be had: the download failed, its link had expired, or the archive was damaged. The reason is given, cut short if it is long. The run installed as usual. |
+| `dependencies installed in 40s` | No cache was involved: the setting is off, the project is not covered, or nothing has been saved yet. |
+
+The download starts before the clone and runs beside it, so "restored in" is
+only what the run had to wait for: the rest of the download once the clone
+was done, and the unpack. That is why the download's own time, in the
+brackets, can be the longer one. To see what a run saved, compare "restored
+in" with "installed in" on an earlier run of the same project.
+
+An entry that ends with `; saving them to the cache` is from a run that
+installed and is keeping the result for the runs after it. If a setup command
+failed, the entry says how many (`(1 of 2 commands failed)`), and nothing is
+saved.
+
 ## Steering it
 
 | From the tracker (comment) | From the CLI | Effect |

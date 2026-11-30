@@ -343,8 +343,9 @@ The code always lives on GitHub whatever the tracker, so pull requests and CI al
   AgentCore starts the container image in its own isolated microVM for that session. That is why
   one fixed workspace path (`/app/workspace`) is safe.
 - **The image is the whole sandbox.** Python 3.12, Node 22, git, build tools, headless Chromium (for
-  screenshots), ruff, uv, and the `agent/` and `factory/` code. A repo's own dependencies are installed
-  at the start of each run.
+  screenshots), ruff, uv, and the `agent/` and `factory/` code. A repo's own dependencies are not in
+  it: each run puts them in place at its start, restored from the project's dependency cache when
+  there is one for exactly what the run needs, installed otherwise (sections 8 and 10).
 - **The contract.** The container serves `POST /invocations` and `GET /ping` on port 8080
   (`BedrockAgentCoreApp`).
 - **A factory task runs in the background.** On a `factory_run` payload the container checks it is
@@ -418,10 +419,11 @@ Notes on each:
   waited for when it is not needed: the download before the installs, the upload after them. If
   the run ends before its installs (the clone failed, the lock was lost), `run()`'s `finally`
   discards the download. The `setup` history entry carries `deps_cache`: `key`, `outcome`
-  (`hit`, `mismatch`, `error` or `none`), `reason`, `download_seconds`, `unpack_seconds` and
-  `saving`; a setup command that was skipped is in `installs` with `restored: true` and 0 seconds.
-  With the setting off no download starts even when a link is there, nothing in `depcache` is
-  called, and the entry has no `deps_cache`.
+  (`hit`, `mismatch`, `error` or `none`), `reason`, `download_seconds`, `wait_seconds`,
+  `unpack_seconds` and `saving`; a setup command that was skipped is in `installs` with
+  `restored: true` and 0 seconds. Its message says the same in words (section 10 has the
+  wordings). With the setting off no download starts even when a link is there, nothing in
+  `depcache` is called, and the entry has no `deps_cache`.
 - **Saving the dependency cache.** With `cache_dependencies` on, a run whose installs all
   succeeded keeps what they produced for the runs after it (section 10). Right after the last
   setup command, `depcache.save` makes a hard-link copy of the installed directories beside the
@@ -702,14 +704,49 @@ For Python, detection installs the project with its conventional test extras (`d
 its dependency groups, and pytest itself if the repo lists it nowhere. The checks run the tests, so
 the tools have to be there.
 
-Those installs run at the start of every task, so detection uses `uv pip install` when the sandbox
-has uv, with the same `pip install` behind it (`uv ... || pip ...`) for a project uv won't install.
+Those installs run at the start of a task. The dependency cache below takes a Node install away
+when it has what the install would write; a Python install runs every time, against the restored
+installer cache when there is one. So detection uses `uv pip install` when the sandbox has uv,
+with the same `pip install` behind it (`uv ... || pip ...`) for a project uv won't install.
 The image sets `UV_SYSTEM_PYTHON=1` because there is no virtualenv in it. In the sandbox's base
 image this repo's install took 1.8 seconds with uv against 4.3 to 5.2 with pip, from an empty cache
 both times. Setup commands a project wrote itself are run exactly as written.
 
-Each run records how long this took: a `setup` entry in the item's history with the clone time and
-each install command's time.
+Each run records how long this took, and whether it installed at all: one `setup` entry in the
+item's history, written when the dependencies are in place. `factory_run.setup_message` builds its
+message from the entry's own data and from nothing else:
+
+| The run | The message, after `cloned in Ns; ` |
+| --- | --- |
+| had no cache to use: the setting is off, the setup is not covered, or there was no link (outcome `none`) | `dependencies installed in Ns` |
+| restored, and every setup command was skipped (Node) | `dependencies restored from the cache in Ns (download Ns, unpack Ns)` |
+| restored, and setup commands still ran (Python, or a repository with both) | `dependencies restored from the cache in Ns (download Ns, unpack Ns), then installed in Ns` |
+| was offered a cache for another key (`mismatch`) | `dependencies installed in Ns (the cache was for different dependencies)` |
+| could not have the cache for its key (`error`) | `dependencies installed in Ns (the cache could not be used: <reason>)` |
+
+"Restored in" is `wait_seconds + unpack_seconds`: what the run waited for. The download has been
+going since before the clone, so `download_seconds`, the transfer's own time, overlaps the clone
+and is given beside it, not added to it. "Installed in" is the sum of the setup commands that ran.
+The reason is the first `SETUP_REASON_CHARS` (100) characters of `deps_cache.reason`; the data has
+all of it. After any of these comes ` (k of n commands failed)` when setup commands failed, and
+`; saving them to the cache` when a save was started. Without a cache the message is exactly what
+it was before there was one. Nothing compares one time with another: the entry says what happened,
+and a slow restore is used like a fast one.
+
+The entry's data:
+
+- `clone_seconds`.
+- `installs`: one `{command, seconds, ok}` per setup command, in order. A command that was skipped
+  after a restore has `restored: true` and 0 seconds.
+- `deps_cache`, absent with `cache_dependencies` off and for a setup that is not covered and was
+  offered no link: `key` (this checkout's; absent when its setup is not covered), `outcome`
+  (`hit`, `mismatch`, `error`, `none`), `reason` (why, after `mismatch` and `error`),
+  `download_seconds` (how long the transfer took, or had taken when it was dropped),
+  `wait_seconds` (how much of that the run waited for after the clone), `unpack_seconds`, and
+  `saving` (whether a save was started).
+
+The desktop app shows the message in the item's History and has no details view for this entry;
+`cloudagent factory show <project> <item> -v` prints the data.
 
 **How a check runs.** `bash -lc <command>` in the checkout, its own process group, stdout and
 stderr kept apart, killed as a group on timeout (`check_timeout_seconds`, 900).
@@ -825,9 +862,9 @@ final. When the results were reused there is nothing to run alongside, and the r
 
 ### The dependency cache
 
-The installs above run in a fresh sandbox at the start of every run. What they produce depends only
-on the manifests, the commands and the sandbox, so it can be kept in S3 and unpacked by a later
-run. `agent/depcache.py` holds the decisions: `plan(root, setup, source, project)` takes what
+Without a cache, the installs above run in a fresh sandbox at the start of every run. What they
+produce depends only on the manifests, the commands and the sandbox, so it can be kept in S3 and
+unpacked by a later run. `agent/depcache.py` holds the decisions: `plan(root, setup, source, project)` takes what
 `checks.load` returned and answers with the key, the directories that hold the result, and the
 setup commands that need not run after a restore. Or with `None`: this setup is not cached. It
 reads the manifests and the environment and writes nothing. Making an archive and unpacking one
@@ -1613,7 +1650,38 @@ Every project setting has a default in `factory/config.py` and can be overridden
 Measured on this repo in November 2026, from claim to the agent's first prompt: the sandbox
 accepting the task took 1 to 3 seconds, clone and install about 10, and the baseline test run 94 to
 144. The baseline cache exists because of that last number, and the move to uv because of the one
-before it. Clone and install weren't recorded separately then; the `setup` history entry now does.
+before it. Clone and install weren't recorded separately then; the `setup` history entry now does,
+and says whether the dependencies were restored from the cache or installed (section 10).
+
+This repo's own Python install, with and without the restored installer cache, measured on
+30 November 2026 inside a factory sandbox (that day's image, uv 0.13.10, 2 CPUs), three times
+each:
+
+| | Seconds |
+| --- | --- |
+| The three detected setup commands, from empty uv and pip caches | 2.4 to 2.6 |
+| The same commands, with the cache the first install left restored | 1.0 |
+| `depcache.unpack` of that cache (112.5 MB packed, 304 MB and 7,800 files unpacked) | 2.2 to 2.3 |
+| `depcache.pack`, in the background of the run that saves | 4.5 |
+
+So the install itself is about 1.4 seconds faster from a restored cache, and unpacking the cache
+takes about 2.3: **for this repo a restore costs roughly a second more than it saves**, before any
+of the download the run still has to wait for after its clone. Python installs are cached because
+the install can't be skipped (section 10), which is only worth it for a project whose packages are
+slow to download or have to be built; this one's are some sixty prebuilt wheels that uv fetches
+in about a second. Nothing in the code compares the two times: a project like this one gains
+nothing from the setting, and a project's `setup` entries show which case it is in.
+
+How the numbers were taken: the setup commands `checks.load` detects for this repo, run with
+`bash -lc` as a run does, in a new virtualenv each time (`uv venv --seed`, `UV_SYSTEM_PYTHON`
+unset), with `UV_CACHE_DIR` and `PIP_CACHE_DIR` pointing at an empty directory; then that cache
+frozen, packed and unpacked into another empty directory with `depcache.freeze`, `pack` and
+`unpack`, and the commands run again in another new virtualenv against it. Two things are not in
+them. The virtualenv starts with nothing installed, while the image's own Python, where a real run
+installs, already has the packages the agent itself needs, so a real run downloads less and both
+install times are upper bounds. And the transfer of the archive from S3 could not be measured
+from inside the sandbox, which may not read the bucket: it runs beside the clone, and what is left
+of it afterwards is the `wait_seconds` of a real run's `setup` entry.
 
 ## 20. Things that are easy to get wrong
 
