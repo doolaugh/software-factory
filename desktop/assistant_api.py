@@ -11,6 +11,13 @@ Local state:
     ~/.cloudagent/assistant/<project>.json  the project's conversation
     ~/.cloudagent/assistant/<project>/      one conversation per work item, and logs of background commands
     <conversation>.images/                  next to each conversation: the screenshots attached to its messages
+    ~/.cloudagent/assistant/<project>/history/project/       the project's past conversations, one <id>.json each
+    ~/.cloudagent/assistant/<project>/history/items/<item>/  one work item's past conversations
+    <id>.images/                            next to each past conversation: its screenshots
+
+"New chat" moves the conversation and its screenshots into the history (desktop/chat_history.py) instead of
+deleting them. The history stays on this Mac: nothing in it is uploaded, and a past conversation is never
+read into `Chat.messages`, so the model is not sent it.
 """
 
 import atexit
@@ -32,7 +39,7 @@ from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
 from cli import sessions
-from desktop import browser
+from desktop import browser, chat_history
 from desktop.factory_api import _LIMITS
 from desktop.setup_api import _aws_message, list_bedrock_models, model_for_region, tool_path
 from factory import planner, secrets, store, trackers
@@ -444,6 +451,7 @@ class Chat:
             event["v"] = self.version
         self.running = False
         self.stop = False
+        self.archived = False     # set by "New chat" (_assistant_archive): this is no longer the current conversation
         self.allow_all = False
         self.waiting: dict[str, dict] = {}       # approval id -> {"done": Event, "decision": str}
         self.procs: dict[str, dict] = {}         # background commands
@@ -558,14 +566,19 @@ class Chat:
                     "messages": self.messages, "events": self.events[-400:], "usage": dict(self.usage)}
 
     def save(self) -> None:
+        """Write the conversation to its file. Nothing is written once it is `archived`: a run that was still
+        going when "New chat" put it away would otherwise write it back as the current conversation. The
+        lock is held until the file is in place, so a save is either done before the archiving or not at all."""
         with self.lock:
+            if self.archived:
+                return
             if self.events:
                 self.active_at = self.events[-1].get("at") or self.active_at
             data = self.record()
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data))
-        tmp.replace(self.path)
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data))
+            tmp.replace(self.path)
 
     def stop_processes(self) -> None:
         for proc in self.procs.values():
@@ -578,6 +591,7 @@ class AssistantApi:
     _assistant_unforced: set[str] = set()      # models that reject a forced tool choice
     _assistant_uncached: set[str] = set()      # models that reject cache points
     _assistant_lock = threading.Lock()
+    _assistant_past: chat_history.LocalHistory | None = None      # the store _assistant_history() made last
 
     # ---- state -------------------------------------------------------------
 
@@ -695,18 +709,44 @@ class AssistantApi:
         waiting["decision"] = decision
         waiting["done"].set()
 
-    def assistant_reset(self, project_id: str, item_id: str = "") -> None:
-        """Start a new chat. The checkout stays; anything left running is stopped."""
-        chat = self._assistant_chat(project_id, item_id)
-        self.assistant_stop(project_id, item_id)
+    def _assistant_history(self) -> chat_history.LocalHistory:
+        """Where conversations that are over are kept, on this Mac (desktop/chat_history.py). It is made from
+        `CHATS` as it is now, and one store is reused for as long as that stays the same, so that its cache
+        of summaries lasts from one call to the next."""
+        history = AssistantApi._assistant_past
+        if history is None or history.root != Path(CHATS):
+            history = AssistantApi._assistant_past = chat_history.LocalHistory(CHATS)
+        return history
+
+    def _assistant_archive(self, chat: Chat) -> str | None:
+        """End `chat` as the current conversation: stop what it left running, then move it and its screenshots
+        into the history. Returns its id there, or None for a conversation in which the person said nothing,
+        which is deleted instead. Either way the next _assistant_chat() starts an empty conversation."""
+        self.assistant_stop(chat.project_id, chat.item_id)
         chat.stop_processes()
         deadline = time.time() + 5
         while chat.running and time.time() < deadline:
             time.sleep(0.05)
-        with AssistantApi._assistant_lock:
-            AssistantApi._assistant_chats.pop(f"{project_id}#{chat.item_id}" if chat.item_id else project_id, None)
-        chat.path.unlink(missing_ok=True)
-        shutil.rmtree(chat.images, ignore_errors=True)
+        history = self._assistant_history()
+        key = f"{chat.project_id}#{chat.item_id}" if chat.item_id else chat.project_id
+        # Both locks are held until the file is out of its old place: no call in between reads it back as the
+        # current conversation, and a save() of a run that outlived the wait above has either finished or does nothing.
+        with AssistantApi._assistant_lock, chat.lock:
+            if AssistantApi._assistant_chats.get(key) is chat:
+                del AssistantApi._assistant_chats[key]
+            chat.archived = True
+            if any(event.get("type") == "user" for event in chat.events):
+                history.save(chat.project_id, chat.item_id, chat.record(), images=chat.images if chat.images.is_dir() else None)
+                chat.path.unlink(missing_ok=True)
+                return chat.id
+            chat.path.unlink(missing_ok=True)
+            shutil.rmtree(chat.images, ignore_errors=True)
+            return None
+
+    def assistant_reset(self, project_id: str, item_id: str = "") -> None:
+        """Start a new chat. The conversation so far goes into the history on this Mac; the checkout stays,
+        and anything left running is stopped."""
+        self._assistant_archive(self._assistant_chat(project_id, item_id))
 
     # ---- the loop ----------------------------------------------------------
 

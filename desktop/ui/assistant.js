@@ -588,7 +588,7 @@
 
   async function reset() {
     if (!A.events.length) return;
-    if (!(await window.CA.confirmDialog({ title: "Start a new chat?", body: "This clears the conversation and stops anything the assistant left running. The local checkout stays.", ok: "New chat" }))) return;
+    if (!(await window.CA.confirmDialog({ title: "Start a new chat?", body: "The conversation is saved to History on this Mac, and anything the assistant left running is stopped. The local checkout stays.", ok: "New chat" }))) return;
     try { await call("assistant_reset", A.project, A.item); } catch { return; }
     A.events = []; A.v = 0; A.running = false; A.open.clear(); A.answered.clear();
     renderConvo(true);
