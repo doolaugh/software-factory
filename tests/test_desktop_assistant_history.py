@@ -1,6 +1,7 @@
 """New chat: the Assistant's conversation and its screenshots go into the local history
 (desktop/chat_history.py) instead of being deleted, and the History view's calls list, search, rename
-and delete what is there. The model is scripted and nothing leaves the machine."""
+and delete what is there, and reopen one as the current conversation. The model is scripted and nothing
+leaves the machine."""
 
 import base64
 import json
@@ -479,6 +480,7 @@ def test_an_id_that_is_not_one_is_refused_and_nothing_on_disk_changes(tmp_path):
                 lambda: api.assistant_history_search(project_id, "piece", item_id),
                 lambda: api.assistant_history_rename(project_id, conversation_id, "Gravity", item_id),
                 lambda: api.assistant_history_delete(project_id, conversation_id, item_id),
+                lambda: api.assistant_history_open(project_id, conversation_id, item_id),
                 lambda: api.assistant_history_clear(project_id, item_id)]
 
     for project_id in BAD_PROJECTS:
@@ -491,7 +493,7 @@ def test_an_id_that_is_not_one_is_refused_and_nothing_on_disk_changes(tmp_path):
                 call()
     for conversation_id in BAD_CONVERSATIONS:
         for item_id in ("", "7"):
-            for call in calls("demo", item_id, conversation_id)[2:4]:
+            for call in calls("demo", item_id, conversation_id)[2:5]:
                 with pytest.raises(ValueError, match="Unknown conversation."):
                     call()
     # A bad id is refused before the title is looked at, and a bad title before the conversation is.
@@ -558,3 +560,285 @@ def test_the_history_is_read_and_changed_while_the_chat_is_busy(monkeypatch):
     assert list(AssistantApi._assistant_chats) == ["demo"] and AssistantApi._assistant_chats["demo"] is chat
     assert json.loads(chat.path.read_text()) == current and chat.archived is False
     assert api.assistant_history("demo") == {"conversations": []} and ids(api.assistant_history("demo", "7")) == [about["id"]]
+
+
+# ---- reopening: an archived conversation becomes the current one, and the current one goes into the history ---------
+
+STILL_ANSWERING = "The assistant is still answering. Stop it or wait, then open the other conversation."
+WAITING_FOR_APPROVAL = "A command is waiting for your approval. Answer it first, then open the other conversation."
+GONE = "That conversation is no longer in the history."
+
+
+def shown(events):
+    """Events without their version numbers, which start again when a conversation is loaded."""
+    return [{k: v for k, v in e.items() if k != "v"} for e in events]
+
+
+def test_opening_a_past_conversation_makes_it_current_and_archives_the_one_that_was(tmp_path):
+    api = Api([[{"text": "The Done column is empty."}], [{"text": "It moves one row."}], [{"text": "Since Tuesday."}]])
+    a = archive(api, "what is wrong with this column?", images=[shot()])
+    b = say(api, "how does a piece drop?", images=[shot()])
+    a_image, b_image = a["events"][0]["images"][0]["id"], b["events"][0]["images"][0]["id"]
+    api._assistant_chat("demo").allow_all = True
+    assert ids(api.assistant_history("demo")) == [a["id"]]
+
+    opened = api.assistant_history_open("demo", a["id"])
+
+    # What assistant_open returns, and it is A: every event, its token count, its screenshot.
+    assert opened == api.assistant_open("demo")
+    assert shown(opened["events"]) == shown(a["events"]) and [e["type"] for e in opened["events"]] == ["user", "text"]
+    assert opened["usage"] == a["usage"] and opened["running"] is False
+    assert api.assistant_image("demo", a_image) == f"data:image/png;base64,{PNG_BASE64}"
+    with pytest.raises(ValueError, match="That screenshot is no longer on this Mac."):
+        api.assistant_image("demo", b_image)
+    chat = api._assistant_chat("demo")
+    assert (chat.id, chat.title, chat.created_at, chat.active_at) == (a["id"], a["title"], a["created_at"], a["active_at"])
+    assert chat.allow_all is False                  # "run everything in this chat" was said in B, and starts off again
+    assert unnumbered(json.loads(chat.path.read_text())) == unnumbered(a) and not chat.path.with_suffix(".tmp").exists()
+
+    # B is in the history with its screenshot, and A is no longer there: it is in one place at a time.
+    assert ids(api.assistant_history("demo")) == [b["id"]] and kept(b["id"]) == unnumbered(b)
+    assert sorted(p.name for p in folder(tmp_path).iterdir()) == [f"{b['id']}.images", f"{b['id']}.json"]
+    assert [(f.name, f.read_bytes()) for f in (folder(tmp_path) / f"{b['id']}.images").iterdir()] == [(b_image, PNG)]
+    assert [f.name for f in chat.images.iterdir()] == [a_image]
+
+    # The next message continues A: the model is sent what was said in it, then the new message, and nothing of B.
+    time.sleep(0.01)
+    after = say(api, "since when?")
+    assert api.sent[-1] == [
+        {"role": "user", "content": [{"image": {"format": "png", "source": {"bytes": PNG}}}, {"text": "what is wrong with this column?"}]},
+        {"role": "assistant", "content": [{"text": "The Done column is empty."}]},
+        {"role": "user", "content": [{"text": "since when?"}]}]
+    assert after["messages"][:2] == a["messages"] and "piece" not in json.dumps(after)
+    assert (after["id"], after["title"], after["created_at"]) == (a["id"], a["title"], a["created_at"])
+    assert after["active_at"] > a["active_at"]
+
+    # Archived again, it is back under the id, the title and the start it had, as the newest of the list.
+    api.assistant_reset("demo")
+    listed = api.assistant_history("demo")["conversations"]
+    assert listed[0] == {"id": a["id"], "title": "what is wrong with this column?", "created_at": a["created_at"],
+                         "active_at": after["active_at"], "messages": 4, "item_id": ""}
+    assert [c["id"] for c in listed] == [a["id"], b["id"]] and kept(a["id"]) == unnumbered(after)
+    assert [f.name for f in (folder(tmp_path) / f"{a['id']}.images").iterdir()] == [a_image]
+    assert api.assistant_open("demo")["events"] == []
+
+
+class Held(Api):
+    """A model that does not answer while `hold` is set, and says in `asked` that it was called."""
+
+    def __init__(self, script=()):
+        super().__init__(script)
+        self.hold, self.asked, self.go = False, threading.Event(), threading.Event()
+
+    def _assistant_converse(self, *args, **kwargs):
+        if self.hold:
+            self.asked.set()
+            assert self.go.wait(20), "the answer was never let go"
+        return super()._assistant_converse(*args, **kwargs)
+
+
+def finish(api, item_id=""):
+    deadline = time.time() + 20
+    while api.assistant_poll("demo", item_id=item_id)["running"]:
+        assert time.time() < deadline, "the assistant never finished"
+        time.sleep(0.02)
+
+
+def test_opening_is_refused_while_the_assistant_is_answering_and_nothing_changes(tmp_path):
+    api = Held()
+    a = archive(api, "how does a piece drop?", images=[shot()])
+    b = say(api, "why is the build red?")
+    chat = api._assistant_chat("demo")
+    api.hold = True
+    api.assistant_send("demo", "and since when?")
+    assert api.asked.wait(5) and chat.running
+    unchanged = on_disk(tmp_path)
+
+    try:
+        with pytest.raises(RuntimeError) as refused:
+            api.assistant_history_open("demo", a["id"])
+        assert str(refused.value) == STILL_ANSWERING
+
+        # The answer is not stopped, as "New chat" would stop it, and neither the current file nor the history moved.
+        assert on_disk(tmp_path) == unchanged
+        assert api._assistant_chat("demo") is chat and chat.running and not chat.stop and not chat.archived
+        assert ids(api.assistant_history("demo")) == [a["id"]]
+    finally:
+        api.go.set()
+    finish(api)
+    current = json.loads(chat.path.read_text())
+    assert current["id"] == b["id"] and [e.get("text") for e in current["events"]] == ["why is the build red?", "Yes.", "and since when?", "Yes."]
+
+    # Once it has answered, the other conversation opens.
+    assert shown(api.assistant_history_open("demo", a["id"])["events"]) == shown(a["events"])
+    assert ids(api.assistant_history("demo")) == [b["id"]]
+
+
+def test_opening_is_refused_while_a_command_waits_for_approval_and_nothing_changes(tmp_path):
+    (tmp_path / "workspaces" / "demo" / ".git").mkdir(parents=True)        # run_command only asks that something is checked out
+    command = {"toolUse": {"toolUseId": "t-1", "name": "run_command", "input": {"command": "echo hello"}}}
+    api = Api([[{"text": "One row each tick."}], [command], [{"text": "Not run."}]])
+    a = archive(api, "how does a piece drop?", images=[shot()])
+    api.assistant_send("demo", "say hello")
+    chat = api._assistant_chat("demo")
+    deadline, cards = time.time() + 20, []
+    while not cards:
+        assert time.time() < deadline, "the command never asked for approval"
+        time.sleep(0.02)
+        cards = [e for e in api.assistant_poll("demo")["events"] if e["type"] == "tool" and e["state"] == "pending"]
+    [card] = cards
+    unchanged = on_disk(tmp_path)
+
+    with pytest.raises(RuntimeError) as refused:
+        api.assistant_history_open("demo", a["id"])
+    assert str(refused.value) == WAITING_FOR_APPROVAL       # the reason it gives is the approval, not the answer around it
+
+    # The card still waits for its answer, and nothing on disk moved.
+    assert on_disk(tmp_path) == unchanged
+    assert api._assistant_chat("demo") is chat and list(chat.waiting) == [card["id"]] and not chat.stop and not chat.archived
+    assert ids(api.assistant_history("demo")) == [a["id"]]
+
+    # Answered, the conversation ends its turn and the other one opens; this one goes into the history.
+    api.assistant_approve("demo", card["id"], "deny")
+    finish(api)
+    b = json.loads(chat.path.read_text())
+    assert shown(api.assistant_history_open("demo", a["id"])["events"]) == shown(a["events"])
+    assert ids(api.assistant_history("demo")) == [b["id"]] and kept(b["id"]) == unnumbered(b)
+
+
+def test_opening_from_a_chat_in_which_nothing_was_said_archives_nothing(tmp_path):
+    api = Api()
+    a = archive(api, "how does a piece drop?", images=[shot()])
+    image_id = a["events"][0]["images"][0]["id"]
+
+    # The current conversation is the empty one "New chat" left: nothing is on disk for it.
+    opened = api.assistant_history_open("demo", a["id"])
+    assert shown(opened["events"]) == shown(a["events"])
+    assert api.assistant_history("demo") == {"conversations": []} and history().scopes() == []
+    files = {name for name, data in on_disk(tmp_path).items() if data is not None}
+    assert files == {"demo.json", f"demo.images/{image_id}"}
+
+    # Put away and opened from a conversation that has something in it, but nothing the person said.
+    api.assistant_reset("demo")
+    chat = api._assistant_chat("demo")
+    chat.emit("note", text="Filed from this conversation and added to the backlog: #4")
+    chat.save()
+    chat.images.mkdir()
+    (chat.images / "0123456789ab.png").write_bytes(b"not of this conversation")
+    opened = api.assistant_history_open("demo", a["id"])
+    assert shown(opened["events"]) == shown(a["events"]) and chat.archived
+    assert api.assistant_history("demo") == {"conversations": []}
+    assert {name for name, data in on_disk(tmp_path).items() if data is not None} == files
+    assert api.assistant_image("demo", image_id) == f"data:image/png;base64,{PNG_BASE64}"
+
+
+def test_an_unknown_conversation_leaves_the_current_one_in_place(tmp_path):
+    api = Api()
+    a = archive(api, "how does a piece drop?", images=[shot()])
+    gone = archive(api, "what is on the board?")
+    b = say(api, "why is the build red?", images=[shot()])
+    api.assistant_history_delete("demo", gone["id"])
+    chat = api._assistant_chat("demo")
+    chat.allow_all = True
+    unchanged = on_disk(tmp_path)
+
+    # Never there, deleted since the list was shown, and the current conversation itself, which is not in the history.
+    for conversation_id in ("0" * 32, gone["id"], b["id"]):
+        with pytest.raises(ValueError) as refused:
+            api.assistant_history_open("demo", conversation_id)
+        assert str(refused.value) == GONE
+    with pytest.raises(ValueError, match="Unknown conversation."):
+        api.assistant_history_open("demo", "nope")
+
+    assert on_disk(tmp_path) == unchanged
+    assert api._assistant_chat("demo") is chat and not chat.archived and chat.allow_all
+    assert shown(api.assistant_open("demo")["events"]) == shown(b["events"])
+    assert ids(api.assistant_history("demo")) == [a["id"]]
+
+
+def test_an_items_conversation_reopens_in_that_items_chat_and_in_no_other(tmp_path):
+    api = Api()
+    board = archive(api, "what is on the board?")
+    one = archive(api, "why is this on the board?", "1", images=[shot()])
+    project = say(api, "is the board sorted?")
+    two = say(api, "is this off the board yet?", "2")
+    image_id = one["events"][0]["images"][0]["id"]
+    unchanged = on_disk(tmp_path)
+
+    # Item 1's conversation is not in the project's history or item 2's, nor the project's in item 1's.
+    for conversation_id, item_id in [(one["id"], ""), (one["id"], "2"), (board["id"], "1"), (board["id"], "2")]:
+        with pytest.raises(ValueError) as refused:
+            api.assistant_history_open("demo", conversation_id, item_id)
+        assert str(refused.value) == GONE
+    assert on_disk(tmp_path) == unchanged
+    assert shown(api.assistant_open("demo")["events"]) == shown(project["events"])
+    assert shown(api.assistant_open("demo", "2")["events"]) == shown(two["events"])
+
+    # In item 1's chat it opens, by the item's number as the board has it.
+    opened = api.assistant_history_open("demo", one["id"], 1)
+    assert opened == api.assistant_open("demo", "1") and shown(opened["events"]) == shown(one["events"])
+    chat = api._assistant_chat("demo", "1")
+    assert chat.path == tmp_path / "chats" / "demo" / "items" / "1.json" and chat.id == one["id"]
+    assert api.assistant_image("demo", image_id, "1") == f"data:image/png;base64,{PNG_BASE64}"
+    assert not (folder(tmp_path, "1") / f"{one['id']}.json").exists() and not (folder(tmp_path, "1") / f"{one['id']}.images").exists()
+    # Item 1's chat was empty, so nothing joined its history; the project's chat and item 2's are as they were.
+    assert api.assistant_history("demo", "1") == {"conversations": []} and ids(api.assistant_history("demo")) == [board["id"]]
+    assert json.loads(api._assistant_chat("demo").path.read_text()) == project
+    assert json.loads(api._assistant_chat("demo", "2").path.read_text()) == two
+
+    # The next message in item 1's chat continues it, and archiving puts it back under that item.
+    after = say(api, "and who put it there?", "1")
+    assert [m["role"] for m in api.sent[-1]] == ["user", "assistant", "user"]
+    assert api.sent[-1][1:] == [one["messages"][1], {"role": "user", "content": [{"text": "and who put it there?"}]}]
+    api.assistant_reset("demo", "1")
+    [entry] = api.assistant_history("demo", "1")["conversations"]
+    assert (entry["id"], entry["title"], entry["item_id"]) == (one["id"], "why is this on the board?", "1")
+    assert entry["active_at"] == after["active_at"] > one["active_at"]
+
+    # And the project's own opens in the project's chat, which puts the project's current one away.
+    assert shown(api.assistant_history_open("demo", board["id"])["events"]) == shown(board["events"])
+    assert ids(api.assistant_history("demo")) == [project["id"]] and len(api.assistant_history("demo", "1")["conversations"]) == 1
+
+
+def test_a_background_command_of_the_conversation_that_was_current_is_stopped(tmp_path):
+    (tmp_path / "workspaces" / "demo" / ".git").mkdir(parents=True)        # run_command only asks that something is checked out
+    command = {"toolUse": {"toolUseId": "t-1", "name": "run_command", "input": {"command": "echo serving; sleep 60", "background": True}}}
+    api = Api([[{"text": "One row each tick."}], [command], [{"text": "Up."}]])
+    a = archive(api, "how does a piece drop?")
+    chat = api._assistant_chat("demo")
+    chat.allow_all = True
+    b = say(api, "start it")
+    proc = chat.procs["p1"]["proc"]
+    assert proc.poll() is None
+
+    opened = api.assistant_history_open("demo", a["id"])
+
+    proc.wait(timeout=5)
+    assert proc.poll() is not None
+    assert shown(opened["events"]) == shown(a["events"])
+    assert ids(api.assistant_history("demo")) == [b["id"]] and api._assistant_chat("demo").procs == {}
+
+
+def test_a_poll_in_the_middle_of_the_swap_does_not_leave_an_empty_conversation_in_place():
+    class Polled(Api):
+        """The page polls the chat right after the current conversation is archived, before the other one is in place."""
+        polls = 0
+
+        def _assistant_archive(self, chat):
+            kept_as = super()._assistant_archive(chat)
+            if not self.polls:
+                self.polls += 1
+                assert self.assistant_poll("demo")["events"] == []
+            return kept_as
+
+    api = Polled()
+    a = archive(api, "how does a piece drop?", images=[shot()])
+    b = say(api, "why is the build red?")
+    api.polls = 0
+
+    opened = api.assistant_history_open("demo", a["id"])
+
+    assert api.polls == 1 and shown(opened["events"]) == shown(a["events"])
+    assert api._assistant_chat("demo").id == a["id"] and ids(api.assistant_history("demo")) == [b["id"]]
+    say(api, "and how fast?")
+    assert [m["role"] for m in api.sent[-1]] == ["user", "assistant", "user"] and api.sent[-1][1] == a["messages"][1]

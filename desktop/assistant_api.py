@@ -61,6 +61,9 @@ MAX_TITLE = 60                 # characters of a conversation's title
 UNTITLED = "Untitled conversation"
 MAX_RENAMED = 120              # characters of a title the person gives an archived conversation
 GONE_FROM_HISTORY = "That conversation is no longer in the history."
+# Why another conversation is not opened in place of the current one (assistant_history_open).
+OPEN_WHILE_ANSWERING = "The assistant is still answering. Stop it or wait, then open the other conversation."
+OPEN_WHILE_WAITING = "A command is waiting for your approval. Answer it first, then open the other conversation."
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", ".next", "target"}
 OPENABLE = re.compile(r"^(http://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(/\S*)?|https://github\.com/\S*)$")
 
@@ -774,9 +777,11 @@ class AssistantApi:
         self._assistant_archive(self._assistant_chat(project_id, item_id))
 
     # ---- history -----------------------------------------------------------
-    # The archived conversations of a chat, for the History view. None of these makes a Chat or takes
-    # Chat.lock or _assistant_lock: they read and write the history's files (desktop/chat_history.py)
-    # and nothing of the current conversation, so they do not wait for a chat that is answering.
+    # The archived conversations of a chat, for the History view. Listing, searching, renaming, deleting
+    # and clearing make no Chat and take neither Chat.lock nor _assistant_lock: they read and write the
+    # history's files (desktop/chat_history.py) and nothing of the current conversation, so they do not
+    # wait for a chat that is answering. assistant_history_open, last, is the one that changes the
+    # current conversation.
 
     @staticmethod
     def _assistant_conversation_id(conversation_id: str) -> str:
@@ -831,6 +836,51 @@ class AssistantApi:
         history = self._assistant_history()
         deleted = sum(1 for summary in history.list(project_id, item_id) if history.delete(project_id, item_id, summary["id"]))
         return {"deleted": deleted}
+
+    def assistant_history_open(self, project_id: str, conversation_id: str, item_id: str = "") -> dict:
+        """Make an archived conversation of this chat the current one again, and return what assistant_open
+        returns for it. The conversation that was current goes into the history first, as "New chat" puts it
+        there (_assistant_archive). Unlike "New chat", this is refused while the chat is answering or waiting
+        for an approval, and then nothing is changed.
+
+        A conversation is in one place at a time: its record and screenshots move out of the history and into
+        the current conversation's place, and go back under the same id when it is next archived. The Chat
+        made from the file has its `messages`, so the next message continues it."""
+        project_id, item_id = self._assistant_ids(project_id, item_id)
+        conversation_id = self._assistant_conversation_id(conversation_id)
+        chat = self._assistant_chat(project_id, item_id)
+        with chat.lock:
+            # An approval is only ever waited for inside an answer, so it is looked at first: it is the reason to give.
+            if chat.waiting:
+                raise RuntimeError(OPEN_WHILE_WAITING)
+            if chat.running:
+                raise RuntimeError(OPEN_WHILE_ANSWERING)
+        history = self._assistant_history()
+        try:
+            history.load(project_id, item_id, conversation_id)      # is it there? Nothing is moved yet
+        except KeyError:
+            raise ValueError(GONE_FROM_HISTORY) from None
+        key = f"{project_id}#{item_id}" if item_id else project_id
+        while True:
+            self._assistant_archive(chat)
+            # The archiving let go of _assistant_lock, so a call since (the page's poll) may have started an
+            # empty conversation for this chat. With the lock held and none there, the next Chat made is the
+            # one that reads the file written here; one that is there is put away like the first.
+            with AssistantApi._assistant_lock:
+                started = AssistantApi._assistant_chats.get(key)
+                if started is None:
+                    try:
+                        record = history.load(project_id, item_id, conversation_id, images_to=chat.images)
+                    except KeyError:        # deleted since it was looked for
+                        raise ValueError(GONE_FROM_HISTORY) from None
+                    chat.path.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = chat.path.with_suffix(".tmp")
+                    tmp.write_text(json.dumps({**record, "id": conversation_id}))      # the id it is listed under
+                    tmp.replace(chat.path)
+                    history.delete(project_id, item_id, conversation_id)
+                    break
+            chat = started
+        return self.assistant_open(project_id, item_id)
 
     # ---- the loop ----------------------------------------------------------
 
