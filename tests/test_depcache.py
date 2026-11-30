@@ -133,6 +133,8 @@ def test_yarn_and_npm_without_a_lockfile_are_not_cached(tmp_path):
     # A lockfile install named for a repo that has no such lockfile, or two of them, is not one detection wrote.
     assert depcache.plan(bare, ["npm ci"], "detected") is None
     assert depcache.plan(tmp_path / "missing", ["npm ci"], "detected") is None
+    broken = _write(tmp_path / "broken", {**NPM, "package.json": "{not json"})
+    assert checks.load(broken)[0] == [] and depcache.plan(broken, ["npm ci"], "detected") is None
     both = _write(tmp_path / "both", {**NPM, **PNPM})
     assert depcache.plan(both, ["npm ci", "pnpm install --frozen-lockfile"], "detected") is None
     assert depcache.plan(both, [], "detected") is None
