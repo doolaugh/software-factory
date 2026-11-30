@@ -1572,6 +1572,35 @@ Things in it that aren't obvious:
   the one that reads the reopened file. A conversation that was never archived is not touched by
   any of this, and what the model is sent for it is as it was. Tested in
   `tests/test_desktop_assistant_history.py`.
+
+  **A project that is removed.** Removing a project from the factory (`factory_remove_project`)
+  touches nothing under `~/.cloudagent/assistant/`: its current and archived conversations stay
+  on the person's machine. The "Remove <project>?" dialog has a box, unticked, **Also delete this
+  project's chat conversations from this Mac**. With it ticked, and only after
+  `factory_remove_project` has succeeded, the page makes a second call,
+  `assistant_forget_project(project_id)` (`factory_api.py` cannot make it: `assistant_api`
+  imports from it). The id is checked with the project pattern of `_assistant_chat`
+  (`ValueError` otherwise, before any file is looked at) and the project is not looked up, since
+  it is no longer in the factory. Then, for that project only:
+
+  1. Every `Chat` of the project in `_assistant_chats`, the project's and its items', is stopped
+     as "New chat" stops it (`assistant_stop`, `Chat.stop_processes`, up to 5 seconds for the
+     runs to end), dropped and marked `archived`, so a save that arrives later writes nothing.
+     Nothing is archived.
+  2. Every archived conversation is deleted through the store, with its screenshots:
+     `history.scopes(project_id)`, then `list` and `delete` for each chat. Their number is the
+     result, `{"deleted": n}`.
+  3. The current conversations are deleted too, `<project>.json`, `<project>.images/` and
+     `<project>/items/`, and then what is left of `<project>/`: the logs of background commands
+     and the emptied `history/` folder. With the project gone the app has no other place to
+     delete them from, so "delete" means all of the project's conversations.
+
+  `_assistant_lock` is held from the drop until the files are gone, so no call in between makes
+  a `Chat` from one of them. Other projects' files are not touched, and neither is the checkout
+  under `~/.cloudagent/workspaces/`. If the files cannot be deleted the call raises and the page
+  shows why; the project stays removed. Tested in `tests/test_desktop_assistant_history.py`,
+  `tests/test_desktop_factory.py` (removal alone deletes nothing) and
+  `tests/test_desktop_remove_project.py` (the dialog).
 - **History retention.** Archived conversations are kept until the person deletes them, unless
   `assistant_history_days` is set in `~/.cloudagent/config.json` (the file that holds
   `assistant_model_id`). It is off by default: a missing key, 0, or a value that is not a number
@@ -1698,7 +1727,9 @@ seconds while a button's action is still running. `FactoryApi` has two locks for
   changes the current conversation: it looks at the current `Chat` under `Chat.lock`, does not
   wait for an answer or an approval but is refused while there is one, and holds
   `_assistant_lock` while the reopened conversation's file is put in place, so that no call makes
-  a `Chat` for that chat before the file is there.
+  a `Chat` for that chat before the file is there. Deleting a removed project's conversations
+  (`assistant_forget_project`) holds `_assistant_lock` as well, while it drops the project's
+  chats and deletes their files.
 
 ### The Claude Code connector
 

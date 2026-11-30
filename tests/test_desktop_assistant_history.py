@@ -922,3 +922,24 @@ def test_forgetting_a_project_works_from_the_files_alone_and_refuses_an_id_that_
     api._assistant_project = lambda project_id: (_ for _ in ()).throw(KeyError(project_id))
     assert api.assistant_forget_project("demo") == {"deleted": 2}
     assert on_disk(tmp_path) == {} and AssistantApi._assistant_chats == {}
+
+
+def test_forgetting_a_project_stops_an_answer_that_waits_for_an_approval_and_it_writes_nothing_back(tmp_path):
+    (tmp_path / "workspaces" / "demo" / ".git").mkdir(parents=True)        # run_command only asks that something is checked out
+    command = {"toolUse": {"toolUseId": "t-1", "name": "run_command", "input": {"command": "echo hello > said.txt"}}}
+    api = Api([[{"text": "One row each tick."}], [command], [{"text": "Not run."}]])
+    archive(api, "how does a piece drop?", images=[shot()])
+    api.assistant_send("demo", "say hello", images=[shot()])
+    chat = api._assistant_chat("demo")
+    deadline = time.time() + 20
+    while not chat.waiting:
+        assert time.time() < deadline, "the command never asked for approval"
+        time.sleep(0.02)
+    assert chat.running and len(list(chat.images.iterdir())) == 1
+
+    assert api.assistant_forget_project("demo") == {"deleted": 1}
+
+    # The answer is over, the command was not run, and the end of the run saved nothing.
+    assert not chat.running and chat.stop and chat.archived and not chat.waiting
+    assert not (tmp_path / "workspaces" / "demo" / "said.txt").exists()
+    assert on_disk(tmp_path) == {} and AssistantApi._assistant_chats == {}

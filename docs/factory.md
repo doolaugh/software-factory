@@ -248,6 +248,15 @@ Everything above is also in the desktop app (`cloudagent-desktop`, or
   transition to a done status (preferring one named like "Won't do"), and
   says so if the workflow has none from the issue's current status; on Linear
   it moves the issue to the team's Canceled state.
+- **Remove project** (at the bottom of the Configuration tab) stops the
+  factory starting agents for the project. Nothing in the repo or the tracker
+  is deleted, and the chat's conversations stay on this Mac, the current ones
+  and the past ones, unless you tick **Also delete this project's chat
+  conversations from this Mac** in the confirmation. The box is unticked each
+  time. Ticked, the project's and its items' conversations are deleted with
+  their screenshots once the project has been removed, and anything the
+  assistant left running for it is stopped; if the removal fails, nothing is
+  deleted. The local checkout stays either way.
 - **Project instructions** (Configuration) are standing rules every agent, planner
   and reviewer on the project reads: conventions, things never to touch,
   how to test.
