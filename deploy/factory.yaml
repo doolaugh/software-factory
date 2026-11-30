@@ -74,6 +74,12 @@ Resources:
           - Id: expire-run-artifacts
             Status: Enabled
             ExpirationInDays: !Ref ArtifactRetentionDays
+          # Dependency cache archives (deps/) expire with everything else: an expired one is a cache
+          # miss, and the next run installs normally and uploads a fresh one. They are uploaded in
+          # parts, and a sandbox can end mid-upload; this clears the parts it left.
+          - Id: abort-incomplete-uploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload: { DaysAfterInitiation: 1 }
 
   ArtifactsBucketPolicy:
     Type: AWS::S3::BucketPolicy
@@ -234,6 +240,12 @@ Resources:
                 Resource:
                   - !Sub "${ArtifactsBucket.Arn}/runs/*/resume.patch"
                   - !Sub "${ArtifactsBucket.Arn}/runs/*/progress.md"
+              - Sid: DependencyCacheLinks
+                Effect: Allow
+                # To sign the short-lived link to a cached dependency archive that dispatch hands a
+                # sandbox. The sandbox's own role stays write-only: it uploads to deps/ and cannot read it.
+                Action: s3:GetObject
+                Resource: !Sub "${ArtifactsBucket.Arn}/deps/*"
               - Sid: Metrics
                 Effect: Allow
                 Action: cloudwatch:PutMetricData

@@ -63,6 +63,10 @@ TRUST_POLICY=$(cat <<JSON
 JSON
 )
 
+# The bucket is write-only for the sandbox: run artifacts under runs/, dependency cache archives under
+# deps/ (large, so uploaded in parts; a failed upload may abort its own). No s3:Get* or s3:List* here,
+# ever: every project's sandbox has this one role, and none may read another's runs or packages. What
+# a sandbox needs back, the dispatcher Lambda signs a link for (deploy/factory.yaml).
 PERMISSION_POLICY=$(cat <<JSON
 {
   "Version": "2012-10-17",
@@ -119,7 +123,16 @@ PERMISSION_POLICY=$(cat <<JSON
       "Sid": "FactoryArtifacts",
       "Effect": "Allow",
       "Action": "s3:PutObject",
-      "Resource": "arn:aws:s3:::${FACTORY_BUCKET}/runs/*"
+      "Resource": [
+        "arn:aws:s3:::${FACTORY_BUCKET}/runs/*",
+        "arn:aws:s3:::${FACTORY_BUCKET}/deps/*"
+      ]
+    },
+    {
+      "Sid": "DependencyCacheUploadCleanup",
+      "Effect": "Allow",
+      "Action": "s3:AbortMultipartUpload",
+      "Resource": "arn:aws:s3:::${FACTORY_BUCKET}/deps/*"
     }
   ]
 }
