@@ -673,6 +673,26 @@ This is one setting, `cache_dependencies`, and it is either on or off. It is
 on by default. To change it, open the project's **Configuration** tab and use
 the **Cache dependencies between runs** toggle.
 
+What is cached depends on how the project's dependencies are installed:
+
+| The project | What is cached |
+| --- | --- |
+| Node, installed with the detected `npm ci` or `pnpm install --frozen-lockfile` | `node_modules` |
+| Python, installed with the detected `pip` / `uv pip` commands | The installer's cache of downloads and builds. The install still runs, and is served from that cache. |
+| Setup commands of its own (in the project's configuration or in `.cloudagent/factory.json`) | Nothing |
+| yarn, or npm without a lockfile (`npm install`) | Nothing |
+| Node workspaces | Nothing |
+
+A project that is not covered works as it always did: every run installs its
+dependencies.
+
+The first run of a project always installs normally: there is nothing to
+restore yet. Once its install has succeeded, the run saves what was installed
+in the background, while the agent is already working, and nothing waits for
+that. The same happens again whenever the dependencies on the base branch
+change (a new lockfile, say). Only a run that starts from the base branch
+saves; a rework of an open pull request never does.
+
 ## Steering it
 
 | From the tracker (comment) | From the CLI | Effect |
@@ -741,7 +761,7 @@ agent/
   context.py              code context: ranking, import graph, API routes
   checks.py               check detection, runner, failure reports
   baseline.py             what the checks did before the agent started, reused between runs
-  depcache.py             the dependency cache: which installs are cacheable, and the key
+  depcache.py             the dependency cache: which installs are cacheable, the key, and saving it
   review.py               the reviewer agent
 deploy/factory.yaml     the CloudFormation stack
 cli/factory.py          `cloudagent factory ...`

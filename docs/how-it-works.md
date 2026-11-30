@@ -385,6 +385,20 @@ Notes on each:
 - **Related repositories** are cloned next to the checkout. By default they are read-only context.
   One marked writable is put on the same branch name, and the harness pushes it and opens a linked
   pull request.
+- **Saving the dependency cache.** With `cache_dependencies` on, a run whose installs all
+  succeeded keeps what they produced for the runs after it (section 10). Right after the last
+  setup command, `depcache.save` makes a hard-link copy of the installed directories beside the
+  checkout (`.depcache`), which is the only part the run waits for and takes an instant. A
+  daemon thread then packs that copy at the lowest priority, uploads the archive, and only when the
+  upload has returned records it on the project as `deps_cache`. Nothing waits for the thread: the
+  run goes straight on to the baseline and the agent, and it is not joined when the run ends. How
+  long the install took plays no part in whether a save happens. **Only a run that starts from the
+  base branch saves.** A rework continues a branch that may have another lockfile, and it must not
+  become the project's current cache: what is recorded is the key that matches the base branch's
+  dependencies. Nothing is saved either when a setup command failed, when the setup is not
+  covered, or when the project already records this key. The `setup` history entry carries
+  `deps_cache`: the key and whether a save was started. A failure anywhere on this path is printed
+  (`[factory] dependency cache not saved: ...`) and changes nothing about the run.
 - **The context pack** is lexical (BM25 over identifiers, boosted by paths and symbols the issue
   mentions), widened one hop along the import graph. No embeddings, no index service; the same
   answer every time, in a second or two.
@@ -695,7 +709,8 @@ run. `agent/depcache.py` holds the decisions: `plan(root, setup, source, project
 `checks.load` returned and answers with the key, the directories that hold the result, and the
 setup commands that need not run after a restore. Or with `None`: this setup is not cached. It
 reads the manifests and the environment and writes nothing. Making an archive and unpacking one
-are separate functions, at the end of this section; the S3 part is not written yet.
+are separate functions, and `save` is what a run calls after its installs: all at the end of this
+section.
 
 **The key** is the first 40 hex characters of a SHA-256 over:
 
@@ -762,8 +777,8 @@ with only the Node install in `skip_on_hit`.
 **The frozen copy, packing and unpacking.** The cache is saved in the background, after the
 installs, while the agent is already working. By then the agent may be installing more packages,
 and build tools write into `node_modules`. So what is saved is not the working directories but a
-copy of them made in an instant. These are local operations in `agent/depcache.py`; nothing calls
-them yet, and S3 is not involved.
+copy of them made in an instant. These are local operations in `agent/depcache.py`; `save`, below,
+is the one that calls them and the only one that talks to S3.
 
 - `freeze(plan, into)` makes a hard-link copy of each of the plan's directories that exists, at
   `into/<name>`. Hard links, because they take no time and no space: the copy is new directories
@@ -788,6 +803,29 @@ them yet, and S3 is not involved.
   those directories. Any failure raises `CacheError` and removes the `node_modules` it had begun,
   so the caller can install as usual.
 - `discard(...)` removes a frozen copy or an archive.
+
+**Saving, and where the cache lives.** `save(project_id, plan, workdir)` is called by
+`factory_run._implement` after the setup commands (section 8 says when). It freezes the plan's
+directories into `workdir` and returns a daemon thread that does the rest:
+
+1. `pack` the frozen copy into `<workdir>.tgz`. Over `MAX_ARCHIVE_BYTES` it stops there and nothing
+   is cached for this key.
+2. Upload the archive to `deps/<project>/<key>/<sha256>.tgz` in the artifacts bucket with boto3's
+   `upload_file`, which sends a large file in parts. This is the only S3 call: the sandbox role may
+   put objects under `deps/` and abort a multipart upload there, and can read or list nothing
+   (section 7), so there is no looking first whether the object exists.
+3. **Only after the upload has returned**, write the project's `deps_cache`: `key`, `sha256`,
+   `bytes` and `at`. That record is what makes an archive the project's current cache, and it is
+   what the dispatcher signs a link to for the next sandbox (section 5).
+4. Delete the frozen copy and the local archive, whatever happened.
+
+A sandbox that goes away half-way has recorded nothing, so no record ever points at half an
+upload; the next run from the base branch simply saves again. **The checksum is in the object's
+name** so that two runs saving the same key at the same time can't cross: their archives are as
+a rule not byte-identical (file times differ), each writes its own object, and whichever record is
+written last points at the bytes that same run uploaded. With one name per key, a record could name one
+run's checksum over the other run's bytes, and `unpack` would refuse it every time. An object no
+record points at is left to the bucket's expiry (section 17).
 
 ## 11. Leaving the sandbox: publishing
 
@@ -1276,6 +1314,7 @@ rules:
 | History kept | 90 days | `EVENT_TTL_DAYS` |
 | Baseline results kept | 7 days | `baseline.TTL_DAYS` |
 | Dependency cache archive, at most | 1 GiB (larger is not cached) | `depcache.MAX_ARCHIVE_BYTES` |
+| Dependency cache between runs | on | `cache_dependencies` (project setting) |
 
 Every project setting has a default in `factory/config.py` and can be overridden per project.
 
