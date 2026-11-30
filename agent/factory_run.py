@@ -8,9 +8,11 @@ as long as it keeps renewing the lock.
 A coding task goes through:
     setup      clone, install dependencies, and learn which checks were already
                failing before we touched anything: by running them, or from an
-               earlier run on exactly this code (agent/baseline.py). What was
-               installed is saved for later runs in the background
-               (agent/depcache.py); nothing waits for that
+               earlier run on exactly this code (agent/baseline.py). The project's
+               dependency cache is downloaded beside the clone and, when the
+               checkout turns out to need exactly that, unpacked instead of
+               installing (agent/depcache.py). Otherwise what was installed is
+               saved for later runs in the background; nothing waits for that
     context    build the code context pack for the issue (agent/context.py)
     coding     the agent works the issue
     verifying  the harness runs compiler / linter / tests (agent/checks.py), unless
@@ -163,6 +165,11 @@ def _download(url: str) -> str:
         return response.read(workspace.MAX_SNAPSHOT_BYTES + 1).decode(errors="replace")
 
 
+# Where the dependency cache is downloaded to, beside the checkout. Not inside `.depcache`, the frozen copy a
+# save makes there: that directory is cleared and then packed whole.
+DEPS_DOWNLOAD = ".depcache-download.tgz"
+
+
 class LostLock(Exception):
     """Another agent now owns this item; stop and publish nothing."""
 
@@ -216,10 +223,28 @@ class Run:
         self.resumed: dict | None = None      # what this run took over from an earlier attempt
         self.resume_links: dict = payload.get("resume") or {}     # dispatch.resume_links: an earlier attempt's work
         self._earlier: tuple[str, str] | None = None               # ...once fetched: (patch, progress note)
+        self.deps_link: dict | None = payload.get("deps_cache")   # dispatch.deps_link: the project's dependency cache
+        self.deps_download: depcache.Download | None = None        # ...on its way here, until the installs take or drop it
         self._checkpoint = None               # what the last saved checkpoint held
 
     def setting(self, key: str):
         return project_setting(self.project, key)
+
+    def fetch_dependencies(self) -> None:
+        """Start downloading the project's dependency cache through the link the dispatcher signed, to a file
+        beside the checkout (the clone needs its directory empty). Returns at once and never raises: whether
+        the archive is the right one is known only after the clone, from the checkout (`_restore_dependencies`),
+        and until then it costs nothing to have it on its way. Nothing is started with the setting off,
+        without a link, or for a PRD, which installs nothing."""
+        link = self.deps_link
+        if not isinstance(link, dict) or self.item.get("kind") == "prd" or not self.setting("cache_dependencies"):
+            return
+        try:
+            download = depcache.Download(link["url"], workspace.WORKSPACE_ROOT.parent / DEPS_DOWNLOAD)
+            download.start()
+            self.deps_download = download
+        except Exception as exc:  # noqa: BLE001 - the run installs as usual. The link is a credential: only the kind of error is said
+            print(f"[factory] dependency cache not downloaded: {type(exc).__name__}")
 
     # ---- lock --------------------------------------------------------------
 
@@ -597,26 +622,82 @@ def _already_checked(check_list: list, timeout: int, baseline: set[str]) -> dict
     return record if workspace.fingerprint() == record["fingerprint"] else None
 
 
-async def _save_dependencies(run: Run, root, setup: list[str], source: str, failed: bool) -> dict | None:
-    """Start saving the dependencies the setup commands just installed as the project's cache (agent/depcache.py).
+async def _restore_dependencies(run: Run, root, setup: list[str], source: str) -> tuple[depcache.Plan | None, dict]:
+    """Decide, from the checkout, whether the archive that has been downloading since before the clone is the
+    one this run's installs would produce, and unpack it if so (agent/depcache.py).
 
-    Returns what the `setup` event says about it: the cache key and whether a save was started, or None for
-    a setup that isn't covered. A save is started only by a run that starts from the base branch, whose
-    installs all succeeded, and whose key the project doesn't already record: the recorded key is then the
-    one that matches the base branch's dependencies, and a rework branch with another lockfile never
-    becomes the project's current cache. The run waits for the frozen copy (hard links) and nothing else;
-    packing, the upload and the record on the project happen in a thread that is never joined. Nothing
-    that goes wrong here reaches the run."""
-    plan, saving = None, False
+    Returns the plan for this checkout (None for a setup that isn't covered) and what the `setup` event says
+    about the restore: `outcome`, `reason`, `download_seconds` and `unpack_seconds`.
+
+        none      no download was started: there was no link.
+        mismatch  the checkout's key is not the archive's (another lockfile, other setup commands, another
+                  image, a rework of a branch with dependencies of its own), or its setup isn't covered. The
+                  download is dropped without being waited for: this costs the run nothing.
+        hit       the keys match, the bytes that arrived have the recorded checksum, and they are unpacked.
+                  The setup commands in the plan's `skip_on_hit` need not run.
+        error     the keys match and the archive could not be had: the download failed, the link expired,
+                  it took too long or was too large, the checksum is wrong, or it would not unpack. What an
+                  unpack made of `node_modules` is gone, and every setup command runs.
+
+    The key is worked out here, from the files in the checkout, and only compared with the payload's: what
+    the payload says is never taken for what this checkout needs. Nothing that goes wrong reaches the run;
+    after anything but a hit it installs exactly as it would have without a cache."""
+    link, download, run.deps_download = run.deps_link or {}, run.deps_download, None
+    said = {"outcome": "none", "reason": "", "download_seconds": 0.0, "unpack_seconds": 0.0}
+    plan = None
     try:
-        plan = depcache.plan(root, setup, source, run.project)
-        recorded = run.project.get("deps_cache")
-        current = recorded.get("key") if isinstance(recorded, dict) else None
-        if plan and config.BUCKET_NAME and not failed and not run.item.get("rework") and current != plan.key:
-            saving = await asyncio.to_thread(depcache.save, run.pid, plan, root.parent / ".depcache") is not None
+        try:
+            plan = depcache.plan(root, setup, source, run.project)
+        except Exception as exc:  # noqa: BLE001 - nothing is restored and nothing is saved; the installs run
+            print(f"[factory] dependency cache not used: {exc or type(exc).__name__}")
+        if download is None:
+            return plan, said
+        if plan is None or plan.key != link.get("key"):
+            download.discard()             # not joined: the thread stops by itself, and the run is already installing
+            said.update(outcome="mismatch", download_seconds=round(download.seconds, 1),
+                        reason="this checkout's setup is not cached" if plan is None else "the project's cache is for other dependencies")
+            return plan, said
+        # Whole directories the archive would put where there is none now: whatever is there after a failure is half of one.
+        fresh = [path for name, path in plan.paths.items() if name in depcache._REPLACED and not os.path.lexists(path)]
+        try:
+            archive, sha256 = await asyncio.to_thread(download.wait, depcache.DOWNLOAD_TIMEOUT_SECONDS)
+            said["download_seconds"] = round(download.seconds, 1)
+            if sha256 != link.get("sha256"):
+                raise depcache.CacheError(f"what was downloaded is not the archive the project records: its SHA-256 is {sha256}")
+            started = time.monotonic()
+            try:
+                await asyncio.to_thread(depcache.unpack, archive, plan, sha256)
+            finally:
+                said["unpack_seconds"] = round(time.monotonic() - started, 1)
+            said["outcome"] = "hit"
+        except Exception as exc:  # noqa: BLE001 - the cache is a saving, never a reason for a run to fail
+            said.update(outcome="error", reason=str(exc or type(exc).__name__)[:300], download_seconds=round(download.seconds, 1))
+            print(f"[factory] dependency cache not restored, installing as usual: {said['reason']}")
+            depcache.discard(*fresh)
+        return plan, said
+    finally:
+        if download:
+            download.discard()             # unpacked or not, the archive is of no more use
+
+
+async def _save_dependencies(run: Run, root, plan: depcache.Plan | None, failed: bool) -> bool:
+    """Start saving the dependencies the setup commands just installed as the project's cache (agent/depcache.py):
+    whether a save was started.
+
+    Called by a run that did not restore them from the cache: there was none, it was for other dependencies,
+    or it could not be had, and then what this run installed replaces a record whose archive has expired
+    from the bucket or fails its checksum. A save is started only for a covered setup whose installs all
+    succeeded, and only by a run that starts from the base branch: the recorded key is then the one that
+    matches the base branch's dependencies, and a rework branch with another lockfile never becomes the
+    project's current cache. The run waits for the frozen copy (hard links) and nothing else; packing, the
+    upload and the record on the project happen in a thread that is never joined. Nothing that goes wrong
+    here reaches the run."""
+    try:
+        if plan and config.BUCKET_NAME and not failed and not run.item.get("rework"):
+            return await asyncio.to_thread(depcache.save, run.pid, plan, root.parent / ".depcache") is not None
     except Exception as exc:  # noqa: BLE001 - the cache is a saving, never a reason for a run to fail
         print(f"[factory] dependency cache not saved: {exc or type(exc).__name__}")
-    return {"key": plan.key, "saving": saving} if plan else None
+    return False
 
 
 async def _implement(run: Run) -> None:
@@ -627,13 +708,25 @@ async def _implement(run: Run) -> None:
     setup, check_list, source = checks.load(root, project)
     timeout = run.setting("check_timeout_seconds")
     setup_problems, installs = [], []
+    # The dependency cache has been downloading since before the clone. Only now, with the checkout there,
+    # is it known whether it holds what these commands would install: it is unpacked, or dropped.
+    caching, plan, cache = run.setting("cache_dependencies"), None, None
+    if caching:
+        plan, cache = await _restore_dependencies(run, root, setup, source)
+    restored = cache is not None and cache["outcome"] == "hit"
     for command in setup:
+        if restored and command in plan.skip_on_hit:
+            installs.append({"command": command, "seconds": 0, "ok": True, "restored": True})       # what it would write is there
+            continue
         result = await asyncio.to_thread(checks.run, command, root, checks.SETUP_TIMEOUT_SECONDS)
         installs.append({"command": command, "seconds": result.seconds, "ok": result.passed})
         if not result.passed:
             setup_problems.append(f"$ {command}\n{checks._clip(result.stderr or result.stdout, 1500)}")
-    # What was just installed is kept for the next run, behind this one: nothing below waits for it.
-    deps_cache = await _save_dependencies(run, root, setup, source, bool(setup_problems)) if run.setting("cache_dependencies") else None
+    deps_cache = None
+    if caching and (plan or cache["outcome"] != "none"):
+        # What was just installed is kept for the next run, behind this one: nothing below waits for it.
+        saving = not restored and await _save_dependencies(run, root, plan, bool(setup_problems))
+        deps_cache = {"key": plan.key if plan else None, **cache, "saving": saving}
     # How long the sandbox took to become usable, step by step: the part of a run nobody sees otherwise.
     run.note("setup", f"cloned in {run.clone_seconds:.0f}s; dependencies installed in {sum(i['seconds'] for i in installs):.0f}s"
              + (f" ({len(setup_problems)} of {len(setup)} commands failed)" if setup_problems else ""),
@@ -1059,6 +1152,8 @@ async def run(payload: dict) -> None:
     factory_tools.last_checks = None      # what an earlier run's run_checks found is never this run's
     try:
         task.phase("setup", "cloning the repo and installing dependencies")
+        # Before the clone, and beside it: by the time the checkout says whether this is the archive it needs, it is here.
+        task.fetch_dependencies()
         if not (task.item.get("rework") or task.item.get("kind") == "prd"):
             await asyncio.to_thread(task.fetch_earlier)
         os.environ["REPO_URL"] = task.project["repo_url"]
@@ -1092,6 +1187,8 @@ async def run(payload: dict) -> None:
     finally:
         task._stop.set()
         steer.stop()
+        if task.deps_download:
+            task.deps_download.discard()      # never used: the run ended before its installs. Returns at once
         if repo_ready and "diff.patch" not in task.artifacts:
             # Unpublished work isn't thrown away: keep it as a patch with the run's artifacts.
             fork = workspace.git("merge-base", f"origin/{workspace.base_branch}", "HEAD")
