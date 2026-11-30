@@ -437,11 +437,15 @@ class Chat:
 
     def count(self, reported: dict) -> None:
         """Add one model call's `metadata.usage` to the totals. With caching on, Bedrock leaves what it read from
-        or wrote to the cache out of `inputTokens` and reports it apart; all three are input."""
+        or wrote to the cache out of `inputTokens` and reports it apart; all three are input. A report without
+        the cache fields (a model that caches nothing) is input and output alone. A provider that counts the
+        cached tokens inside `inputTokens` shows it by `totalTokens` being input plus output alone, and its
+        input is taken as it is (the rule of count_usage in agent/events.py)."""
         fresh, output = reported.get("inputTokens") or 0, reported.get("outputTokens") or 0
         read, write = reported.get("cacheReadInputTokens") or 0, reported.get("cacheWriteInputTokens") or 0
+        included = reported.get("totalTokens") == fresh + output
         with self.lock:
-            self.usage["input_tokens"] += fresh + read + write
+            self.usage["input_tokens"] += fresh if included else fresh + read + write
             self.usage["output_tokens"] += output
             self.usage["cache_read_tokens"] += read
             self.usage["cache_write_tokens"] += write
@@ -707,23 +711,30 @@ class AssistantApi:
                     return
                 if "contentBlockStart" in event or "contentBlockDelta" in event:
                     state["started"] = True
+                # Only text and tool calls are kept. Anything else a model streams (its reasoning, as
+                # `reasoningContent`, or a kind of block a later model adds) starts no block and adds to none,
+                # so the text and the tool calls around it come out as they would without it. It is not sent
+                # back either: the conversation holds what was said and done.
                 if "contentBlockStart" in event:
                     close()
-                    start = event["contentBlockStart"].get("start", {})
+                    start = event["contentBlockStart"].get("start") or {}
                     if "toolUse" in start:
                         state["current"] = {"toolUse": {"toolUseId": start["toolUse"]["toolUseId"], "name": start["toolUse"]["name"], "input": ""}}
                         if on_tool:      # the call may take a while to arrive; show it straight away
                             on_tool(start["toolUse"]["toolUseId"], start["toolUse"]["name"])
                 elif "contentBlockDelta" in event:
-                    delta, current = event["contentBlockDelta"]["delta"], state["current"]
+                    delta, current = event["contentBlockDelta"].get("delta") or {}, state["current"]
                     if "text" in delta:
                         if current is None or "text" not in current:
                             close()
                             current = state["current"] = {"text": ""}
-                        current["text"] += delta["text"]
-                        on_text(delta["text"])
+                        piece = delta["text"] or ""
+                        current["text"] += piece
+                        if piece:      # some models open their answer with an empty piece: nothing to show yet
+                            on_text(piece)
                     elif "toolUse" in delta and current and "toolUse" in current:
-                        current["toolUse"]["input"] += delta["toolUse"].get("input", "")
+                        # The input is JSON text: whole in one piece, in fragments, or empty for a call without arguments.
+                        current["toolUse"]["input"] += delta["toolUse"].get("input") or ""
                 elif "contentBlockStop" in event:
                     close()
                 elif "messageStop" in event:
@@ -772,7 +783,8 @@ class AssistantApi:
 
     def _assistant_complete(self, model_id: str, system: str, messages: list[dict], tools: list[dict], tool_name: str,
                             max_tokens: int = 2000) -> dict:
-        """One short, non-streamed model call that must answer with `tool_name`; returns that tool's input."""
+        """One short, non-streamed model call that must answer with `tool_name`; returns that tool's input.
+        Blocks of the answer that are not that tool call (text, a model's reasoning) are passed over."""
         region = self._assistant_settings().get("region") or "us-west-2"
         client = boto3.client("bedrock-runtime", region_name=region, config=Config(read_timeout=120, retries={"max_attempts": 3}))
 
@@ -785,18 +797,24 @@ class AssistantApi:
             return next((block["toolUse"].get("input") or {} for block in response["output"]["message"]["content"]
                          if block.get("toolUse", {}).get("name") == tool_name), None)
 
-        # Some models (Claude Fable 5.2 among them) refuse a forced tool choice. They are asked to
-        # call the tool instead, which they do; the model is remembered so the refused call isn't repeated.
+        # Some models, of any provider (Claude Fable 5.2 among them), refuse a forced tool choice. They are
+        # asked to call the tool instead, which they do. Each provider words that refusal its own way, so the
+        # wording isn't read: a forced request Bedrock calls invalid is asked once more unforced. If that one
+        # is taken, the forced choice was what was wrong with the first, and the model is remembered so the
+        # refused call isn't repeated. If it is refused as well, its error is the one raised.
+        unforced = 2
         if model_id not in AssistantApi._assistant_unforced:
             try:
                 answer = ask(forced=True)
-                if answer is not None:
-                    return answer
             except ClientError as exc:
-                if "tool_choice" not in str(exc) and "toolChoice" not in str(exc):
+                if exc.response.get("Error", {}).get("Code", "").lower() != "validationexception":
                     raise
+                answer = ask(forced=False)
                 AssistantApi._assistant_unforced.add(model_id)
-        for _ in range(2):
+                unforced -= 1
+            if answer is not None:
+                return answer
+        for _ in range(unforced):
             answer = ask(forced=False)
             if answer is not None:
                 return answer
