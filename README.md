@@ -234,6 +234,10 @@ image is available to every task.
   `CloudAgentRuntimeRole`) only what it needs - the generated policy scopes
   ECR pulls and the Secrets Manager read to this project's specific
   resources.
+- The execution role can only write to the factory's artifacts bucket
+  (`s3:PutObject` under `runs/` and `deps/`); it cannot read or list it. What
+  a sandbox needs back from the bucket reaches it as a short-lived signed
+  link from the dispatcher Lambda.
 - The agent has an unrestricted shell inside its sandbox by design (that's
   how it runs builds/tests/git); the isolation boundary is the microVM
   itself, not anything inside it. Don't reuse a session's sandbox across

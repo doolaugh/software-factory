@@ -338,8 +338,11 @@ The code always lives on GitHub whatever the tracker, so pull requests and CI al
   the container to Bedrock.
 
 The sandbox's IAM role can: call Bedrock models, read its GitHub tokens from Secrets Manager, read
-and write the factory table, put objects under `runs/` in the bucket (it cannot read them back),
-and write logs and metrics.
+and write the factory table, put objects under `runs/` and `deps/` in the bucket (it cannot read
+either back, or list them), and write logs and metrics. `deps/` is the dependency cache: archives
+of installed dependencies, `deps/<project>/<key>/<sha256>.tgz`. They are big enough to be uploaded
+in parts, so under `deps/` the role may also abort a multipart upload, which is how a failed
+upload clears its parts.
 
 The same container also serves interactive sessions (a person chatting with one agent from the CLI
 or the desktop app's session view): `prompt`, `diff`, `exec`, `preview` and `open_pr` actions. While
@@ -1018,6 +1021,12 @@ and hand work to the agents, without the desktop app being open.
 The image tag is always `:latest`, so it can't tell two builds apart. `FACTORY_IMAGE_ID` (the
 deployment's timestamp) is what does.
 
+The bucket has one expiry for everything in it: run artifacts and the dependency cache's archives
+under `deps/` are both deleted after `ArtifactRetentionDays` (30 by default). An expired archive
+is a cache miss and nothing worse: the next run installs normally and uploads a fresh one. A
+second lifecycle rule aborts multipart uploads left incomplete for a day, so an upload cut off by
+a sandbox ending leaves nothing behind.
+
 What takes effect when:
 
 | You changed | It takes effect |
@@ -1164,9 +1173,16 @@ before it. Clone and install weren't recorded separately then; the `setup` histo
 - **Event sort keys are only second-precise.** Two events in the same second can come back in
   either order; compare `at`, and don't rely on position.
 - **The sandbox can write artifacts but not read them.** Anything a later sandbox needs to read
-  goes in the table, which is why the baseline cache lives there and not in S3. The one exception
-  is a failed attempt's work, too big for the table: the dispatcher hands the next sandbox signed
-  links to it (section 15). A test with a fake bucket won't notice a read the role doesn't allow.
+  goes in the table, which is why the baseline cache lives there and not in S3. There are two
+  exceptions, both too big for the table, and both reach the next sandbox as short-lived signed
+  links from the dispatcher, never through the sandbox's own role: a failed attempt's work
+  (section 15), and the dependency cache's archives under `deps/`. The Lambda role may read
+  exactly those names (`tests/test_deploy_permissions.py` holds both policies to this). A test
+  with a fake bucket won't notice a read the role doesn't allow. One known limit: all projects'
+  sandboxes share one IAM role, so any of them can write under any project's `deps/` prefix, as
+  any of them can already read and write any project's rows in the item table. The cache is no
+  more isolated between projects than the table is. What the write-only role does keep is that
+  no sandbox can read another project's packages from the bucket.
 - **A model that is working can send nothing for minutes.** Thinking is hidden by default and tool
   input is delivered whole. Don't tune a timeout around that; ask the model for a live stream
   (section 9). Three identical failures in three sandboxes are the signature of a task that hits the

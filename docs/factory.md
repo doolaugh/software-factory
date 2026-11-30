@@ -699,6 +699,14 @@ Per project, all adjustable in its config (`factory/config.py:DEFAULTS`):
   token in factory runs; the harness pushes after the gate. The sandbox's
   IAM role can still read the token from Secrets Manager, so the microVM and
   the token's scope remain the real boundaries, as in the interactive agent.
+- **What sandboxes share.** Every project's sandbox runs with the same IAM
+  role. It can only write to the artifacts bucket (run artifacts under
+  `runs/`, cached dependencies under `deps/`) and cannot read or list it, so
+  an agent on one project cannot fetch another project's runs or packages
+  from the bucket. It can, however, write under another project's prefix,
+  and read and write every project's rows in the table: the dependency
+  cache is no more isolated between projects than the item table already
+  is.
 - **Webhooks** are verified with HMAC-SHA256 against a generated secret
   before anything is queued; unsigned requests get a 401.
 - **Monitoring.** The `cloudagent-factory` CloudWatch dashboard shows
