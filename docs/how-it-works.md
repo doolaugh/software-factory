@@ -420,6 +420,7 @@ tool call ends the turn.
   for edits, and for `run_checks` in a message of its own: a check run on files that are
   changing proves nothing.
 - **Tools for a planning run:** `shell`, `read_file`, `list_dir`, `get_code_context`, `submit_plan`.
+  The plan is the input of an ordinary tool call (section 13).
 - **Conversation length.** A sliding window keeps about 40 messages and drops the oldest when a
   prompt has been answered. The first message is pinned (`pin_first=1` in `build_agent`) and is
   never dropped: in a coding run it is the "Resolve this issue" prompt with the issue and the
@@ -544,7 +545,7 @@ the step-down. Only an id that names another provider changes anything.
 | | Claude (`anthropic`), and an id naming no provider | Another provider (`openai`, ...) |
 | --- | --- | --- |
 | Request fields | `LIVE_STREAM_FIELDS`, level 0, stepping down on a refusal | None: no `additionalModelRequestFields` at all, whatever `level` is passed |
-| Thinking | Adaptive, summarized into the stream; blocks are dropped when the history is cut | Not asked for: no reasoning option is sent. The GPT models measured return no thinking blocks; any that came back would be dropped on a trim the same way |
+| Thinking | Adaptive, summarized into the stream; blocks are dropped when the history is cut | Not asked for: no reasoning option is sent. `us.openai.gpt-6.2-sol` still returns a reasoning block in some answers, holding only `redactedContent`; it is replayed as it came and dropped on a trim the same way |
 | Read timeout | 120 s (900 s once stepped down to level 2) | 900 s from the first call |
 | Prompt caching | `CacheConfig(strategy="auto")`: cache points after the system prompt and the conversation | The same configuration, for which the library places no point on a GPT model. Bedrock caches those by itself |
 | A refused cache point | Goes to the caller: Claude takes them | The model is rebuilt without `cache_config` and the call retried |
@@ -591,8 +592,45 @@ The step lasts for the run, and a model with no `cache_config` left has nothing 
 - A bare `openai.gpt-…` id is refused by Bedrock for on-demand use: a GPT model is named by an
   inference profile.
 
-Not run: a whole factory run, the planner or the reviewer on a GPT model; a conversation long
-enough to be trimmed; an `eu.` or `apac.` profile; an agent turn on any other provider's model.
+**The reviewer, the planner and a coding turn, for real.** 30 November 2026, `us-east-1`, the
+sandbox's own role, `us.openai.gpt-6.2-sol`, on a throwaway three-file repository:
+
+- *The reviewer* (`agent.review.review`), four times. A diff with a bug in it: `request_changes`
+  with one blocking finding, in one model call. A diff that needed the code around it: three tool
+  calls (`read_file` and `list_dir` in one message, then `read_file`), then `request_changes` with a
+  blocking finding and a note. Two correct diffs: `approve`, no findings. Every reply was the JSON
+  object and nothing else, pretty-printed or on one line, so every verdict parsed. Usage was
+  counted; these short reviews' reports had no cache fields.
+- *The planner* (the agent `_plan` builds, asked through `Run.ask`), seven times. Given
+  `submit_plan` from the start it read the repository with `shell`, called `submit_plan` once, was
+  told `plan accepted`, and replied with a summary: three model calls. `factory_tools.submitted_plan`
+  was set each time. Without `submit_plan` on its first turn it answered in text, and the "No valid
+  plan has been submitted yet" prompt then got the plan in one tool call. Words in the PRD prompt
+  asking for a text answer first did not: it submitted, as its system prompt says to.
+- *Reasoning nobody asked for.* In five of those seven planning runs one answer began with a
+  `reasoningContent` block; the two looked into held only `redactedContent` (opaque bytes starting
+  `rsn_`). None came in the coding or review turns. The request after it was accepted with the
+  block in the conversation. Nothing reads it: the text of a turn and a tool call's input are
+  taken from their own blocks.
+- *A coding turn* (`CODING_PROMPT`, the coding tools, `_task_prompt`, through `Run.ask`), twice.
+  It read two files in one message, edited, saved a progress note, ran `run_checks` (both checks
+  passed), committed, and ended with a summary: seven and eight model calls of 2,200 to 3,000
+  tokens, most of each read from Bedrock's cache and reported outside `inputTokens`. Asked for the
+  pull request description afterwards, it replied with the description only.
+- *Winding down.* The second of those turns had a budget of 24,000 tokens with five calls kept
+  back. The `wind_down` event came at 12,140 tokens, after the fifth call; the notice went out on
+  the output of the next `shell` call (the commit), and the agent saved its progress note and
+  finished without starting anything new. That script's budget left no room for a review after
+  the description, and the review took it past 24,000: `GaveUp`, as for any run over its budget.
+
+Nothing in these runs behaved differently from a Claude run. The two defects fixed with them came
+from the scripted tests and are not GPT's own: a verdict followed by words with a brace in them
+was not found, and a cut-off response's tokens were not counted.
+
+Not run: a whole factory run from the queue to a pull request (the table, a tracker and a push are
+not part of a sandbox's own role); a real response cut off at the output limit; the planner or the
+reviewer on `global.openai.gpt-5.4`; a conversation long enough to be trimmed; an `eu.` or `apac.`
+profile; an agent turn on any other provider's model.
 
 ### Running low on budget: winding down
 
@@ -966,6 +1004,16 @@ An issue with the PRD label is planned, not coded.
 
 1. A planning agent reads the repo (it can't change files) and calls `submit_plan` with a task list:
    key, title, description, acceptance criteria, dependencies. At most `max_plan_tasks` (20).
+   - **The plan depends on no provider feature.** `submit_plan` is an ordinary tool, called like
+     `read_file`: the task list is its input. The call is not forced (`toolChoice`) and no
+     structured output is asked for, so a model that serves tool use serves this, Claude or GPT.
+   - **The tool decides, not the reply.** `submit_plan` validates the list (`planner.validate`). A
+     list with problems is answered with them and the model calls again; a good one is kept in
+     `factory_tools.submitted_plan` and answered `plan accepted`. What the model says afterwards
+     is not read.
+   - **A model that answers in text** has submitted nothing, whatever the text holds. It is
+     asked up to twice more ("No valid plan has been submitted yet. Call submit_plan with the full
+     task list now."), and a run that still has no plan gives up.
 2. `factory/planner.py` validates the plan and files one issue per task in dependency order,
    each linked in the tracker to the issues it waits for (`planner.create_issues`, through
    `filing.file_issue`).
@@ -1442,5 +1490,15 @@ before it. Clone and install weren't recorded separately then; the `setup` histo
   input is delivered whole. Don't tune a timeout around that; ask the model for a live stream
   (section 9). Three identical failures in three sandboxes are the signature of a task that hits the
   same wall every time: a timeout counts as infrastructure trouble, so it is retried.
+- **Don't trust a cached failure.** Anything that excuses the agent has to be confirmed in the
+  sandbox that relies on it.
+d another project's packages from the bucket.
+- **A model that is working can send nothing for minutes.** Thinking is hidden by default and tool
+  input is delivered whole. Don't tune a timeout around that; ask the model for a live stream
+  (section 9). Three identical failures in three sandboxes are the signature of a task that hits the
+  same wall every time: a timeout counts as infrastructure trouble, so it is retried.
+- **Don't trust a cached failure.** Anything that excuses the agent has to be confirmed in the
+  sandbox that relies on it.
+ame wall every time: a timeout counts as infrastructure trouble, so it is retried.
 - **Don't trust a cached failure.** Anything that excuses the agent has to be confirmed in the
   sandbox that relies on it.
