@@ -1411,6 +1411,41 @@ Things in it that aren't obvious:
   `agent/events.py`). It is saved with the conversation, starts again with a new chat, and
   is returned by `assistant_open`, `assistant_poll` and `assistant_send`. The app does not show it
   yet. A call the person stops is not counted: Bedrock reports usage at the end of a stream.
+- **The Assistant's past conversations** have a store of their own, `desktop/chat_history.py`.
+  Nothing calls it yet: the chat still keeps one conversation per project and one per work item
+  and deletes it on **New chat**. The store keeps conversations that are over as files on the
+  person's machine, one conversation per file, beside the chat's own files in
+  `~/.cloudagent/assistant/`:
+
+  ```
+  <project>/history/project/<id>.json        archived conversations of the project's chat
+  <project>/history/project/<id>.images/     its screenshots
+  <project>/history/items/<item>/<id>.json   archived conversations of one work item's chat
+  <project>/history/items/<item>/<id>.images/
+  ```
+
+  `<id>` is 32 lowercase hex characters (`uuid.uuid4().hex`). A record is the JSON object the chat
+  already saves plus metadata: `id`, `title`, `created_at` and `active_at` (`time.time()` floats),
+  and the chat's `messages`, `events` and `usage`. The chat's logic and UI are to use the store
+  through the `History` interface (a `typing.Protocol`), so that another store could be added
+  without touching them; `LocalHistory` is the only implementation. Its methods take the project
+  and the item (`""` for the project's chat): `list` returns summaries, newest first by `active_at`
+  (`id`, `title`, `created_at`, `active_at`, `item_id`, and `messages`, the number of events of
+  type `user` or `text`); `load` returns one whole record (`KeyError` if it is not there) and can
+  move its screenshots to a folder, for a conversation that is reopened; `save` writes a record
+  under its `id` and can take a folder of screenshots in as `<id>.images`; `delete` removes the
+  file and its screenshots; `scopes` names the `(project, item)` pairs that have an archived
+  conversation, for one project or for all. Writes are atomic, as `Chat.save` does them: the record
+  goes to a temporary file in the same folder, which then replaces the conversation's file, so a
+  reader finds the old record or the new one. Listing reads one file at a time and keeps only its
+  summary, so the conversations are never all in memory, and remembers each summary by the file's
+  path, modification time and size, so an unchanged file is not parsed again. It skips a file that
+  is not valid JSON and a leftover `.tmp`, and a record without a title or times is listed as
+  "Untitled conversation" with the file's modification time. Every id is checked before it becomes
+  part of a path (the project and item patterns of `_assistant_chat`, `[0-9a-f]{32}` for a
+  conversation), with `ValueError` otherwise, so no path leaves the directory. The store takes no
+  lock of the chat (`Chat.lock`, `_assistant_lock`) and does not import `assistant_api`. It uses
+  the standard library only: nothing is stored in S3 or sent anywhere.
 - **Calls overlap.** What runs one at a time, what doesn't, and the two locks: "What waits for what"
   below.
 - **The model list** (`list_bedrock_models` in `setup_api.py`) is what every model picker offers:
