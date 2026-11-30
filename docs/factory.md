@@ -291,6 +291,23 @@ default; a runtime with no saved default, such as one deployed before this
 existed, uses the `BEDROCK_MODEL_ID` it was deployed with, and its model can
 only be changed by updating the deployment.
 
+The model pickers (setup's, **Default model** in Settings, a project's
+**Model** in its Configuration tab, and the chat's) group what they list by
+provider, in the order the list arrives:
+
+- The Claude models come first. Setup shows them in a group for each family
+  (Claude Opus, Claude Sonnet and so on), with a note on what the family is
+  good at; the other pickers show them as a plain list.
+- Models from OpenAI, when the list has any, follow in one **OpenAI GPT**
+  group.
+- **Other model id…**, where a picker has it, is last. It takes any Bedrock
+  model id or inference profile your account can call, whoever makes the
+  model.
+
+A saved model that is in the list is shown selected in its group; one that
+is not is shown in the **Other model id…** box (Settings has no such box, and
+lists it by its id above the others).
+
 ### More than one GitHub account
 
 The factory can hold a token for each GitHub account you work in. Setup's
@@ -484,9 +501,11 @@ The **Assistant** tab in a project is a chat with a Bedrock model in your own
 AWS account. The model defaults to the one the agents use; change it in the
 **Model** dropdown at the top of the chat. It lists the same models as a
 project's Configuration tab: every Claude model from 4.5 on that your account
-can call in the factory's region, newest first within each family. The choice
-is saved as `assistant_model_id` in `~/.cloudagent/config.json` and applies
-from the next message.
+can call in the factory's region, newest first within each family. They are
+grouped the same way too (see [The model agents use](#the-model-agents-use)):
+the Claude models, then any OpenAI models in an **OpenAI GPT** group, then
+**Other model id…**. The choice is saved as `assistant_model_id` in
+`~/.cloudagent/config.json` and applies from the next message.
 
 - **Default model** follows the agents' model again (it clears
   `assistant_model_id`).

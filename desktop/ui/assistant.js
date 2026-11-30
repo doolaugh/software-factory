@@ -257,7 +257,7 @@
   }
 
   // ---------------------------------------------------------------- model
-  /** Fill in the model picker: the same list and labels as a project's (modelFieldHtml in factory.js).
+  /** Fill in the model picker: the same list, labels and grouping as a project's (modelFieldHtml in factory.js).
       With `keep`, an id being typed in the "Other model id…" box is left alone. */
   function renderModel(keep = false) {
     const box = $("#as-model-box");
@@ -269,9 +269,11 @@
     // A saved id the list doesn't have is shown in the "Other model id…" box, not dropped.
     const custom = A.customModel || (!!selected && !!M && !list.some((m) => m.id === selected));
     const option = (value, label) => `<option value="${esc(value)}" ${!custom && value === selected ? "selected" : ""}>${esc(label)}</option>`;
+    const options = (models) => models.map((m) => option(m.id, `${m.name}${m.legacy ? " (legacy)" : ""}${m.scope === "global" ? " · global routing" : ""}`)).join("");
+    const openai = list.filter((m) => m.provider === "openai");
     $("#as-model").innerHTML = `
       ${option("", A.defaultModel ? `Default model (${name(A.defaultModel)})` : "Default model")}
-      ${list.map((m) => option(m.id, `${m.name}${m.legacy ? " (legacy)" : ""}${m.scope === "global" ? " · global routing" : ""}`)).join("")}
+      ${options(list.filter((m) => m.provider !== "openai"))}${openai.length ? `<optgroup label="OpenAI GPT">${options(openai)}</optgroup>` : ""}
       ${!M && selected ? option(selected, selected) : ""}
       <option value="__other" ${custom ? "selected" : ""}>Other model id…</option>`;
     const input = $("#as-model-id");
@@ -313,7 +315,7 @@
           ${A.item ? "" : `<div class="as-model" id="as-model-box" title="The Bedrock model that answers, called in your AWS account" hidden>
             <label for="as-model">Model</label>
             <select id="as-model" aria-label="Model"></select>
-            <input id="as-model-id" class="code" placeholder="us.anthropic.claude-sonnet-5-5" spellcheck="false" autocomplete="off" aria-label="Model id" title="Any Bedrock model id or inference profile your account can call" hidden>
+            <input id="as-model-id" class="code" placeholder="Bedrock model id or inference profile" spellcheck="false" autocomplete="off" aria-label="Model id" title="Any Bedrock model id or inference profile your account can call" hidden>
             <span class="as-model-note" id="as-model-note" hidden>Couldn't load the model list</span>
           </div>`}
           <span class="spacer as-ws-slot">${ws}</span>

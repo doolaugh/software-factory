@@ -1045,7 +1045,8 @@
   }
 
   // ---------------------------------------------------------------- model
-  /** The "Model" picker in a project form. `selected` is a model id; "" means the factory's default model. */
+  /** The "Model" picker in a project form. `selected` is a model id; "" means the factory's default model.
+      The Claude models are listed as they come; the OpenAI ones (`provider: "openai"`) follow in a group of their own. */
   function modelFieldHtml(selected) {
     const M = F.models;
     const list = M?.models || [];
@@ -1053,15 +1054,17 @@
     const fallback = M?.default?.model_id ? `Default model (${name(M.default.model_id)})` : "Default model";
     const custom = F.customModel || (!!selected && !!M && !list.some((m) => m.id === selected));
     const option = (value, label) => `<option value="${esc(value)}" ${!custom && value === selected ? "selected" : ""}>${esc(label)}</option>`;
+    const options = (models) => models.map((m) => option(m.id, `${m.name}${m.legacy ? " (legacy)" : ""}${m.scope === "global" ? " · global routing" : ""}`)).join("");
+    const openai = list.filter((m) => m.provider === "openai");
     return `
       <span>Model</span>
       <select ${custom ? "data-model-pick" : 'name="model_id" data-model-pick'}>
         ${option("", fallback)}
-        ${list.map((m) => option(m.id, `${m.name}${m.legacy ? " (legacy)" : ""}${m.scope === "global" ? " · global routing" : ""}`)).join("")}
+        ${options(list.filter((m) => m.provider !== "openai"))}${openai.length ? `<optgroup label="OpenAI GPT">${options(openai)}</optgroup>` : ""}
         ${!M && selected ? option(selected, selected) : ""}
         <option value="__other" ${custom ? "selected" : ""}>Other model id…</option>
       </select>
-      ${custom ? `<input name="model_id" class="code" value="${esc(selected)}" placeholder="us.anthropic.claude-sonnet-5-5" spellcheck="false" style="margin-top:6px">` : ""}
+      ${custom ? `<input name="model_id" class="code" value="${esc(selected)}" placeholder="Bedrock model id or inference profile" spellcheck="false" style="margin-top:6px">` : ""}
       <small>${custom ? "Any Bedrock model id or inference profile your account can call."
         : "The model this project's agents think with. The default is the one set in Settings, and follows it when that changes."}</small>`;
   }
