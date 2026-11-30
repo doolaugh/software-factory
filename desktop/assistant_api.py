@@ -57,10 +57,6 @@ SYSTEM = """You are the assistant inside AWS Software Factory, a desktop app whe
 project's issues in cloud sandboxes and open pull requests. The person talking to you owns this project. Help them \
 understand, try out and review the code, and hand every change to the agents.
 
-Project: {project}
-Repository: {repo} (base branch {base})
-Local checkout: {workspace} ({state})
-{item}
 Code is changed in one place only: by a factory agent in a cloud sandbox, where the project's checks and a reviewer \
 agent run before anything is published. You never edit, commit or push code yourself, and you do not use run_command \
 to change files or git history. Your tools:
@@ -122,6 +118,14 @@ have cleared: reading the same code again rarely finds what the first read misse
 feature that needs several pull requests; otherwise "task". What the issue must wait for is a field, depends_on, and \
 not part of the body: leave lines naming the issues it waits for out of the body, where nothing reads them.
 - Keep answers short and concrete. Use Markdown; put commands and paths in backticks."""
+
+# What changes from one model call to the next, sent after SYSTEM as a block of its own (see _system_blocks).
+SYSTEM_NOW = """Project: {project}
+Repository: {repo} (base branch {base})
+Local checkout: {workspace} ({state})
+{item}"""
+
+CACHE_POINT = {"cachePoint": {"type": "default"}}     # Bedrock caches the request up to here, and reads it back next time
 
 
 def _tool(name: str, description: str, properties: dict, required: list[str] | None = None) -> dict:
@@ -346,6 +350,21 @@ def _read_images(images) -> list[dict]:
     return read
 
 
+def _system_blocks(system: str, cache: bool) -> list[dict]:
+    """The chat's system prompt as Bedrock takes it, in two blocks: SYSTEM, which is the same bytes in every
+    call, and after it the facts that change (the checkout's state, the item's status). The cache point goes
+    between them, so that a changed fact costs only the few tokens that follow it."""
+    if not system.startswith(SYSTEM):
+        return [{"text": system}]
+    now = system[len(SYSTEM):]
+    return [{"text": SYSTEM}, *([CACHE_POINT] if cache else []), *([{"text": now}] if now.strip() else [])]
+
+
+def _refused(error: ClientError) -> bool:
+    """Whether Bedrock turned the request itself down, which is how a model that takes no cache points answers one."""
+    return error.response.get("Error", {}).get("Code", "").lower() in ("validationexception", "accessdeniedexception")
+
+
 def _kill(proc: subprocess.Popen) -> None:
     try:
         os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
@@ -376,6 +395,10 @@ class Chat:
             saved = {}
         self.messages: list[dict] = saved.get("messages", [])
         self.events: list[dict] = saved.get("events", [])
+        # What the model calls of this conversation used. input_tokens is all input, cached or not; the two cache
+        # counts are the part of it read from Bedrock's prompt cache and written to it (as in agent/events.py).
+        self.usage: dict = {key: int((saved.get("usage") or {}).get(key) or 0)
+                            for key in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")}
         self.lock = threading.RLock()
         self.version = 0
         for event in self.events:      # anything mid-flight when the app closed is over now
@@ -409,7 +432,19 @@ class Chat:
 
     def since(self, version: int) -> dict:
         with self.lock:
-            return {"events": [dict(e) for e in self.events if e["v"] > version], "v": self.version, "running": self.running}
+            return {"events": [dict(e) for e in self.events if e["v"] > version], "v": self.version, "running": self.running,
+                    "usage": dict(self.usage)}
+
+    def count(self, reported: dict) -> None:
+        """Add one model call's `metadata.usage` to the totals. With caching on, Bedrock leaves what it read from
+        or wrote to the cache out of `inputTokens` and reports it apart; all three are input."""
+        fresh, output = reported.get("inputTokens") or 0, reported.get("outputTokens") or 0
+        read, write = reported.get("cacheReadInputTokens") or 0, reported.get("cacheWriteInputTokens") or 0
+        with self.lock:
+            self.usage["input_tokens"] += fresh + read + write
+            self.usage["output_tokens"] += output
+            self.usage["cache_read_tokens"] += read
+            self.usage["cache_write_tokens"] += write
 
     def add_user_text(self, text: str, images: list[dict] | None = None) -> list[dict]:
         """Bedrock wants user and assistant turns to alternate, so text that
@@ -475,7 +510,7 @@ class Chat:
 
     def save(self) -> None:
         with self.lock:
-            data = {"messages": self.messages, "events": self.events[-400:]}
+            data = {"messages": self.messages, "events": self.events[-400:], "usage": dict(self.usage)}
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(data))
@@ -490,6 +525,7 @@ class Chat:
 class AssistantApi:
     _assistant_chats: dict[str, Chat] = {}
     _assistant_unforced: set[str] = set()      # models that reject a forced tool choice
+    _assistant_uncached: set[str] = set()      # models that reject cache points
     _assistant_lock = threading.Lock()
 
     # ---- state -------------------------------------------------------------
@@ -623,15 +659,32 @@ class AssistantApi:
     # ---- the loop ----------------------------------------------------------
 
     def _assistant_converse(self, model_id: str, system: str, messages: list[dict], on_text, should_stop,
-                            on_tool=None) -> tuple[dict, str]:
+                            on_tool=None, on_usage=None) -> tuple[dict, str]:
         """One model turn, streamed. Returns the assistant message and the stop reason.
+        `on_usage` is given the token counts Bedrock reports for the call.
 
         The stream is read on its own thread: Bedrock can go quiet for a minute while the
-        model composes a long tool call, and Stop has to work during that silence too."""
+        model composes a long tool call, and Stop has to work during that silence too.
+
+        Prompt caching: one question is often many calls, each sending the tools, the system prompt and the
+        whole conversation so far. Cache points mark where what an earlier call sent ends (after the tools,
+        after the fixed part of the system prompt, and at the end of this call's conversation, for the next
+        call to read), so Bedrock reads it from its cache instead of charging it in full. They are added to
+        what is sent only, never to `messages`: Bedrock takes at most four in a request. A model that
+        refuses them is asked again without, and not sent them again (`_assistant_uncached`)."""
         region = self._assistant_settings().get("region") or "us-west-2"
         client = boto3.client("bedrock-runtime", region_name=region, config=Config(read_timeout=300, retries={"max_attempts": 3}))
-        state = {"content": [], "current": None, "reason": "end_turn", "error": None, "stream": None, "abandoned": False}
+        state = {"content": [], "current": None, "reason": "end_turn", "error": None, "stream": None, "abandoned": False,
+                 "started": False}
         done = threading.Event()
+
+        def request(cache: bool) -> dict:
+            conversation = messages
+            if cache and messages:
+                conversation = [*messages[:-1], {**messages[-1], "content": [*messages[-1]["content"], CACHE_POINT]}]
+            return {"modelId": model_id, "system": _system_blocks(system, cache), "messages": conversation,
+                    "toolConfig": {"tools": [*TOOLS, CACHE_POINT] if cache else TOOLS},
+                    "inferenceConfig": {"maxTokens": MAX_OUTPUT_TOKENS}}
 
         def close() -> None:
             current, state["current"] = state["current"], None
@@ -645,37 +698,56 @@ class AssistantApi:
             elif current and current["text"].strip():
                 state["content"].append(current)
 
+        def receive(cache: bool) -> None:
+            response = client.converse_stream(**request(cache))
+            state["stream"] = response["stream"]
+            for event in response["stream"]:
+                if state["abandoned"]:
+                    response["stream"].close()
+                    return
+                if "contentBlockStart" in event or "contentBlockDelta" in event:
+                    state["started"] = True
+                if "contentBlockStart" in event:
+                    close()
+                    start = event["contentBlockStart"].get("start", {})
+                    if "toolUse" in start:
+                        state["current"] = {"toolUse": {"toolUseId": start["toolUse"]["toolUseId"], "name": start["toolUse"]["name"], "input": ""}}
+                        if on_tool:      # the call may take a while to arrive; show it straight away
+                            on_tool(start["toolUse"]["toolUseId"], start["toolUse"]["name"])
+                elif "contentBlockDelta" in event:
+                    delta, current = event["contentBlockDelta"]["delta"], state["current"]
+                    if "text" in delta:
+                        if current is None or "text" not in current:
+                            close()
+                            current = state["current"] = {"text": ""}
+                        current["text"] += delta["text"]
+                        on_text(delta["text"])
+                    elif "toolUse" in delta and current and "toolUse" in current:
+                        current["toolUse"]["input"] += delta["toolUse"].get("input", "")
+                elif "contentBlockStop" in event:
+                    close()
+                elif "messageStop" in event:
+                    state["reason"] = event["messageStop"].get("stopReason", "end_turn")
+                elif "metadata" in event:
+                    usage = event["metadata"].get("usage")
+                    if usage and on_usage:
+                        on_usage(usage)
+            close()
+
         def read() -> None:
+            cache = model_id not in AssistantApi._assistant_uncached
             try:
-                response = client.converse_stream(modelId=model_id, system=[{"text": system}], messages=messages,
-                                                  toolConfig={"tools": TOOLS}, inferenceConfig={"maxTokens": MAX_OUTPUT_TOKENS})
-                state["stream"] = response["stream"]
-                for event in response["stream"]:
-                    if state["abandoned"]:
-                        response["stream"].close()
-                        return
-                    if "contentBlockStart" in event:
-                        close()
-                        start = event["contentBlockStart"].get("start", {})
-                        if "toolUse" in start:
-                            state["current"] = {"toolUse": {"toolUseId": start["toolUse"]["toolUseId"], "name": start["toolUse"]["name"], "input": ""}}
-                            if on_tool:      # the call may take a while to arrive; show it straight away
-                                on_tool(start["toolUse"]["toolUseId"], start["toolUse"]["name"])
-                    elif "contentBlockDelta" in event:
-                        delta, current = event["contentBlockDelta"]["delta"], state["current"]
-                        if "text" in delta:
-                            if current is None or "text" not in current:
-                                close()
-                                current = state["current"] = {"text": ""}
-                            current["text"] += delta["text"]
-                            on_text(delta["text"])
-                        elif "toolUse" in delta and current and "toolUse" in current:
-                            current["toolUse"]["input"] += delta["toolUse"].get("input", "")
-                    elif "contentBlockStop" in event:
-                        close()
-                    elif "messageStop" in event:
-                        state["reason"] = event["messageStop"].get("stopReason", "end_turn")
-                close()
+                try:
+                    receive(cache)
+                except ClientError as exc:
+                    # Bedrock words a refused cache point differently from model to model, so the wording isn't
+                    # read: a request it calls invalid is sent once more without them, before any of the answer
+                    # has arrived. If that one is taken, the cache points were what was wrong with the first.
+                    if not cache or state["started"] or state["abandoned"] or not _refused(exc):
+                        raise
+                    receive(False)
+                    if not state["abandoned"]:
+                        AssistantApi._assistant_uncached.add(model_id)
             except Exception as exc:  # noqa: BLE001 - handed to the caller below
                 if not state["abandoned"]:
                     state["error"] = exc
@@ -941,10 +1013,10 @@ class AssistantApi:
             model_id = self._assistant_model()
             failed_rounds = 0
             for _ in range(MAX_STEPS):
-                system = SYSTEM.format(
+                system = SYSTEM + "\n\n" + SYSTEM_NOW.format(
                     project=chat.project_id, repo=project.get("repo_url", ""), base=project.get("base_branch") or "main",
                     workspace=workspace, state=self._assistant_head(workspace) or "nothing checked out yet",
-                    item=self._assistant_item_context(chat))
+                    item=self._assistant_item_context(chat)).rstrip()
                 chat.trim()
                 live = {"event": None}
 
@@ -960,7 +1032,8 @@ class AssistantApi:
                     if not chat.stop:
                         preparing[tool_id] = chat.emit("tool", name=name, summary="", state="running", output="")
 
-                message, reason = self._assistant_converse(model_id, system, chat.outgoing(), on_text, lambda: chat.stop, on_tool=on_tool)
+                message, reason = self._assistant_converse(model_id, system, chat.outgoing(), on_text, lambda: chat.stop, on_tool=on_tool,
+                                                           on_usage=chat.count)
                 if message["content"]:
                     chat.messages.append(message)
                 calls = [b["toolUse"] for b in message["content"] if "toolUse" in b]

@@ -1,6 +1,7 @@
 """The Factory assistant: the tool loop, with the model scripted and a local git repo as GitHub."""
 
 import base64
+import copy
 import json
 import subprocess
 import threading
@@ -60,7 +61,7 @@ class Api(AssistantApi):
         return {"items": [{"item_id": "1", "status": "IN_REVIEW", "phase": None, "kind": "task", "title": "Tetris",
                            "branch": "factory/1-tetris", "pr_number": 7}]}
 
-    def _assistant_converse(self, model_id, system, messages, on_text, should_stop, on_tool=None):
+    def _assistant_converse(self, model_id, system, messages, on_text, should_stop, on_tool=None, on_usage=None):
         self.sent.append((model_id, system, [dict(m) for m in messages]))
         content = self.script.pop(0)
         for block in content:
@@ -79,6 +80,7 @@ def local_state(tmp_path, monkeypatch):
     monkeypatch.setattr(assistant_api, "CHATS", tmp_path / "chats")
     monkeypatch.setattr(assistant_api.secrets, "github_token", lambda project=None: "")
     monkeypatch.setattr(AssistantApi, "_assistant_chats", {})
+    monkeypatch.setattr(AssistantApi, "_assistant_uncached", set())
 
 
 def finish(api, timeout=20):
@@ -1317,7 +1319,7 @@ def test_the_bedrock_request_carries_the_image(origin, monkeypatch):
     api.assistant_send("demo", "what colour is the header?", images=[shot(JPEG, "header.jpg")])
     events = finish(api)
     assert bedrock.requests[0]["messages"] == [{"role": "user", "content": [
-        {"image": {"format": "jpeg", "source": {"bytes": JPEG}}}, {"text": "what colour is the header?"}]}]
+        {"image": {"format": "jpeg", "source": {"bytes": JPEG}}}, {"text": "what colour is the header?"}, assistant_api.CACHE_POINT]}]
     assert events[-1]["text"] == "A red header."
 
 
@@ -1378,3 +1380,158 @@ def test_a_refused_screenshot_does_not_block_the_next_message(origin):
     finish(api)
     assert api.sent[-1][2] == [{"role": "user", "content": [
         {"text": assistant_api.IMAGE_GONE}, {"text": "what is this?"}, {"text": "never mind, hello"}]}]
+
+
+# ---- prompt caching ---------------------------------------------------------
+
+class CachingBedrock:
+    """A scripted model behind the real request: keeps every request as it was sent, and reports token usage the
+    way Bedrock does with caching on. With `takes_cache_points=False` it refuses a request that has one."""
+
+    def __init__(self, script, takes_cache_points=True, usage=None):
+        self.script, self.takes_cache_points, self.requests = list(script), takes_cache_points, []
+        self.usage = usage or {"inputTokens": 4, "outputTokens": 10, "cacheReadInputTokens": 900, "cacheWriteInputTokens": 30}
+
+    def converse_stream(self, **kwargs):
+        self.requests.append(copy.deepcopy(kwargs))                # a copy: what was sent, whatever happens to it later
+        if not self.takes_cache_points and cache_points(kwargs):
+            raise ClientError({"Error": {"Code": "ValidationException", "Message": "This model does not take cache points."}},
+                              "ConverseStream")
+        events = []
+        for block in self.script.pop(0):
+            if "toolUse" in block:
+                call = block["toolUse"]
+                events += [{"contentBlockStart": {"start": {"toolUse": {"toolUseId": call["toolUseId"], "name": call["name"]}}}},
+                           {"contentBlockDelta": {"delta": {"toolUse": {"input": json.dumps(call["input"])}}}}]
+            else:
+                events.append({"contentBlockDelta": {"delta": {"text": block["text"]}}})
+            events.append({"contentBlockStop": {}})
+        reason = "tool_use" if any("toolUse" in e.get("contentBlockStart", {}).get("start", {}) for e in events) else "end_turn"
+        return {"stream": iter([*events, {"messageStop": {"stopReason": reason}}, {"metadata": {"usage": self.usage}}])}
+
+
+def cache_points(request):
+    """Where a request has cache points: the index of each in the tools, the system prompt and each message."""
+    def at(blocks):
+        return [n for n, block in enumerate(blocks) if "cachePoint" in block]
+    found = {"tools": at(request["toolConfig"]["tools"]), "system": at(request["system"]),
+             "messages": [(m, n) for m, message in enumerate(request["messages"]) for n in at(message["content"])]}
+    return {where: points for where, points in found.items() if points}
+
+
+def test_the_chat_request_is_cached_up_to_the_tools_the_fixed_instructions_and_the_conversation(origin, monkeypatch):
+    bedrock = CachingBedrock([[{"text": "Looking."}, use("factory_items")], [use("checkout", pull_request=7)],
+                              [use("read_file", path="src/game.js")], [{"text": "It drops by `ROWS`."}]])
+    monkeypatch.setattr(assistant_api.boto3, "client", lambda *a, **k: bedrock)
+    api = RealStreamApi(origin, [])
+    api.assistant_send("demo", "how does tetris drop pieces?")
+    assert finish(api)[-1]["text"] == "It drops by `ROWS`."
+    point = assistant_api.CACHE_POINT
+    assert point == {"cachePoint": {"type": "default"}} and len(bedrock.requests) == 4
+
+    for request in bedrock.requests:
+        # One after the tools, one after the fixed instructions, one at the end of the conversation: three of Bedrock's four.
+        tools, system, messages = request["toolConfig"]["tools"], request["system"], request["messages"]
+        assert cache_points(request) == {"tools": [len(tools) - 1], "system": [1],
+                                         "messages": [(len(messages) - 1, len(messages[-1]["content"]) - 1)]}
+        assert tools[:-1] == assistant_api.TOOLS
+        # The instructions come first and never change; what is true right now follows the cache point.
+        assert [list(block) for block in system] == [["text"], ["cachePoint"], ["text"]]
+        assert system[0]["text"] == assistant_api.SYSTEM and "{" not in assistant_api.SYSTEM
+        assert system[2]["text"].startswith("\n\nProject: demo\nRepository: ") and "Local checkout: " in system[2]["text"]
+    first, last = bedrock.requests[0], bedrock.requests[-1]
+    # The checkout's state changed between the calls: the tools and the fixed text are the same bytes all the same.
+    assert "nothing checked out yet" in first["system"][2]["text"] and "Add tetris" in last["system"][2]["text"]
+    assert json.dumps([first["toolConfig"], first["system"][:2]]) == json.dumps([last["toolConfig"], last["system"][:2]])
+    # Each call sends what the one before it sent and marked, unchanged, and then what is new.
+    for earlier, later in zip(bedrock.requests, bedrock.requests[1:]):
+        marked = [{**m, "content": [b for b in m["content"] if "cachePoint" not in b]} for m in earlier["messages"]]
+        assert later["messages"][:len(marked)] == marked and len(later["messages"]) == len(marked) + 2
+
+    # The cache points are in what is sent only: not in the conversation, in memory or on disk, or the next call would repeat them.
+    chat = api._assistant_chat("demo")
+    assert len(chat.messages) == 8 and "cachePoint" not in json.dumps(chat.messages) + chat.path.read_text()
+    assert "cachePoint" not in json.dumps(chat.outgoing())
+    bedrock.script = [[{"text": "Yes."}]]
+    api.assistant_send("demo", "sure?")
+    finish(api)
+    assert cache_points(bedrock.requests[-1])["messages"] == [(8, 1)] and "cachePoint" not in json.dumps(chat.messages)
+
+
+def test_the_instructions_are_the_same_bytes_when_only_the_items_status_changes(origin, monkeypatch):
+    bedrock = CachingBedrock([[use("factory_items")], [{"text": "It is in review."}]])
+    monkeypatch.setattr(assistant_api.boto3, "client", lambda *a, **k: bedrock)
+    api = RealStreamApi(origin, [])
+    status = iter(["RUNNING", "IN_REVIEW"])
+    api.factory_item = lambda pid, item_id: {"item_id": item_id, "title": "Tetris", "kind": "task", "status": next(status),
+                                             "branch": "factory/1-tetris", "pr_number": 7, "body": "Build it."}
+    api.assistant_send("demo", "where is this?", "1")
+    while api.assistant_poll("demo", 0, "1")["running"]:
+        time.sleep(0.02)
+    first, second = bedrock.requests
+    assert first["system"][2] != second["system"][2] and "Pull request: #7" in second["system"][2]["text"]
+    assert "about one work item" in first["system"][2]["text"] and first["system"][2]["text"].endswith("Description:\nBuild it.")
+    assert first["system"][:2] == second["system"][:2] == [{"text": assistant_api.SYSTEM}, assistant_api.CACHE_POINT]
+    assert first["toolConfig"] == second["toolConfig"]
+    # The model is told what it was told before the split, the instructions now ahead of the facts.
+    told = "".join(block.get("text", "") for block in second["system"])
+    assert told.startswith("You are the assistant inside AWS Software Factory")
+    assert told.index("Your tools:\n- factory_items") < told.index("How to work:") < told.index("Keep answers short and concrete.")
+    assert told.index("put commands and paths in backticks.\n\nProject: demo\n") < told.index("Local checkout: ") < told.index("Status: ")
+
+
+def test_a_model_that_refuses_cache_points_is_asked_again_without_them(origin, monkeypatch):
+    bedrock = CachingBedrock([[use("factory_items")], [{"text": "One item."}]], takes_cache_points=False,
+                             usage={"inputTokens": 500, "outputTokens": 20})
+    monkeypatch.setattr(assistant_api.boto3, "client", lambda *a, **k: bedrock)
+    api = RealStreamApi(origin, [])
+    api.settings["model_id"] = "anthropic.claude-old"
+    api.assistant_send("demo", "what is on the board?")
+    events = finish(api)
+    assert [e["type"] for e in events] == ["user", "tool", "text"] and events[-1]["text"] == "One item."     # no error reached the chat
+    # The first call was refused and sent again without cache points; the second call had none to begin with.
+    assert [bool(cache_points(r)) for r in bedrock.requests] == [True, False, False]
+    refused, retried = bedrock.requests[:2]
+    assert retried["messages"] == [{"role": "user", "content": [{"text": "what is on the board?"}]}]
+    assert retried["toolConfig"]["tools"] == assistant_api.TOOLS == refused["toolConfig"]["tools"][:-1]
+    assert [b["text"] for b in retried["system"]] == [b["text"] for b in refused["system"] if "text" in b]     # told the same
+    assert AssistantApi._assistant_uncached == {"anthropic.claude-old"}
+    assert api.assistant_poll("demo")["usage"] == {"input_tokens": 1000, "output_tokens": 40, "cache_read_tokens": 0, "cache_write_tokens": 0}
+
+    # Another model is still sent them, and a failure that is not about caching is not retried into a success.
+    api.settings["model_id"] = "anthropic.claude-new"
+    bedrock.script, bedrock.takes_cache_points = [[{"text": "Still one."}]], True
+    api.assistant_send("demo", "and now?")
+    finish(api)
+    assert list(cache_points(bedrock.requests[-1])) == ["tools", "system", "messages"]
+
+    def invalid(**kwargs):
+        bedrock.requests.append(kwargs)
+        raise ClientError({"Error": {"Code": "ValidationException", "Message": "The input is too long."}}, "ConverseStream")
+    bedrock.converse_stream, before = invalid, len(bedrock.requests)
+    api.assistant_send("demo", "and now?")
+    assert finish(api)[-1]["type"] == "error" and "The input is too long." in finish(api)[-1]["text"]
+    assert len(bedrock.requests) == before + 2 and AssistantApi._assistant_uncached == {"anthropic.claude-old"}
+
+
+def test_the_chat_keeps_count_of_its_tokens_and_what_the_cache_did(origin, monkeypatch):
+    bedrock = CachingBedrock([[use("factory_items")], [{"text": "One item."}]])
+    monkeypatch.setattr(assistant_api.boto3, "client", lambda *a, **k: bedrock)
+    api = RealStreamApi(origin, [])
+    assert api.assistant_open("demo")["usage"] == {"input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0}
+    api.assistant_send("demo", "what is on the board?")
+    finish(api)
+    # Two calls, each reported as {4 new, 900 read, 30 written, 10 out}. Input is all three: the cache counts are a part of it.
+    counted = {"input_tokens": 1868, "output_tokens": 20, "cache_read_tokens": 1800, "cache_write_tokens": 60}
+    assert api.assistant_poll("demo")["usage"] == counted == api.assistant_open("demo")["usage"]
+    assert api._assistant_chat("demo").usage == counted
+
+    # The count stays with the conversation over a restart, and a new chat starts from nothing.
+    AssistantApi._assistant_chats.clear()
+    assert api.assistant_open("demo")["usage"] == counted
+    bedrock.script, bedrock.usage = [[{"text": "Yes."}]], {"inputTokens": 100, "outputTokens": 5}     # a call with caching off
+    api.assistant_send("demo", "sure?")
+    finish(api)
+    assert api.assistant_poll("demo")["usage"] == {"input_tokens": 1968, "output_tokens": 25, "cache_read_tokens": 1800, "cache_write_tokens": 60}
+    api.assistant_reset("demo")
+    assert api.assistant_open("demo")["usage"] == {"input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0}

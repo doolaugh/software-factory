@@ -919,6 +919,30 @@ Things in it that aren't obvious:
   closed too). `close_issue` is refused while an agent is working on the item, and when the number
   it was given is a pull request's: GitHub numbers those with its issues and reads one as an issue
   (`Issue.pull_request`), and closing it would leave the real issue open and its item on the board.
+- **The Assistant's prompt caching.** One question is often many model calls (each file read or
+  search is another call over the same, longer conversation), so the chat marks its requests for
+  Bedrock's prompt cache with `cachePoint` blocks (`_assistant_converse`). There are three, of the
+  four Bedrock allows: after the tools, after the fixed part of the system prompt, and at the end of
+  the conversation sent in that call, which the next call then reads from the cache. For that the
+  system prompt is sent in two blocks: `SYSTEM` (the role, the rules, the tools, how to work) is the
+  same bytes in every call, and `SYSTEM_NOW` (project, repository, the checkout's state, the item's
+  facts) follows the cache point, so a changed status costs only the few tokens after it. The
+  conversation's point is added to what is sent and never stored in `chat.messages`, where old
+  points would pile up. Two things rewrite earlier messages, and the conversation is then written
+  to the cache again from that point on: dropping the oldest turns past `MAX_HISTORY_CHARS`
+  (`Chat.trim`), and a new screenshot once the conversation holds more than `MAX_HISTORY_IMAGES`,
+  when the oldest becomes a line of text (`Chat.outgoing`). A model that takes no cache points
+  still answers: a request Bedrock turns down as invalid or not allowed is sent once more without
+  them, and if that one is taken the model gets none for the rest of the app session
+  (`_assistant_uncached`). The error's wording is not read, since it differs between models, so
+  a request that is invalid for another reason is also sent twice before its error reaches the
+  chat. The short drafting calls (`_assistant_complete`) are not cached.
+- **The Assistant's token count.** Each stream's `metadata.usage` is added to the chat's `usage`
+  (`Chat.count`), with the fields the factory's counts have: `input_tokens` is all input,
+  `cache_read_tokens` and `cache_write_tokens` are the part of it read from and written to the
+  cache, and `output_tokens`. It is saved with the conversation, starts again with a new chat, and
+  is returned by `assistant_open`, `assistant_poll` and `assistant_send`. The app does not show it
+  yet. A call the person stops is not counted: Bedrock reports usage at the end of a stream.
 - **The Claude Code connector** (`mcp_server.py`) has its own part below.
 - **Notifications** (`notifier.py`). `osascript display notification` is attributed to Script
   Editor, so the app builds a tiny helper app of its own in `~/.cloudagent/notifier/` and posts
