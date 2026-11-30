@@ -1426,7 +1426,7 @@ Things in it that aren't obvious:
   is returned by `assistant_open`, `assistant_poll` and `assistant_send`. The app does not show it
   yet. A call the person stops is not counted: Bedrock reports usage at the end of a stream.
 - **The Assistant's past conversations** have a store of their own, `desktop/chat_history.py`.
-  Nothing calls it yet: the chat still keeps one conversation per project and one per work item
+  The chat does not call it yet: it still keeps one conversation per project and one per work item
   and deletes it on **New chat**. The store keeps conversations that are over as files on the
   person's machine, one conversation per file, beside the chat's own files in
   `~/.cloudagent/assistant/`:
@@ -1460,6 +1460,21 @@ Things in it that aren't obvious:
   conversation), with `ValueError` otherwise, so no path leaves the directory. The store takes no
   lock of the chat (`Chat.lock`, `_assistant_lock`) and does not import `assistant_api`. It uses
   the standard library only: nothing is stored in S3 or sent anywhere.
+- **History retention.** Archived conversations are kept until the person deletes them, unless
+  `assistant_history_days` is set in `~/.cloudagent/config.json` (the file that holds
+  `assistant_model_id`). It is off by default: a missing key, 0, or a value that is not a number
+  removes nothing. `assistant_set_history_days` saves it, a whole number from 0 (off) to 3650, and
+  `get_settings` returns it with the rest of the config. With N days set, the app checks once each
+  time it starts: `Api.__init__` in `desktop/app.py` runs `_assistant_expire_history` on a
+  background thread, so the window does not wait for it, and an error in it is ignored until the
+  next start. That calls `expire` in `chat_history.py`, which goes through every project and item
+  that has archived conversations (`scopes`, then `list`) and deletes each one, with its
+  screenshots, whose `active_at` is more than N days ago. `active_at` is the time of the
+  conversation's last message, so renaming a conversation does not count as touching it. Saving
+  the setting does not run the check; nothing else does either. Only archived conversations
+  expire: the current conversation of a project or an item (`<project>.json`,
+  `<project>/items/<item>.json`) is not in the store and is never removed by this, however old
+  it is.
 - **Calls overlap.** What runs one at a time, what doesn't, and the two locks: "What waits for what"
   below.
 - **The model list** (`list_bedrock_models` in `setup_api.py`) is what every model picker offers:
