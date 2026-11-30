@@ -370,7 +370,7 @@ Three threads start first: the lock heartbeat, the live view writer and the stee
 
 | Phase | What happens |
 | --- | --- |
-| `setup` | Clone the base branch and create `factory/<issue>-<title>-a<attempt>` (or resume the rework branch). Clone related repositories. Install dependencies. Establish the baseline (section 10). |
+| `setup` | Start downloading the project's dependency cache, when the payload has a link to one. Clone the base branch and create `factory/<issue>-<title>-a<attempt>` (or resume the rework branch). Clone related repositories. Work out the dependency cache key from the checkout. Restore the downloaded archive if it is for that key, otherwise install dependencies. Start saving what was installed, in the background. Establish the baseline (section 10). |
 | `context` | Build the code context pack for the issue (`agent/context.py`). |
 | `coding` | One agent turn: the issue, the checks, project instructions, the context pack. |
 | `verifying` | The gate. The harness runs every check, unless the agent's last `run_checks` passed on exactly these files: then it uses those results (section 10). While the checks run, the reviewer reads the diff. No changes at all ends the run. |
@@ -385,6 +385,36 @@ Notes on each:
 - **Related repositories** are cloned next to the checkout. By default they are read-only context.
   One marked writable is put on the same branch name, and the harness pushes it and opens a linked
   pull request.
+- **The order of setup, and what runs beside what.** With `cache_dependencies` on and a
+  `deps_cache` link in the payload (section 5), the first thing a coding run does is start
+  `depcache.Download` (`Run.fetch_dependencies`): a thread that streams the archive to
+  `.depcache-download.tgz` beside the checkout, never inside it, because the clone needs its
+  directory empty. Starting it does not block and cannot fail the run. The clone and the related
+  repositories' clones then go ahead **while the archive is arriving**. Nothing is known yet about
+  whether it is the right archive: the link is to whatever the project recorded last. Only with
+  the checkout on disk does `_restore_dependencies` work out this run's own key
+  (`depcache.plan`) and compare:
+  - *no download was started* (no link): install as before. Outcome `none`.
+  - *the keys differ, or this checkout's setup is not covered*: the download is discarded on the
+    spot and the installs run. Outcome `mismatch`. The download thread is not joined, so a
+    transfer that is still going costs the run no time at all.
+  - *the keys match*: wait for the download (it has usually finished during the clone; at most
+    `depcache.DOWNLOAD_TIMEOUT_SECONDS`, 300 s), check that the checksum of the bytes that arrived
+    is the recorded one, unpack. Then the setup commands run except those in the plan's
+    `skip_on_hit`: a Node install is skipped, Python installs still run and are served from the
+    restored installer caches. Outcome `hit`.
+  - *the keys match and any of that fails*: outcome `error`, and every setup command runs. The
+    list of what can fail is in section 10.
+
+  After the installs the save starts (next note) and is left running in the background while the
+  baseline is taken and the agent works. So two things run beside the run and neither is ever
+  waited for when it is not needed: the download before the installs, the upload after them. If
+  the run ends before its installs (the clone failed, the lock was lost), `run()`'s `finally`
+  discards the download. The `setup` history entry carries `deps_cache`: `key`, `outcome`
+  (`hit`, `mismatch`, `error` or `none`), `reason`, `download_seconds`, `unpack_seconds` and
+  `saving`; a setup command that was skipped is in `installs` with `restored: true` and 0 seconds.
+  With the setting off no download starts even when a link is there, nothing in `depcache` is
+  called, and the entry has no `deps_cache`.
 - **Saving the dependency cache.** With `cache_dependencies` on, a run whose installs all
   succeeded keeps what they produced for the runs after it (section 10). Right after the last
   setup command, `depcache.save` makes a hard-link copy of the installed directories beside the
@@ -396,8 +426,11 @@ Notes on each:
   base branch saves.** A rework continues a branch that may have another lockfile, and it must not
   become the project's current cache: what is recorded is the key that matches the base branch's
   dependencies. Nothing is saved either when a setup command failed, when the setup is not
-  covered, or when the project already records this key. The `setup` history entry carries
-  `deps_cache`: the key and whether a save was started. A failure anywhere on this path is printed
+  covered, or when the dependencies were restored from the cache (outcome `hit`): what the
+  project records is then what this run unpacked. Every other outcome saves, including `error`,
+  so a record whose archive has expired from the bucket or fails its checksum is replaced by
+  the run that had to install. The `setup` history entry's `deps_cache.saving` says whether a
+  save was started. A failure anywhere on this path is printed
   (`[factory] dependency cache not saved: ...`) and changes nothing about the run.
 - **The context pack** is lexical (BM25 over identifiers, boosted by paths and symbols the issue
   mentions), widened one hop along the import graph. No embeddings, no index service; the same
@@ -791,8 +824,8 @@ run. `agent/depcache.py` holds the decisions: `plan(root, setup, source, project
 `checks.load` returned and answers with the key, the directories that hold the result, and the
 setup commands that need not run after a restore. Or with `None`: this setup is not cached. It
 reads the manifests and the environment and writes nothing. Making an archive and unpacking one
-are separate functions, and `save` is what a run calls after its installs: all at the end of this
-section.
+are separate functions, `save` is what a run calls after its installs, and restoring is what it
+does before them: all at the end of this section.
 
 **The key** is the first 40 hex characters of a SHA-256 over:
 
@@ -887,7 +920,8 @@ is the one that calls them and the only one that talks to S3.
 - `discard(...)` removes a frozen copy or an archive.
 
 **Saving, and where the cache lives.** `save(project_id, plan, workdir)` is called by
-`factory_run._implement` after the setup commands (section 8 says when). It freezes the plan's
+`factory_run._implement` after the setup commands, by a run that did not restore its dependencies
+from the cache (section 8 says when). It freezes the plan's
 directories into `workdir` and returns a daemon thread that does the rest:
 
 1. `pack` the frozen copy into `<workdir>.tgz`. Over `MAX_ARCHIVE_BYTES` it stops there and nothing
@@ -908,6 +942,49 @@ a rule not byte-identical (file times differ), each writes its own object, and w
 written last points at the bytes that same run uploaded. With one name per key, a record could name one
 run's checksum over the other run's bytes, and `unpack` would refuse it every time. An object no
 record points at is left to the bucket's expiry (section 17).
+
+**Restoring.** The next sandbox gets a signed link to the recorded archive in its payload
+(section 5) and starts fetching it before it clones (section 8 has the order).
+`depcache.Download(url, into)` does that on a thread of its own: `start()` returns at once, the
+body is streamed to a file beside the checkout with its SHA-256 worked out on the way, and it
+stops at `MAX_ARCHIVE_BYTES`. `wait(timeout)` gives the file and that checksum or raises
+`CacheError`; `discard()` drops the transfer and the file, whole or partial, without waiting for
+anything. The link is a credential and is in no message. After the clone,
+`factory_run._restore_dependencies` decides what the download is worth:
+
+- **The mismatch rule.** The run computes its own key with `plan`, from the files in its
+  checkout, and uses the archive only if that key is the one the payload names. The payload's key
+  is compared, never trusted: it says what the project's last save was for, not what this
+  checkout needs. They differ when the lockfile or a manifest changed on the base branch since
+  the save, when the setup commands changed (a project that gains a `setup` command of its own
+  stops being covered at all), when the sandbox image is a new one, and when this is a rework of
+  a branch with dependencies of its own. A rework is treated like any other run here: it restores
+  when its branch's key matches and installs when it doesn't, so it can never be handed the base
+  branch's packages for another lockfile. On a mismatch the download is discarded **without
+  being waited for** and the installs run as they always did.
+- **A hit.** The keys match, `wait` returned, the checksum of what arrived is the payload's
+  `sha256`, and `unpack` (which checks the file once more) put the directories in place. The
+  setup commands in `skip_on_hit` are not run; the others are. Nothing is saved: the project
+  already records exactly this.
+- **Fallbacks: a run never fails because of the cache.** With matching keys, each of these ends
+  in the same place, a normal install of every setup command:
+  - the download failed: the network, or a connection that went silent;
+  - the link was refused: it expired (403), or the object is gone from the bucket (404), which
+    is what the bucket's expiry leaves behind while the record still names it;
+  - the download had not finished after `DOWNLOAD_TIMEOUT_SECONDS`;
+  - the body was larger than `MAX_ARCHIVE_BYTES`;
+  - the checksum of what arrived is not the recorded one;
+  - `unpack` failed: a damaged archive, a refused member, a full disk.
+
+  The reason is printed (`[factory] dependency cache not restored, installing as usual: ...`)
+  and kept in the `setup` entry. No partial `node_modules` is left: `unpack` removes the one it
+  began, and the run removes any that appeared where there was none before. The installer caches
+  may keep the files that did arrive, which is harmless: they are whole files the installer
+  would have fetched itself. And because the run then installed, it saves: the fresh archive
+  replaces the record that could not be used, so one bad or expired archive costs one run its
+  install, not every run after it.
+
+Whatever the outcome, the downloaded file is removed once the decision is made.
 
 ## 11. Leaving the sandbox: publishing
 
@@ -1419,6 +1496,10 @@ they run, until it is merged.
   a scripted stand-in for the model.
 - `tests/test_orchestration.py`, `test_store.py`, `test_trackers.py` cover the tick, the lock and
   the adapters.
+- `tests/test_depcache.py` covers the dependency cache's parts on their own (section 10): the key
+  and which setups are covered, the frozen copy, packing, unpacking and what it refuses, and the
+  download against a local HTTP server. Saving and restoring as a run does them, against a bucket,
+  are in `tests/test_factory_run.py`, with a stub `npm` that records each time it is called.
 - `tests/test_item_state.py` covers what each text reader says about an item's state (section 3),
   on the real desktop API over the table.
 - `tests/test_desktop_*.py` cover the desktop API. Those that drive a page need Playwright and are
@@ -1508,6 +1589,24 @@ before it. Clone and install weren't recorded separately then; the `setup` histo
   any of them can already read and write any project's rows in the item table. The cache is no
   more isolated between projects than the table is. What the write-only role does keep is that
   no sandbox can read another project's packages from the bucket.
+- **The dependency cache key is computed from the checkout, never taken from the payload.** The
+  payload's `deps_cache.key` is what the project last saved, for the base branch as it was then.
+  This run may be on a newer base, another image, or a rework branch with its own lockfile. Use
+  the archive only when `depcache.plan` on the checkout gives the same key (section 10).
+- **Never wait for the cache download on a mismatch, and never wait for the upload anywhere.**
+  `Download.discard()` returns at once and the thread stops by itself; joining it would make a
+  run with the wrong cache slower than a run with none. The save's thread is a daemon and is not
+  joined when the run ends. The only waits are for a download whose key matches, with a limit,
+  and for the frozen copy.
+- **The frozen copy is what makes the background save safe.** The archive is packed while the
+  agent is already installing packages and build tools are writing into `node_modules`. Packing
+  the working directories instead of the hard-link copy made right after the installs would
+  save whatever they held minutes later, under a key that says it is the lockfile's install.
+- **A test with a fake bucket will not notice a read the sandbox role does not allow.** moto
+  lets every client read everything. The sandbox may only write under `deps/`; the archive
+  reaches the next sandbox through the dispatcher's signed link and no other way. The run tests
+  record every S3 call the sandbox's code makes and assert there is nothing but writes, and
+  `tests/test_deploy_permissions.py` holds the policies themselves.
 - **A model that is working can send nothing for minutes.** Thinking is hidden by default and tool
   input is delivered whole. Don't tune a timeout around that; ask the model for a live stream
   (section 9). Three identical failures in three sandboxes are the signature of a task that hits the
