@@ -678,6 +678,21 @@ answering or a command is waiting for your OK: the rows are then greyed out
 and a line above them says why. Go back to the chat, stop the assistant or
 answer the request, and the rows can be used again as soon as it has finished.
 
+Beside each past conversation are two small buttons. **Rename** (the pencil)
+turns its title into a text box holding the title: Enter, or clicking anywhere
+else, saves what you typed, and Escape puts the old title back. A title can be
+up to 120 characters; an empty one, or the one it already had, changes nothing.
+A renamed conversation keeps its place in the list. **Delete** (the ×) asks
+first, naming the conversation, and then takes it out of the list. **Clear
+history**, at the top of the view next to **Back to chat**, deletes every past
+conversation of that chat at once: the project's from the project's chat, that
+item's from an item's chat. It tells you how many that is and asks before it
+does anything; with no past conversations it is greyed out. Deleting, one
+conversation or all of them, removes the conversation and its screenshots from
+this Mac for good: there is no undo, and nothing they can be brought back
+from. The conversation you are in is never one of them, and renaming, deleting
+and clearing all work while the assistant is answering.
+
 **Turn into issues**, at the top of the chat, reads the conversation and drafts
 the issues it adds up to: one per change that can ship as its own pull request,
 leaving out ideas you rejected and work already on the board. Nothing is filed

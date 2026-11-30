@@ -40,9 +40,13 @@ BUSY = ("The assistant is still answering, or a command is waiting for your OK. 
 # `window.opened`, `window.pictures` and `window.sent` are the arguments of every assistant_history_open,
 # assistant_image and assistant_send call, and `window.toasts` what call() said about the ones that failed.
 # assistant_history_open waits for `window.holdOpen` and fails with `window.refuse` when they are set.
+# `window.renamed`, `window.deleted` and `window.cleared` are the arguments of every assistant_history_rename,
+# assistant_history_delete and assistant_history_clear call; the first two fail with `window.refuse` as well.
+# `window.confirms` is what every confirmDialog() was asked, and `window.answer` what it says: OK, or Cancel.
 BRIDGE = """
 window.asked = []; window.polls = 0; window.escaped = 0;
 window.opened = []; window.pictures = []; window.sent = []; window.toasts = [];
+window.renamed = []; window.deleted = []; window.cleared = []; window.confirms = []; window.answer = true;
 window.incoming = [];   // events the next assistant_poll brings
 window.past = (project, item) => (item ? ITEM_PAST : PAST);
 const backend = {
@@ -64,6 +68,20 @@ const backend = {
     if (window.refuse) throw new Error(window.refuse);
     return REOPENED;
   },
+  assistant_history_rename: async (project, id, title, item) => {
+    window.renamed.push([project, id, title, item]);
+    if (window.refuse) throw new Error(window.refuse);
+    return { ...window.past(project, item).find((c) => c.id === id), title };
+  },
+  assistant_history_delete: async (project, id, item) => {
+    window.deleted.push([project, id, item]);
+    if (window.refuse) throw new Error(window.refuse);
+    return null;
+  },
+  assistant_history_clear: async (project, item) => {
+    window.cleared.push([project, item]);
+    return { deleted: window.past(project, item).length };
+  },
   assistant_image: async (project, id, item) => { window.pictures.push([project, id, item]); return SHOT; },
   assistant_send: async (project, text, item, images) => {
     window.sent.push([project, text, item, images.length]);
@@ -76,6 +94,7 @@ window.CA = {
   api: () => backend, errMsg: (e) => e?.message || String(e), toast() {},
   call: async (name, ...args) => { try { return await backend[name](...args); } catch (e) { window.toasts.push(e.message); throw e; } },
   ICONS: new Proxy({}, { get: () => "" }), autosize() {},
+  confirmDialog: async (asked) => { window.confirms.push(asked); return window.answer; },
 };
 window.renderMarkdown = (text) => window.CA.esc(text);
 // Stands in for the app's own Escape, which closes an item's panel: it must not hear the one that closes the view.
@@ -110,7 +129,7 @@ def open_chat(browser, item="", scheme="light", width=900):
     page.clock.set_fixed_time(NOW)
     page.set_content(f'<body style="margin:0"><div id="host" class="tab-panel" style="height:400px;width:{width}px"></div>')
     page.add_style_tag(path=str(UI / "styles.css"))
-    page.add_script_tag(content=f"const INFO = {json.dumps(INFO)}, PAST = {json.dumps(PAST)}, ITEM_PAST = {json.dumps(ITEM_PAST)}, "
+    page.add_script_tag(content=f"const ITEM = {json.dumps(item)}, INFO = {json.dumps(INFO)}, PAST = {json.dumps(PAST)}, ITEM_PAST = {json.dumps(ITEM_PAST)}, "
                                 f"REOPENED = {json.dumps(REOPENED)}, SHOT = {json.dumps(SHOT)};{BRIDGE}")
     page.add_script_tag(path=str(UI / "assistant.js"))
     page.evaluate("(item) => window.Assistant.show('demo', document.querySelector('#host'), { item })", item)
@@ -178,8 +197,8 @@ def test_a_narrow_panel_keeps_every_row_inside_it(browser):
     page = open_chat(browser, item="7", width=300)
     page.evaluate("() => { window.past = () => PAST; }")
     open_history(page, rows=3)
-    boxes = page.evaluate("""() => [".as-history-head h3", "#as-history-back", ...PAST.map((c) => `[data-history-open="${c.id}"]`),
-                                    ".as-history-date", ".as-history-count"].map((s) => {
+    boxes = page.evaluate("""() => [".as-history-head h3", "#as-history-clear", "#as-history-back", ...PAST.map((c) => `[data-history-open="${c.id}"]`),
+                                    ".as-history-date", ".as-history-count", "[data-history-rename]", "[data-history-delete]"].map((s) => {
       const b = document.querySelector(s).getBoundingClientRect();
       return [s, b.left, b.right, b.width];
     })""")
@@ -456,4 +475,340 @@ def test_a_conversation_that_arrives_after_the_chat_changed_is_not_shown_in_the_
     assert not seen["rows"][0]["off"] and page.evaluate("window.opened.length") == 1
     page.click("#as-history-back")
     assert page.evaluate(SEEN)["messages"] == WAS
+    page.close()
+
+
+# ---- renaming and deleting a past conversation, and clearing the history
+
+def rename_of(conversation):
+    return f'#as-history-view [data-history-rename="{conversation["id"]}"]'
+
+
+def delete_of(conversation):
+    return f'#as-history-view [data-history-delete="{conversation["id"]}"]'
+
+
+EDIT = "#as-history-view input.as-history-edit"
+CLEAR = "#as-history-clear"
+# The list as it reads row by row: the title, or what is in its text box while it is renamed, and what the two
+# buttons beside it are called.
+LISTED = """() => [...document.querySelectorAll("#as-history-view [data-history-item]")].map((item) => ({
+  id: item.dataset.historyItem,
+  title: item.querySelector(".as-history-title")?.textContent.trim() ?? null,
+  editing: item.querySelector("input.as-history-edit")?.value ?? null,
+  rename: item.querySelector("[data-history-rename]").getAttribute("aria-label"),
+  delete: item.querySelector("[data-history-delete]").getAttribute("aria-label"),
+}))"""
+
+
+def titles(page):
+    return [row["title"] for row in page.evaluate(LISTED)]
+
+
+def calls(page):
+    """Every call that changes the history or the conversation, as [renamed, deleted, cleared, opened]."""
+    return page.evaluate("[window.renamed, window.deleted, window.cleared, window.opened]")
+
+
+def answering(page):
+    """As it is while the assistant answers: the rows cannot be opened."""
+    page.evaluate("() => { INFO.running = true; }")
+    page.evaluate("(item) => window.Assistant.show('demo', document.querySelector('#host'), { item })", page.evaluate("ITEM"))
+    page.wait_for_function("window.polls > 0")
+
+
+def test_each_row_has_rename_and_delete_beside_it_and_neither_opens_the_conversation(browser):
+    page = open_chat(browser)
+    open_history(page, rows=3)
+    listed = page.evaluate(LISTED)
+    assert [row["id"] for row in listed] == [c["id"] for c in PAST]
+    assert [row["rename"] for row in listed] == [f"Rename {c['title']}" for c in PAST]
+    assert [row["delete"] for row in listed] == [f"Delete {c['title']}" for c in PAST]
+    assert page.get_by_role("button", name=f"Rename {PAST[0]['title']}", exact=True).count() == 1
+    assert page.get_by_role("button", name=f"Delete {PAST[1]['title']}", exact=True).count() == 1   # markup in a title is text here too
+    # Small buttons of the app's own kind, to the right of the part that opens the row and inside the list.
+    boxes = page.evaluate("""() => [...document.querySelectorAll("#as-history-view [data-history-item]")].map((item) =>
+      ["[data-history-open]", "[data-history-rename]", "[data-history-delete]"].map((s) => {
+        const el = item.querySelector(s), b = el.getBoundingClientRect(), row = item.getBoundingClientRect();
+        return { cls: el.className, tag: el.tagName, inside: !!el.closest("[data-history-open]"), left: b.left, right: b.right, width: b.width,
+                 within: b.top >= row.top - 0.5 && b.bottom <= row.bottom + 0.5 && b.right <= row.right + 0.5 };
+      }))""")
+    for opens, rename, delete in boxes:
+        assert rename["cls"] == delete["cls"] == "btn btn-icon btn-sm" and rename["tag"] == delete["tag"] == "BUTTON", boxes
+        assert not rename["inside"] and not delete["inside"], boxes
+        assert opens["right"] <= rename["left"] + 0.5 and rename["right"] <= delete["left"] + 0.5, boxes
+        assert 20 <= rename["width"] <= 34 and 20 <= delete["width"] <= 34 and rename["within"] and delete["within"], boxes
+
+    # Neither opens the conversation: not when its text box closes, and not when the question is answered.
+    page.click(rename_of(PAST[0]))
+    page.keyboard.press("Escape")
+    page.evaluate("() => { window.answer = false; }")
+    page.click(delete_of(PAST[0]))
+    page.evaluate("() => { window.answer = true; }")
+    page.click(delete_of(PAST[2]))
+    page.wait_for_function("document.querySelectorAll('#as-history-view [data-history-open]').length === 2")
+    seen = page.evaluate(SEEN)
+    assert page.evaluate("window.opened") == [] and seen["view"] and not seen["convo"]
+    page.click("#as-history-back")
+    assert page.evaluate(SEEN)["messages"] == WAS
+    page.close()
+
+
+def test_rename_turns_the_title_into_a_text_box_and_enter_saves_it_in_the_same_place(browser):
+    page = open_chat(browser)
+    open_history(page, rows=3)
+    page.click(rename_of(PAST[1]))
+    # The title is a text box holding the title, with the caret in it and all of it selected.
+    listed = page.evaluate(LISTED)
+    assert [row["editing"] for row in listed] == [None, PAST[1]["title"], None]
+    assert [row["title"] for row in listed] == [PAST[0]["title"], None, PAST[2]["title"]]
+    assert page.evaluate("() => { const el = document.activeElement; return [el.className, el.selectionStart, el.selectionEnd, el.maxLength]; }") == ["as-history-edit", 0, len(PAST[1]["title"]), 120]
+    box = page.evaluate(f"""() => {{ const b = document.querySelector({EDIT!r}).getBoundingClientRect(), row = document.querySelector('[data-history-item="{PAST[1]['id']}"]').getBoundingClientRect();
+                                    return b.left >= row.left && b.right <= row.right && b.top >= row.top && b.bottom <= row.bottom && b.width > 200; }}""")
+    assert box
+    page.keyboard.type("  Search   speed ")   # in place of what was selected
+    page.keyboard.press("Enter")
+    page.wait_for_function("window.renamed.length === 1")
+    # One call, with the new title, for this chat; the row shows the title that came back, where it was.
+    assert calls(page) == [[["demo", PAST[1]["id"], "Search speed", ""]], [], [], []]
+    listed = page.evaluate(LISTED)
+    assert [row["id"] for row in listed] == [c["id"] for c in PAST]
+    assert [row["title"] for row in listed] == [PAST[0]["title"], "Search speed", PAST[2]["title"]]
+    assert [row["editing"] for row in listed] == [None, None, None]
+    assert (listed[1]["rename"], listed[1]["delete"]) == ("Rename Search speed", "Delete Search speed")
+    seen = page.evaluate(SEEN)
+    assert [(row["date"], row["count"]) for row in seen["rows"]] == list(zip(DATES, COUNTS))
+    assert seen["view"] and page.evaluate("window.asked.length") == 1 and page.evaluate("window.toasts") == []   # not read again
+    # The keyboard is on the row's Rename button, and the row opens as before.
+    assert page.evaluate("document.activeElement.getAttribute('aria-label')") == "Rename Search speed"
+    page.click(row_of(PAST[1]))
+    page.wait_for_function("document.querySelector('#as-history-view').hidden")
+    assert page.evaluate("window.opened") == [["demo", PAST[1]["id"], ""]]
+    page.close()
+
+
+def test_leaving_the_text_box_saves_too_and_an_items_chat_renames_its_own(browser):
+    page = open_chat(browser, item="7")
+    open_history(page, rows=1)
+    page.click(rename_of(ITEM_PAST[0]))
+    page.fill(EDIT, "What changed in the fix")
+    page.click("#as-history-view h3")
+    page.wait_for_function("window.renamed.length === 1")
+    assert calls(page) == [[["demo", ITEM_PAST[0]["id"], "What changed in the fix", "7"]], [], [], []]
+    assert page.evaluate(LISTED) == [{"id": ITEM_PAST[0]["id"], "title": "What changed in the fix", "editing": None,
+                                      "rename": "Rename What changed in the fix", "delete": "Delete What changed in the fix"}]
+    page.close()
+
+
+@pytest.mark.parametrize("typed, key", [("Something else", "Escape"), (None, "Enter"), ("", "Enter"), ("   ", "Enter"),
+                                        (None, "blur"), ("", "blur"), (" Why is the search page slow?  ", "Enter")])
+def test_escape_an_empty_title_and_an_unchanged_one_make_no_call(browser, typed, key):
+    page = open_chat(browser)
+    open_history(page, rows=3)
+    page.click(rename_of(PAST[0]))
+    if typed is not None:
+        page.fill(EDIT, typed)
+    if key == "blur":
+        page.click("#as-history-view h3")
+    else:
+        page.keyboard.press(key)
+    page.wait_for_function("document.querySelectorAll('#as-history-view [data-history-open]').length === 3")
+    page.evaluate("() => new Promise((done) => setTimeout(done, 50))")   # time for a call, had one been made
+    assert calls(page) == [[], [], [], []]
+    listed = page.evaluate(LISTED)
+    assert [row["title"] for row in listed] == [c["title"] for c in PAST] and listed[0]["rename"] == f"Rename {PAST[0]['title']}"
+    # The Escape closed the text box only: the view is still open, and the app's own Escape did not run.
+    seen = page.evaluate(SEEN)
+    assert seen["view"] and not seen["convo"] and page.evaluate("window.escaped") == 0
+    if key != "blur":
+        assert page.evaluate("document.activeElement.getAttribute('aria-label')") == f"Rename {PAST[0]['title']}"
+        page.keyboard.press("Escape")   # the next one is the view's
+        assert not page.evaluate(SEEN)["view"] and page.evaluate("window.escaped") == 0
+    page.close()
+
+
+def test_a_refused_title_is_said_and_the_old_one_stays(browser):
+    page = open_chat(browser)
+    open_history(page, rows=3)
+    page.evaluate("() => { window.refuse = 'Give the conversation a title.'; }")
+    page.click(rename_of(PAST[2]))
+    page.keyboard.type("Another title")
+    page.keyboard.press("Enter")
+    page.wait_for_function("window.toasts.length === 1")
+    page.wait_for_function(f"document.querySelector('{row_of(PAST[2])} .as-history-title')?.textContent === {PAST[2]['title']!r}")
+    assert page.evaluate("window.toasts") == ["Give the conversation a title."]
+    assert page.evaluate("window.renamed") == [["demo", PAST[2]["id"], "Another title", ""]]
+    listed = page.evaluate(LISTED)
+    assert [row["title"] for row in listed] == [c["title"] for c in PAST] and listed[2]["rename"] == f"Rename {PAST[2]['title']}"
+    assert page.evaluate(SEEN)["view"] and page.evaluate("window.asked.length") == 1
+    # It can be renamed again, and that one is kept.
+    page.evaluate("() => { window.refuse = ''; }")
+    page.click(rename_of(PAST[2]))
+    page.keyboard.type("A better title")
+    page.keyboard.press("Enter")
+    page.wait_for_function("window.renamed.length === 2")
+    assert titles(page) == [PAST[0]["title"], PAST[1]["title"], "A better title"]
+    page.close()
+
+
+def test_delete_asks_first_removes_the_row_on_ok_and_makes_no_call_on_cancel(browser):
+    page = open_chat(browser)
+    open_history(page, rows=3)
+    # Cancel: asked, by the conversation's name, and nothing else happens.
+    page.evaluate("() => { window.answer = false; }")
+    page.click(delete_of(PAST[1]))
+    page.wait_for_function("window.confirms.length === 1")
+    page.evaluate("() => new Promise((done) => setTimeout(done, 50))")   # time for a call, had one been made
+    asked = page.evaluate("window.confirms[0]")
+    assert asked == {"title": "Delete this conversation?", "ok": "Delete",
+                     "body": f'"{PAST[1]["title"]}" and its screenshots are removed from this Mac and cannot be brought back.'}
+    assert calls(page) == [[], [], [], []] and titles(page) == [c["title"] for c in PAST]
+
+    # OK: one call for that conversation of this chat, and its row goes; the others stay as they were.
+    page.evaluate("() => { window.answer = true; }")
+    page.click(delete_of(PAST[1]))
+    page.wait_for_function("document.querySelectorAll('#as-history-view [data-history-open]').length === 2")
+    assert page.evaluate("window.confirms.length") == 2 and page.evaluate("window.confirms[1].body") == asked["body"]
+    assert calls(page) == [[], [["demo", PAST[1]["id"], ""]], [], []]
+    assert titles(page) == [PAST[0]["title"], PAST[2]["title"]]
+    seen = page.evaluate(SEEN)
+    assert seen["view"] and seen["error"] is None and page.evaluate("window.asked.length") == 1   # not read again
+    assert not page.is_disabled(CLEAR)
+
+    # When the last row goes the view says there are none, and there is nothing left to clear.
+    page.click(delete_of(PAST[0]))
+    page.wait_for_function("document.querySelectorAll('#as-history-view [data-history-open]').length === 1")
+    page.click(delete_of(PAST[2]))
+    page.wait_for_function("!document.querySelector('#as-history-view [data-history-item]')")
+    seen = page.evaluate(SEEN)
+    assert seen["text"] == EMPTY and seen["rows"] == [] and seen["view"] and page.is_disabled(CLEAR)
+    assert [call[1] for call in page.evaluate("window.deleted")] == [PAST[1]["id"], PAST[0]["id"], PAST[2]["id"]]
+    assert page.evaluate("window.toasts") == [] and page.evaluate("window.opened") == []
+    page.close()
+
+
+def test_a_delete_the_backend_refuses_is_said_and_the_list_is_read_again(browser):
+    page = open_chat(browser)
+    open_history(page, rows=3)
+    page.evaluate("() => { window.refuse = 'That conversation is no longer in the history.'; window.past = () => PAST.slice(0, 2); }")
+    page.click(delete_of(PAST[2]))
+    page.wait_for_function("window.toasts.length === 1")
+    page.wait_for_function("window.asked.length === 2 && document.querySelectorAll('#as-history-view [data-history-open]').length === 2")
+    assert page.evaluate("window.toasts") == ["That conversation is no longer in the history."]
+    assert titles(page) == [PAST[0]["title"], PAST[1]["title"]]
+    page.close()
+
+
+@pytest.mark.parametrize("item, past, body", [
+    ("", PAST, "This deletes all 3 past conversations of this project and their screenshots from this Mac. The current conversation stays."),
+    ("7", ITEM_PAST, "This deletes the 1 past conversation of this item and its screenshots from this Mac. The current conversation stays."),
+    ("7", PAST[:2], "This deletes all 2 past conversations of this item and their screenshots from this Mac. The current conversation stays."),
+    ("", PAST[2:], "This deletes the 1 past conversation of this project and its screenshots from this Mac. The current conversation stays."),
+])
+def test_clear_history_says_how_many_and_clears_this_chats_on_ok(browser, item, past, body):
+    page = open_chat(browser, item=item)
+    page.evaluate("(past) => { window.past = () => past; }", past)
+    seen = open_history(page, rows=len(past))
+    # In the view's header, between the title and the way back.
+    head = page.evaluate("() => [...document.querySelector('.as-history-head').children].map((el) => [el.tagName, el.id, el.className, el.textContent.trim()])")
+    assert head == [["H3", "", "", "History"], ["BUTTON", "as-history-clear", "btn btn-ghost btn-sm", "Clear history"],
+                    ["BUTTON", "as-history-back", "btn btn-secondary btn-sm", "Back to chat"]]
+    assert not page.is_disabled(CLEAR)
+
+    # Cancel changes nothing.
+    page.evaluate("() => { window.answer = false; }")
+    page.click(CLEAR)
+    page.wait_for_function("window.confirms.length === 1")
+    page.evaluate("() => new Promise((done) => setTimeout(done, 50))")   # time for a call, had one been made
+    assert page.evaluate("window.confirms[0]") == {"title": "Clear history?", "body": body, "ok": "Clear history"}
+    assert calls(page) == [[], [], [], []] and titles(page) == [c["title"] for c in past]
+    assert page.evaluate(SEEN)["rows"] == seen["rows"] and not page.is_disabled(CLEAR)
+
+    # OK: one call, for the chat that is open, and the view shows that there are none.
+    page.evaluate("() => { window.answer = true; }")
+    page.click(CLEAR)
+    page.wait_for_function("!document.querySelector('#as-history-view [data-history-item]')")
+    assert page.evaluate("window.confirms.length") == 2 and page.evaluate("window.confirms[1].body") == body
+    assert calls(page) == [[], [], [["demo", item]], []]
+    seen = page.evaluate(SEEN)
+    assert seen["view"] and seen["text"] == EMPTY and seen["rows"] == [] and seen["error"] is None and seen["why"] is None
+    assert page.is_disabled(CLEAR) and page.evaluate("window.toasts") == []
+    # The conversation underneath is the one it was.
+    page.click("#as-history-back")
+    assert page.evaluate(SEEN)["messages"] == WAS
+    page.close()
+
+
+def test_the_count_is_what_is_left_after_a_row_was_deleted(browser):
+    page = open_chat(browser)
+    open_history(page, rows=3)
+    page.click(delete_of(PAST[0]))
+    page.wait_for_function("document.querySelectorAll('#as-history-view [data-history-open]').length === 2")
+    page.evaluate("() => { window.answer = false; }")
+    page.click(CLEAR)
+    page.wait_for_function("window.confirms.length === 2")
+    assert page.evaluate("window.confirms[1].body").startswith("This deletes all 2 past conversations of this project and their screenshots")
+    page.close()
+
+
+def test_clear_history_is_disabled_while_the_list_loads_when_it_is_empty_and_when_it_could_not_be_read(browser):
+    page = open_chat(browser)
+    page.evaluate("() => { window.hold = new Promise((done) => { window.release = done; }); window.past = () => []; }")
+    open_history(page)
+    assert page.is_disabled(CLEAR)                       # not known yet
+    page.evaluate("window.release()")
+    page.wait_for_function("!document.querySelector('#as-history-view .loading')")
+    assert page.evaluate(SEEN)["text"] == EMPTY and page.is_disabled(CLEAR)
+    # A click that gets past the disabled button asks nothing and clears nothing.
+    page.evaluate("() => { const b = document.querySelector('#as-history-clear'); b.disabled = false; b.click(); }")
+    page.evaluate("() => new Promise((done) => setTimeout(done, 50))")
+    assert page.evaluate("[window.confirms, window.cleared]") == [[], []]
+    page.click("#as-history-back")
+
+    page.evaluate("() => { window.hold = null; window.past = () => { throw new Error('Unknown project <demo>.'); }; }")
+    page.click("#as-history")
+    page.wait_for_selector("#as-history-view .dr-note.bad")
+    assert page.is_disabled(CLEAR)
+    # With a list again it can be used.
+    page.evaluate("() => { window.past = () => PAST; }")
+    page.click("#as-history-back")
+    open_history(page, rows=3)
+    assert not page.is_disabled(CLEAR)
+    page.close()
+
+
+@pytest.mark.parametrize("item", ["", "7"])
+def test_rename_delete_and_clear_work_while_the_assistant_is_answering(browser, item):
+    page = open_chat(browser, item=item)
+    page.evaluate("() => { window.past = () => PAST; }")
+    answering(page)
+    seen = open_history(page, rows=3)
+    assert seen["why"] == BUSY and all(row["off"] for row in seen["rows"])   # opening is what is blocked
+    assert page.evaluate("() => [...document.querySelectorAll('#as-history-view :is([data-history-rename], [data-history-delete], #as-history-clear)')].some((b) => b.disabled)") is False
+
+    page.click(rename_of(PAST[0]))
+    page.keyboard.type("Slow search")
+    page.keyboard.press("Enter")
+    page.wait_for_function("window.renamed.length === 1")
+    assert titles(page) == ["Slow search", PAST[1]["title"], PAST[2]["title"]]
+    # The row that was drawn again is as closed as the others.
+    seen = page.evaluate(SEEN)
+    assert seen["why"] == BUSY and all(row["off"] for row in seen["rows"])
+
+    page.click(delete_of(PAST[1]))
+    page.wait_for_function("document.querySelectorAll('#as-history-view [data-history-open]').length === 2")
+    assert titles(page) == ["Slow search", PAST[2]["title"]]
+
+    page.click(CLEAR)
+    page.wait_for_function("!document.querySelector('#as-history-view [data-history-item]')")
+    seen = page.evaluate(SEEN)
+    assert seen["text"] == EMPTY and seen["why"] is None and page.is_disabled(CLEAR)
+    assert calls(page) == [[["demo", PAST[0]["id"], "Slow search", item]], [["demo", PAST[1]["id"], item]], [["demo", item]], []]
+    assert page.evaluate("window.confirms.map((c) => c.title)") == ["Delete this conversation?", "Clear history?"]
+    assert page.evaluate("window.confirms[1].body").startswith(f"This deletes all 2 past conversations of this {'item' if item else 'project'} ")
+    # The current conversation was not touched: still there, and still being answered.
+    page.click("#as-history-back")
+    assert page.evaluate(SEEN)["messages"] == WAS
+    assert page.evaluate("() => document.querySelector('#as-send').textContent") == "Stop"
+    assert page.evaluate("window.toasts") == []
     page.close()

@@ -45,8 +45,9 @@
     shots: new Map(),     // image id -> the <img> showing it, kept so re-renders don't reload it
     // The History view, shown in place of the conversation: `list` is what assistant_history() returned (null
     // while it loads), `error` why it didn't, `asked` counts the loads so that only the latest one is shown.
-    // `opening` holds the chats that have an assistant_history_open call in flight.
-    history: { open: false, list: null, error: "", asked: 0, scroll: null, opening: new Set() },
+    // `opening` holds the chats that have an assistant_history_open call in flight. `renaming` is the id of the
+    // conversation whose title is a text box, and `saving` the ids whose new title is on its way to the backend.
+    history: { open: false, list: null, error: "", asked: 0, scroll: null, opening: new Set(), renaming: null, saving: new Set() },
   };
   const chatKey = (project = A.project, item = A.item) => `${project}#${item || ""}`;
 
@@ -67,6 +68,7 @@
   // draw, and anything bigger (a Retina screenshot easily is), is redrawn smaller here first.
   const SHOT = { max: 4, bytes: 3_750_000, edge: 2560, types: ["image/png", "image/jpeg", "image/gif", "image/webp"] };
   const HISTORY_BUSY = "The assistant is still answering, or a command is waiting for your OK. Stop it or let it finish, then open another conversation.";
+  const HISTORY_TITLE = 120;   // the longest title assistant_history_rename takes
   const HISTORY_ICON = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 5.7A5.5 5.5 0 1 1 2.8 9.9M2.9 2.6v3.2h3.2M8 5.2V8l1.9 1.3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   const SHOT_ICON = '<svg viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/><circle cx="5.75" cy="6.5" r="1.1" fill="currentColor"/><path d="m2.5 11.5 3.5-3 2.5 2 2-1.75 3 2.75" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>';
   const attached = (key = chatKey()) => A.attached[key] || (A.attached[key] = []);
@@ -333,6 +335,7 @@
         <section class="as-history" id="as-history-view" aria-label="History" hidden>
           <div class="as-history-head">
             <h3>History</h3>
+            <button type="button" class="btn btn-ghost btn-sm" id="as-history-clear" title="Delete every past conversation of this ${A.item ? "item" : "project"} from this Mac" disabled>Clear history</button>
             <button type="button" class="btn btn-secondary btn-sm" id="as-history-back">Back to chat</button>
           </div>
           <p class="as-history-note" id="as-history-note" role="status" hidden></p>
@@ -392,10 +395,22 @@
     $("#as-issues").onclick = draftIssues;
     $("#as-history").onclick = () => (A.history.open ? closeHistory(true) : openHistory());
     $("#as-history-back").onclick = () => closeHistory(true);
-    $("#as-history-list").addEventListener("click", (e) => {
+    $("#as-history-clear").onclick = clearHistory;
+    const past = $("#as-history-list");
+    past.addEventListener("click", (e) => {
+      const rename = e.target.closest("[data-history-rename]"), del = e.target.closest("[data-history-delete]");
+      if (rename) return startRename(rename.dataset.historyRename);
+      if (del) return deletePast(del.dataset.historyDelete);
       const row = e.target.closest("[data-history-open]");
       if (row && !row.disabled) openPast(row.dataset.historyOpen);
     });
+    // The text box a title is renamed in: Enter saves, and so does leaving it. Escape is taken further down.
+    past.addEventListener("keydown", (e) => {
+      if (e.key !== "Enter" || e.isComposing || !e.target.matches(".as-history-edit")) return;
+      e.preventDefault();
+      endRename(true, true);
+    });
+    past.addEventListener("focusout", (e) => { if (e.target.matches(".as-history-edit")) endRename(true); });
     $("#as-convo").addEventListener("click", (e) => {
       const approve = e.target.closest("[data-approve]");
       if (approve) {
@@ -629,24 +644,61 @@
     return date.toLocaleDateString(undefined, { month: "short", day: "numeric", ...(date.getFullYear() === now.getFullYear() ? {} : { year: "numeric" }) });
   }
 
-  function historyRowHtml(c) {
+  /** The part of a row that opens the conversation: its title, date and count. While it is renamed
+      (A.history.renaming) it is not a button, and the title is a text box holding `c.title`. */
+  function historyOpenHtml(c) {
     const n = Number(c.messages) || 0, date = historyDate(c.active_at);
-    return `
-      <div class="as-history-item" role="listitem">
-        <button type="button" class="as-history-row" data-history-open="${esc(c.id)}">
-          <span class="as-history-title" title="${esc(c.title)}">${esc(c.title)}</span>
+    const meta = `
           <span class="as-history-meta">
             ${date ? `<span class="as-history-date" title="Last active ${esc(new Date(c.active_at * 1000).toLocaleString())}">${esc(date)}</span>` : ""}
             <span class="as-history-count">${esc(`${n} message${n === 1 ? "" : "s"}`)}</span>
-          </span>
-        </button>
+          </span>`;
+    if (A.history.renaming === c.id) return `
+        <div class="as-history-row editing">
+          <input type="text" class="as-history-edit" value="${esc(c.title)}" maxlength="${HISTORY_TITLE}" aria-label="Title of the conversation" spellcheck="false" autocomplete="off">${meta}
+        </div>`;
+    return `
+        <button type="button" class="as-history-row" data-history-open="${esc(c.id)}">
+          <span class="as-history-title" title="${esc(c.title)}">${esc(c.title)}</span>${meta}
+        </button>`;
+  }
+
+  /** What the two buttons beside a row are called: each names the conversation it acts on. */
+  const historyToolLabels = (c) => ({ rename: `Rename ${c.title}`, delete: `Delete ${c.title}` });
+
+  function historyRowHtml(c) {
+    const label = historyToolLabels(c);
+    return `
+      <div class="as-history-item" role="listitem" data-history-item="${esc(c.id)}">${historyOpenHtml(c)}
+        <span class="as-history-tools">
+          <button type="button" class="btn btn-icon btn-sm" data-history-rename="${esc(c.id)}" aria-label="${esc(label.rename)}" title="Rename">${ICONS.pencil}</button>
+          <button type="button" class="btn btn-icon btn-sm" data-history-delete="${esc(c.id)}" aria-label="${esc(label.delete)}" title="Delete">${ICONS.x}</button>
+        </span>
       </div>`;
+  }
+
+  const pastById = (id) => A.history.list?.find((c) => c.id === id) || null;
+  const pastRow = (id) => [...document.querySelectorAll("#as-history-list [data-history-item]")].find((el) => el.dataset.historyItem === id) || null;
+
+  /** Draw one row again where it is, as `c` (the conversation, or it with a title that is being saved). Only
+      the part that opens it is replaced: the two buttons beside it stay, so a click that is under way on one
+      of them still lands. */
+  function drawPast(c) {
+    const item = pastRow(c.id);
+    if (!item) return null;
+    item.querySelector(".as-history-row").outerHTML = historyOpenHtml(c);
+    const label = historyToolLabels(c);
+    item.querySelector("[data-history-rename]").setAttribute("aria-label", label.rename);
+    item.querySelector("[data-history-delete]").setAttribute("aria-label", label.delete);
+    syncHistory();
+    return item;
   }
 
   function renderHistory() {
     const el = $("#as-history-list");
     if (!el) return;
     const H = A.history;
+    H.renaming = null;   // a text box that goes with the old rows saves nothing
     el.innerHTML = H.error ? `<div class="dr-note bad">${esc(H.error)}</div>`
       : !H.list ? '<div class="loading"><span class="spinner"></span>Loading…</div>'
       : !H.list.length ? '<p class="as-history-empty">No past conversations yet. New chat saves the current one here.</p>'
@@ -656,10 +708,13 @@
 
   /** Whether the rows can be opened now, and the line that says why not. A conversation is not switched away
       from while the assistant answers or a command waits for an OK (A.running is true in both), and one click
-      opens once. Called whenever the list is drawn, and when a poll changes A.running under an open view. */
+      opens once. Renaming, deleting and clearing change the history only, so they are not held back; Clear
+      history is off when there is nothing to clear. Called whenever the list or a row of it is drawn, and when
+      a poll changes A.running under an open view. */
   function syncHistory() {
-    const note = $("#as-history-note"), list = $("#as-history-list");
+    const note = $("#as-history-note"), list = $("#as-history-list"), clear = $("#as-history-clear");
     if (!note || !list) return;
+    if (clear) clear.disabled = !A.history.list?.length;   // nothing to clear, or not known yet
     const rows = [...list.querySelectorAll("[data-history-open]")];
     const why = A.running && rows.length > 0;
     note.hidden = !why;
@@ -699,6 +754,84 @@
     schedule();
   }
 
+  /** Rename: the row's title becomes a text box holding it, with the caret in it. */
+  function startRename(id) {
+    const H = A.history, c = pastById(id);
+    if (!H.open || !c || H.saving.has(id) || H.renaming === id) return;
+    endRename(true);   // another row's, if its text box is still open
+    H.renaming = id;
+    const input = drawPast(c)?.querySelector(".as-history-edit");
+    if (!input) { H.renaming = null; return; }
+    input.focus();
+    input.select();
+  }
+
+  /** Close the text box. With `save`, a title that is not empty and not the one it had goes to the backend:
+      the row shows it at once, and goes back to the old one if the backend refuses (call() says why). `focus`
+      leaves the keyboard on the row's Rename button, for an Enter or an Escape. */
+  async function endRename(save, focus = false) {
+    const H = A.history, id = H.renaming, c = pastById(id), key = chatKey();
+    if (!id) return;
+    const title = save ? ($("#as-history-list .as-history-edit")?.value || "").trim().replace(/\s+/g, " ") : "";
+    H.renaming = null;
+    if (!c) return;
+    const changed = !!title && title !== c.title;
+    const item = drawPast(changed ? { ...c, title } : c);
+    if (focus) item?.querySelector("[data-history-rename]")?.focus();
+    if (!changed) return;
+    H.saving.add(id);
+    let summary = null;
+    try { summary = await call("assistant_history_rename", A.project, id, title, A.item); } catch { /* call() has said why */ }
+    H.saving.delete(id);
+    if (key !== chatKey() || !H.open) return;
+    const at = H.list ? H.list.findIndex((x) => x.id === id) : -1;
+    if (at < 0) return;
+    if (summary) H.list[at] = { ...H.list[at], ...summary };   // in place: a rename does not move it
+    if (H.renaming !== id) drawPast(H.list[at]);
+  }
+
+  /** Delete one past conversation, after asking. The row goes once the backend has removed it. */
+  async function deletePast(id) {
+    const H = A.history, c = pastById(id), key = chatKey(), project = A.project, item = A.item;
+    if (!H.open || !c) return;
+    const sure = await window.CA.confirmDialog({
+      title: "Delete this conversation?",
+      body: `"${c.title}" and its screenshots are removed from this Mac and cannot be brought back.`,
+      ok: "Delete",
+    });
+    if (!sure) return;
+    let gone = false;
+    try { await call("assistant_history_delete", project, id, item); gone = true; } catch { /* call() has said why */ }
+    if (key !== chatKey() || !H.open) return;
+    if (!gone) return loadHistory();   // what is on screen was out of date: read it again
+    if (!H.list) return;               // being read again: that list is without it
+    H.list = H.list.filter((x) => x.id !== id);
+    if (H.renaming === id) H.renaming = null;
+    if (!H.list.length) return renderHistory();   // the last one: the empty state
+    pastRow(id)?.remove();
+    syncHistory();
+  }
+
+  /** Delete every past conversation of this chat, after asking with how many that is. The current
+      conversation is not one of them. */
+  async function clearHistory() {
+    const H = A.history, n = H.list?.length || 0, key = chatKey(), project = A.project, item = A.item;
+    if (!H.open || !n) return;
+    const sure = await window.CA.confirmDialog({
+      title: "Clear history?",
+      body: `This deletes ${n === 1 ? "the 1 past conversation" : `all ${n} past conversations`} of this ${item ? "item" : "project"} and ${n === 1 ? "its" : "their"} screenshots from this Mac. The current conversation stays.`,
+      ok: "Clear history",
+    });
+    if (!sure) return;
+    let cleared = false;
+    try { await call("assistant_history_clear", project, item); cleared = true; } catch { /* call() has said why */ }
+    if (key !== chatKey() || !H.open) return;
+    if (!cleared) return loadHistory();   // some may be gone: show what is left
+    H.asked++;                            // a list that was being read meanwhile is out of date
+    H.list = []; H.error = "";
+    renderHistory();
+  }
+
   /** Read the list for the chat that is open now. An answer that comes back after the view was closed, or after
       a later load was started, is dropped. */
   async function loadHistory() {
@@ -731,7 +864,7 @@
   function closeHistory(focus = false) {
     const H = A.history, was = H.scroll;
     if (!H.open) return;
-    H.open = false; H.asked++; H.list = null; H.error = ""; H.scroll = null;
+    H.open = false; H.asked++; H.list = null; H.error = ""; H.scroll = null; H.renaming = null;
     const view = $("#as-history-view"), convo = $("#as-convo"), form = $("#as-form");
     if (!view || !convo || !form) return;
     view.hidden = true;
@@ -810,11 +943,14 @@
 
   // Escape in the History view goes back to the chat. It is taken here, on the way down, so that the app's own
   // Escape (which closes the item's panel) does not run as well. A dialog or the setup wizard on top keeps its Escape.
+  // While a title is being renamed it only closes that text box, with the title as it was, and the view stays.
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape" || !A.shown || !A.history.open || !$("#as-history-view")?.getClientRects().length) return;
     if (document.querySelector(".modal:not([hidden])") || window.Setup?.isOpen?.()) return;
+    if (A.history.renaming && e.isComposing) return;   // the input method's own Escape
     e.preventDefault();
     e.stopPropagation();
+    if (A.history.renaming) return endRename(false, true);
     closeHistory(true);
   }, true);
 

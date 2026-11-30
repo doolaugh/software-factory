@@ -1410,22 +1410,31 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 /* The History view (assistant.js): the chat's past conversations, in place of the conversation and the composer. */
 .as-history { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .as-history-head, .as-history-note, .as-history-list > * { width: min(820px, 100% - 48px); margin-inline: auto; }
-.as-history-head { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 18px 0 12px; }
-.as-history-head h3 { margin: 0; min-width: 0; font: 700 17px var(--display); letter-spacing: -0.01em; }
+.as-history-head { flex: none; display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; padding: 18px 0 12px; }
+.as-history-head h3 { flex: 1; margin: 0; min-width: 0; font: 700 17px var(--display); letter-spacing: -0.01em; }
 .as-history-head .btn { flex: none; }
 /* Why no row can be opened just now: the assistant is answering, or a command waits for an OK. */
 .as-history-note { flex: none; margin-block: 0 12px; padding: 10px 12px; border-radius: 12px; background: var(--amber-soft); font-size: 12.5px; line-height: 1.5; }
 .as-history-list { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; padding-bottom: 24px; }
 .as-history-rows { flex: none; display: flex; flex-direction: column; border: 1.5px solid var(--line); border-radius: 14px; overflow: hidden; }
+.as-history-item { display: flex; align-items: center; background: var(--panel); }
 .as-history-item + .as-history-item { border-top: 1.5px solid var(--line); }
 /* The title has the row to itself in a narrow panel: the date and the count go under it. */
-.as-history-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 16px; width: 100%; padding: 11px 14px; border: 0; background: var(--panel); text-align: left; font-size: 13px; }
+.as-history-row { flex: 1; min-width: 0; align-self: stretch; display: flex; flex-wrap: wrap; align-items: baseline; align-content: center; gap: 3px 16px; padding: 11px 14px; border: 0; background: var(--panel); text-align: left; font-size: 13px; }
 .as-history-row:hover { background: var(--bg-hover); }
 .as-history-row:disabled { background: var(--panel); color: var(--text-muted); cursor: default; }
 .as-history-row:focus-visible { outline: 2.5px solid var(--accent); outline-offset: -2.5px; }
-.as-history-item:first-child .as-history-row { border-radius: 12px 12px 0 0; }
-.as-history-item:last-child .as-history-row { border-radius: 0 0 12px 12px; }
-.as-history-item:only-child .as-history-row { border-radius: 12px; }
+.as-history-item:first-child .as-history-row { border-radius: 12px 0 0 0; }
+.as-history-item:last-child .as-history-row { border-radius: 0 0 0 12px; }
+.as-history-item:only-child .as-history-row { border-radius: 12px 0 0 12px; }
+/* While a title is renamed the row is not a button: the title is a text box in the same place. */
+.as-history-row.editing, .as-history-row.editing:hover { background: var(--panel); }
+.as-history-edit { flex: 1 1 220px; min-width: 0; height: 26px; margin-block: -4px; padding: 0 7px; border: 1.5px solid var(--border-strong); border-radius: 8px; background: var(--bg); color: var(--text); font: inherit; font-weight: 600; }
+.as-history-edit:focus { outline: none; border-color: var(--accent); }
+/* Rename and Delete, beside the part of the row that opens the conversation. */
+.as-history-tools { flex: none; display: flex; gap: 2px; padding-right: 8px; }
+.as-history-tools .btn { width: 29px; padding: 0; }
+.as-history-tools .btn:focus-visible { outline-offset: -2.5px; }
 .as-history-title { flex: 1 1 220px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
 .as-history-meta { flex: none; display: flex; gap: 6px; color: var(--text-muted); font-size: 12px; white-space: nowrap; }
 .as-history-date + .as-history-count::before { content: "·"; margin-right: 6px; color: var(--text-faint); }
