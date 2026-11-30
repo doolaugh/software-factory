@@ -87,8 +87,9 @@ def sandbox(tmp_path, project, tracker, monkeypatch):
                                              "url": "https://t/1", **item_fields})
         claimed = store.claim_item("demo", item_id, "session-1")
         slot = store.acquire_slot("demo", 2, "session-1")
-        box.agent = ScriptedAgent(steps)
-        monkeypatch.setattr(factory_run, "build_agent", lambda *a, **k: box.agent)
+        box.agent = ScriptedAgent(steps) if steps is not None else None
+        if box.agent:           # with no steps the run builds its own agents, the real agent library: see `bedrock`
+            monkeypatch.setattr(factory_run, "build_agent", lambda *a, **k: box.agent)
         payload = {"project": store.get_project("demo"), "item": claimed, "resume": dispatch.resume_links(store.get_project("demo"), claimed),
                    "lock": {"owner": "session-1", "fence": claimed["fence"], "slot": slot}}
         asyncio.run(factory_run.run(payload))
@@ -2091,3 +2092,309 @@ def test_no_review_is_ever_started_with_review_turned_off(sandbox, monkeypatch):
     assert read == [] and _events("review") == [] and item["status"] == store.IN_REVIEW
     assert "Automated review" not in sandbox.opened[-1]["body"] and item["tokens"]["input_tokens"] == 3 * 1000
     assert [e["message"] for e in _events("phase")].count("running compiler, linter and tests") == 2
+
+
+# ---- the reviewer, the planner and the budget on a GPT model ----
+#
+# The real agent library with Bedrock's answers scripted, as in
+# `test_three_prompts_through_the_agent_library_keep_the_issue_and_count_every_call_once`. Nothing leaves the process.
+
+GPT, CLAUDE = "us.openai.gpt-6.2-sol", "us.anthropic.claude-fable-5-2"
+# What a model call reports when nothing was cached: no cache fields at all, as the streamed reports of the short
+# turns measured on `us.openai.gpt-6.2-sol` had none.
+PLAIN_CALL = {"inputTokens": 1000, "outputTokens": 200, "totalTokens": 1200}
+# A reasoning block `us.openai.gpt-6.2-sol` returned unasked (measured, in a planning turn): only `redactedContent`.
+KEPT_TO_ITSELF = b"rsn_eyJhbGciOiJFUzI1NiIsInR5cCI6ImFyY2grandzIiwicHJvZmlsZSI6ImFyY2gtMSJ9"
+REVIEW = review.review          # the reviewer itself: the `sandbox` fixture puts a stand-in in its place
+
+
+def _says(*blocks, stop=None, usage=PLAIN_CALL):
+    """One model response as Bedrock streams it. A block is text, a tool call `(name, input)` (an input given as
+    text is sent as it is, for one that was cut off), or the bytes of a reasoning block the model keeps to itself.
+    It stops as such a response does unless `stop` says otherwise."""
+    events = [{"messageStart": {"role": "assistant"}}]
+    for index, block in enumerate(blocks):
+        if isinstance(block, str):
+            events.append({"contentBlockDelta": {"delta": {"text": block}, "contentBlockIndex": index}})
+        elif isinstance(block, bytes):
+            events.append({"contentBlockDelta": {"delta": {"reasoningContent": {"redactedContent": block}}, "contentBlockIndex": index}})
+        else:
+            name, tool_input = block
+            _says.calls += 1
+            events += [{"contentBlockStart": {"start": {"toolUse": {"toolUseId": f"call-{_says.calls}", "name": name}}, "contentBlockIndex": index}},
+                       {"contentBlockDelta": {"delta": {"toolUse": {"input": tool_input if isinstance(tool_input, str) else json.dumps(tool_input)}},
+                                              "contentBlockIndex": index}}]
+        events.append({"contentBlockStop": {"contentBlockIndex": index}})
+    stop = stop or ("tool_use" if any(isinstance(block, tuple) for block in blocks) else "end_turn")
+    return {"stream": iter([*events, {"messageStop": {"stopReason": stop}}, {"metadata": {"usage": dict(usage), "metrics": {"latencyMs": 1}}}])}
+
+
+_says.calls = 0
+
+
+def _read(request):
+    """What a request gives the model to read last: the text of its newest message, tool results included."""
+    parts = []
+    for block in request["messages"][-1]["content"]:
+        parts += [block["text"]] if "text" in block else [c.get("text", "") for c in block.get("toolResult", {}).get("content", [])]
+    return "\n".join(parts)
+
+
+def _script(**agents):
+    """An answer for `bedrock`: each agent of a run, told apart by its system prompt, says the next of its scripted
+    responses (the blocks of each, see `_says`)."""
+    left = {name: list(responses) for name, responses in agents.items()}
+    prompts = {factory_run.CODING_PROMPT: "worker", factory_run.PLANNING_PROMPT: "planner", review.REVIEW_PROMPT: "reviewer"}
+
+    def answer(request):
+        return _says(*left[prompts[request["system"][0]["text"]]].pop(0))
+
+    return answer
+
+
+@pytest.fixture
+def bedrock(monkeypatch):
+    """Every model the code under test builds is the real one, answering from a script instead of from Bedrock:
+    `bedrock.answer` is given each request and returns the response (`_says`). `bedrock.requests` holds every
+    request as it would have been sent, `bedrock.models` every model that was built."""
+    from types import SimpleNamespace
+
+    from agent import coding_agent
+
+    build, box = coding_agent.bedrock_model, SimpleNamespace(requests=[], models=[], answer=None)
+
+    def converse_stream(**request):
+        box.requests.append(request)
+        return box.answer(request)
+
+    def scripted(*args, **kwargs):
+        model = build(*args, **kwargs)
+        model.client.converse_stream = converse_stream
+        box.models.append(model)
+        return model
+
+    monkeypatch.setattr(coding_agent, "bedrock_model", scripted)        # the coding agent and the planner, through build_agent
+    monkeypatch.setattr(review, "bedrock_model", scripted)              # the reviewer
+    return box
+
+
+def _only_claude_is_sent_claudes_fields(bedrock, model_id):
+    """Every request went to this model, and held Claude's request fields and cache points only if it is Claude."""
+    claude = model_id == CLAUDE
+    assert bedrock.requests and all(request["modelId"] == model_id for request in bedrock.requests)
+    assert all(("additionalModelRequestFields" in request) == claude for request in bedrock.requests)
+    assert all(("cachePoint" in str(request)) == claude for request in bedrock.requests)
+    assert all(model.client.meta.config.read_timeout == (120 if claude else 900) for model in bedrock.models)
+
+
+@pytest.mark.parametrize("model_id", [GPT, CLAUDE])
+def test_a_whole_run_on_a_gpt_model_codes_winds_down_and_counts_as_it_does_on_claude(sandbox, bedrock, monkeypatch, model_id):
+    """One script, under a GPT id and under a Claude id: the agent reads, edits, runs the checks and commits with
+    its real tools, is told the budget is low on the output of its fifth call, hands the rest on and finishes. The
+    reviewer and the pull request description are model calls too. Every call reports 1,200 tokens, no cache fields."""
+    from agent.tools import shell as shell_tool
+
+    monkeypatch.setattr(shell_tool, "WORKSPACE_ROOT", sandbox.work)     # the shell tool reads the root once, on import
+    monkeypatch.setattr(review, "review", REVIEW)
+    store.update_project("demo", model_id=model_id, max_tokens=12_000, wind_down_turns=5)
+    the_rest = ("The pull request fixes add() for two numbers. Still to do: accept any number of arguments in calc.py, "
+                "with tests for none, one and many.")
+    bedrock.answer = _script(
+        worker=[
+            [("read_file", {"path": "calc.py"}), ("read_file", {"path": "test_calc.py"})],      # two calls in one message
+            [("edit_file", {"path": "calc.py", "old_text": "b + a", "new_text": "a + b"})],
+            [("run_checks", {})],
+            [("save_progress", {"note": "add() adds its two arguments in order; the checks pass."})],
+            [("shell", {"command": "git commit -qam 'fix add' && git log --oneline -1"})],      # the fifth call: 6,000 of 12,000 used
+            [("file_follow_up", {"title": "Make add() accept any number of arguments", "description": the_rest})],
+            ["Fixed add() for two numbers; the rest is handed on."],
+            ["This covers part of the issue: add() for two numbers."],                         # the pull request description
+        ],
+        reviewer=[['```json\n{"verdict": "approve", "summary": "add() adds.", "findings": []}\n```']])
+
+    item = sandbox.start(None)
+    assert item["status"] == store.IN_REVIEW and item["pr_number"] == 7 and item["follow_up"] == "101"
+    assert _git(sandbox.remote, "show", f"{item['branch']}:calc.py") == RIGHT          # the tools really ran, and it was pushed
+    assert factory_tools.progress_note == "add() adds its two arguments in order; the checks pass."
+    # Nine model calls: seven of the coding turn, the reviewer's, and the description. Each token is counted once.
+    assert len(bedrock.requests) == 9
+    assert item["tokens"] == {"input_tokens": 9000, "output_tokens": 1800, "cache_read_tokens": 0, "cache_write_tokens": 0}
+    assert store.get_usage("demo")["input_tokens"] == 9000 and store.get_usage("demo")["output_tokens"] == 1800
+    # With five calls' worth kept back, the budget is low once the fifth call is counted...
+    [told] = _events("wind_down")
+    assert told["message"].startswith("6,000 of 12,000 tokens used") and told["data"]["reserve"] == 6000
+    # ...and the agent reads so once, on the output of the tool that call asked for, before its sixth call.
+    noticed = [n for n, request in enumerate(bedrock.requests) if "Budget notice from the factory" in _read(request)]
+    assert noticed == [5] and "toolResult" in bedrock.requests[5]["messages"][-1]["content"][0]
+    assert "has used 6,000 of its 12,000 tokens" in _read(bedrock.requests[5]) and "fix add" in _read(bedrock.requests[5])
+    assert "follow-up recorded as a task" in _read(bedrock.requests[6])                 # allowed, now that it was told
+    # What went out is the smaller change, with the model's description, the review and the hand-over.
+    body = sandbox.opened[0]["body"]
+    assert body.startswith("This covers part of the issue: add() for two numbers.\n")
+    assert "**This covers part of the issue.**" in body and "**Automated review:** approve - add() adds." in body
+    assert sandbox.tracker.issues["101"].title == "Make add() accept any number of arguments"
+    assert _events("checks")[-1]["message"].startswith("all checks passed")
+    _only_claude_is_sent_claudes_fields(bedrock, model_id)
+
+    # Without a wind-down the same calls end the attempt once they pass the budget: after the third, here.
+    sandbox.tracker.add(2, "add() is slow", "Make it faster.")
+    store.update_project("demo", max_tokens=3000, wind_down_turns=0)
+    del bedrock.requests[:]
+    bedrock.answer = _script(worker=[[("read_file", {"path": "calc.py"})]] * 4)
+    failed = sandbox.start(None, item_id="2")
+    assert failed["status"] == store.FAILED and "more than its budget of 3,000 tokens" in failed["error"]
+    assert len(bedrock.requests) == 3 and failed["tokens"]["input_tokens"] == 3000 and failed["tokens"]["output_tokens"] == 600
+    assert _events("wind_down", "2") == []
+
+
+def test_a_review_on_a_gpt_model_gives_its_verdict_however_the_reply_is_laid_out(bedrock, tmp_path, monkeypatch):
+    """`review()` with the reviewer's real agent: it reads a file, then replies. The verdict is text, so it is the
+    same under either id; what differs is the request."""
+    from agent import coding_agent
+
+    monkeypatch.setattr(workspace, "WORKSPACE_ROOT", tmp_path)
+    (tmp_path / "calc.py").write_text(WRONG)
+    verdict = {"verdict": "request_changes", "summary": "add() subtracts.", "findings": [
+        {"severity": "blocking", "file": "calc.py", "line": 2, "comment": "returns a - b instead of a + b"},
+        {"severity": "note", "file": "test_calc.py", "line": 1, "comment": "nothing tests add({}, 1)"}]}
+    said = json.dumps(verdict, indent=2)        # how `us.openai.gpt-6.2-sol` really answered: the object, and nothing else
+    replies = {
+        "the object and nothing else": said,
+        "on one line": json.dumps(verdict),
+        "in a fence": f"I read calc.py.\n\n```json\n{said}\n```",
+        "in a fence, then a closing sentence": f"```json\n{said}\n```\n\nLet me know if you want the fix as a patch.",
+        "then a closing sentence": f"{said}\n\nThat is the only blocking problem.",
+        "then a closing sentence with a brace in it": f"{said}\n\nAn empty `{{}}` is still accepted, which is fine.",
+    }
+    # The second call as Bedrock reports one whose prompt it cached by itself: cached tokens outside `inputTokens`.
+    cached = {"inputTokens": 282, "outputTokens": 5, "totalTokens": 5245, "cacheReadInputTokens": 4958, "cacheWriteInputTokens": 0}
+
+    def reviewed(model_id, *replies):
+        del bedrock.requests[:], bedrock.models[:]
+        answers = iter([_says(("read_file", {"path": "calc.py"})), *replies])
+        bedrock.answer = lambda _request: next(answers)
+        return asyncio.run(review.review(model_id, "add() returns the wrong result", "It should return the sum.", "the diff"))
+
+    for model_id in (GPT, CLAUDE):
+        for layout, reply in replies.items():
+            got, usage = reviewed(model_id, _says(reply, usage=cached))
+            assert got == verdict, layout                               # parsed: not the fallback, and nothing lost
+            assert usage == {"input_tokens": 1000 + 5240, "output_tokens": 205, "cache_read_tokens": 4958, "cache_write_tokens": 0}
+            assert len(bedrock.requests) == 2 and WRONG in _read(bedrock.requests[1])      # it read the file it asked for
+            _only_claude_is_sent_claudes_fields(bedrock, model_id)
+        # A reply with no verdict in it, or none at all after the last tool result, is an approval with a note on
+        # either model, and what it cost is still counted.
+        for reply in (_says("Looks right to me."), _says()):
+            got, usage = reviewed(model_id, reply)
+            assert got == {"verdict": "approve", "summary": "The reviewer's reply could not be parsed; treated as no findings.", "findings": []}
+            assert usage == {"input_tokens": 2000, "output_tokens": 400, "cache_read_tokens": 0, "cache_write_tokens": 0}
+
+    # The reviewer on a GPT model is the same agent, asked without anything only Claude takes.
+    reviewed(GPT, _says(said))
+    first = bedrock.requests[0]
+    assert first["system"] == [{"text": review.REVIEW_PROMPT}] and set(first) == {"modelId", "messages", "system", "toolConfig", "inferenceConfig"}
+    assert [tool["toolSpec"]["name"] for tool in first["toolConfig"]["tools"]] == ["read_file", "list_dir", "get_code_context"]
+    assert "<diff>\nthe diff\n</diff>" in _read(first) and first["inferenceConfig"]["maxTokens"] >= coding_agent.FALLBACK_MAX_TOKENS
+    reviewed(CLAUDE, _says(said))
+    assert bedrock.requests[0]["additionalModelRequestFields"] == coding_agent.LIVE_STREAM_FIELDS[0]
+
+    # The words after a verdict never change which object is the verdict, and a reply that parsed before parses as it did.
+    assert review.parse_verdict(f'{{"verdict": "request_changes"}} was my first thought. {said}') == verdict
+    assert review.parse_verdict(f"{said}\n\nUnbalanced: {{ and }} and {{.") == verdict
+    assert review.parse_verdict('{"verdict": "request_changes", "findings": []} Done {now}.')["verdict"] == "approve"   # nothing blocking
+    assert review.parse_verdict("{}} {{ }")["summary"].startswith("The reviewer's reply could not be parsed")
+
+
+def test_a_prd_is_planned_on_a_gpt_model_from_its_submit_plan_call_also_when_it_first_answers_in_text(sandbox, bedrock):
+    """The PRD path of a run with the planner's real agent on a GPT id. The plan is an ordinary tool call."""
+    from botocore.validate import ParamValidator
+
+    store.update_project("demo", model_id=GPT)
+    sandbox.tracker.add(9, "PRD: subtraction support", "Users need subtract() and docs.", labels=["factory", "prd"])
+    bedrock.answer = _script(planner=[
+        [("read_file", {"path": "calc.py"})],
+        [("submit_plan", {"tasks": SUBTRACTION})],
+        ["Three tasks: subtract(), then its documentation and its command."]])
+    item = sandbox.start(None, item_id="9", kind="prd")
+    assert item["status"] == store.PLANNED and item["plan"] == SUBTRACTION == factory_tools.submitted_plan
+    assert sorted(item["plan_issues"]) == ["cli", "docs", "impl"] and sandbox.branches() == ["main"]
+    assert item["tokens"] == {"input_tokens": 3000, "output_tokens": 600, "cache_read_tokens": 0, "cache_write_tokens": 0}
+    first = bedrock.requests[0]
+    assert "<prd id=\"9\">\nPRD: subtraction support" in _read(first) and "calc.py" in _read(first)
+    assert [tool["toolSpec"]["name"] for tool in first["toolConfig"]["tools"]] == ["shell", "read_file", "list_dir", "get_code_context", "submit_plan"]
+    assert "plan accepted: 3 tasks" in _read(bedrock.requests[2])
+    _only_claude_is_sent_claudes_fields(bedrock, GPT)
+
+    # It answers in text first, with reasoning it keeps to itself (as measured), and is asked again. The plan it
+    # then submits is refused by the tool for what is wrong with it, and the one after that is taken.
+    sandbox.tracker.add(10, "PRD: subtraction, again", "Users need subtract() and docs.", labels=["factory", "prd"])
+    del bedrock.requests[:]
+    bedrock.answer = _script(planner=[
+        [KEPT_TO_ITSELF, "The plan: 1. Add subtract(). 2. Document it. 3. Add a command."],
+        [("submit_plan", {"tasks": [{"key": "impl", "title": "Add subtract()"}]})],
+        [("submit_plan", {"tasks": SUBTRACTION[:2]})],
+        ["Submitted: two tasks."]])
+    item = sandbox.start(None, item_id="10", kind="prd")
+    assert item["status"] == store.PLANNED and item["plan"] == SUBTRACTION[:2] == factory_tools.submitted_plan
+    assert _read(bedrock.requests[1]) == "No valid plan has been submitted yet. Call submit_plan with the full task list now."
+    assert "error: the plan was rejected" in _read(bedrock.requests[2]) and "plan accepted: 2 tasks" in _read(bedrock.requests[3])
+    assert len(bedrock.requests) == 4 and item["tokens"]["input_tokens"] == 4000 and item["tokens"]["output_tokens"] == 800
+    # The reasoning it kept to itself goes back with the conversation as it came, in a request Bedrock's own
+    # definition of one accepts.
+    replayed = bedrock.requests[1]["messages"][1]["content"]
+    assert replayed[0] == {"reasoningContent": {"redactedContent": KEPT_TO_ITSELF}} and replayed[1]["text"].startswith("The plan: 1.")
+    converse_stream = bedrock.models[0].client.meta.service_model.operation_model("ConverseStream").input_shape
+    assert all(ParamValidator().validate(request, converse_stream).generate_report() == "" for request in bedrock.requests)
+    _only_claude_is_sent_claudes_fields(bedrock, GPT)
+
+
+@pytest.mark.parametrize("model_id", [GPT, CLAUDE])
+def test_a_response_cut_off_for_length_is_carried_on_from_and_paid_for_on_a_gpt_model_as_on_claude(bedrock, monkeypatch, model_id):
+    """Bedrock ends a response that reached the output limit with the stop reason `max_tokens`, whatever the model.
+    The agent library raises on it; the run tells the agent why and goes on, up to three times a turn."""
+    from strands import tool
+    from strands.types.exceptions import MaxTokensReachedException
+
+    from agent import coding_agent
+
+    written = []
+
+    @tool
+    def write(content: str) -> str:
+        """Write the file."""
+        written.append(content)
+        return "written"
+
+    def asked(answers, max_tokens=100_000):
+        del bedrock.requests[:], written[:]
+        responses = iter(answers)
+        bedrock.answer = lambda _request: next(responses)
+        run = factory_run.Run({"project": {"id": "demo", "model_id": model_id, "max_tokens": max_tokens}, "item": {"item_id": "1"},
+                               "lock": {"owner": "o", "fence": 1}})
+        return run, coding_agent.build_agent(run.model_id, tools=[write], system_prompt="Be brief.", quiet=True)
+
+    def cut_off():
+        return _says("The whole file at once:", ("write", '{"content": "def add(a, b):\\n    retu'), stop="max_tokens")
+
+    monkeypatch.setattr(factory_run.store, "add_event", lambda *a, **k: None)
+    run, agent = asked([cut_off(), cut_off(), _says(("write", {"content": RIGHT})), _says("done in smaller steps")])
+    assert asyncio.run(run.ask(agent, "do the task")) == "done in smaller steps"
+    assert [_read(request) for request in bedrock.requests] == ["do the task", factory_run.CUTOFF_PROMPT, factory_run.CUTOFF_PROMPT, "written"]
+    assert [e["kind"] for e in run.transcript if e.get("type") == "status"] == ["cutoff", "cutoff"]
+    assert written == [RIGHT]                                           # the calls that were cut off never ran
+    assert all(request["inferenceConfig"]["maxTokens"] >= coding_agent.FALLBACK_MAX_TOKENS for request in bedrock.requests)
+    # The responses that were cut off were paid for: all four calls are in the run's tokens.
+    assert run.tokens == {"input_tokens": 4000, "output_tokens": 800, "cache_read_tokens": 0, "cache_write_tokens": 0}
+    assert list(run.calls) == [1200] * 4 and run.turn_usage == {}
+    _only_claude_is_sent_claudes_fields(bedrock, model_id)
+
+    # So a run whose responses keep being cut off still ends at its budget: the second call here passes 2,000.
+    run, agent = asked([cut_off(), cut_off(), cut_off()], max_tokens=2000)
+    with pytest.raises(factory_run.GaveUp, match="more than its budget of 2,000 tokens"):
+        asyncio.run(run.ask(agent, "do the task"))
+    assert len(bedrock.requests) == 2 and run.tokens["input_tokens"] == 2000 and run.tokens["output_tokens"] == 400
+    # And one cut off every time fails the turn after the fourth, as before.
+    run, agent = asked([cut_off() for _ in range(5)])
+    with pytest.raises(MaxTokensReachedException):
+        asyncio.run(run.ask(agent, "do the task"))
+    assert len(bedrock.requests) == factory_run.MAX_CUTOFFS + 1 and run.tokens["input_tokens"] == 3000

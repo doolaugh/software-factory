@@ -436,6 +436,9 @@ class Run:
             try:
                 return await self._ask(agent, prompt)
             except MaxTokensReachedException:
+                # The response that was cut off was paid for like any other: it counts toward the budget.
+                cut_off, self.turn_usage = self.turn_usage, {}
+                self.spend(cut_off)
                 self.note("cutoff", "a response was too long and was cut off; continuing in smaller steps")
                 prompt = CUTOFF_PROMPT
         return await self._ask(agent, prompt)

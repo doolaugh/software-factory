@@ -46,10 +46,25 @@ Use "request_changes" only when at least one finding is "blocking".
 """
 
 
+def _verdict(data) -> dict | None:
+    """The verdict a parsed JSON value holds, or None when it isn't one."""
+    if not isinstance(data, dict) or "verdict" not in data:
+        return None
+    findings = [f for f in data.get("findings") or [] if isinstance(f, dict) and f.get("comment")]
+    blocking = [f for f in findings if f.get("severity") == "blocking"]
+    verdict = "request_changes" if data.get("verdict") == "request_changes" and blocking else "approve"
+    return {"verdict": verdict, "summary": str(data.get("summary") or ""), "findings": findings}
+
+
 def parse_verdict(text: str) -> dict:
-    """Pull the trailing JSON verdict out of the reviewer's reply. A reply we
-    can't parse counts as an approval with a note: a reviewer malfunction
-    shouldn't block work that passed every check."""
+    """Pull the JSON verdict out of the reviewer's reply. A reply we can't
+    parse counts as an approval with a note: a reviewer malfunction
+    shouldn't block work that passed every check.
+
+    The verdict is plain text the reviewer was asked to end with, so nothing
+    here depends on the model's provider. It is found when it is the last
+    thing in the reply, inside a ```json fence, or followed by a closing
+    sentence."""
     end = text.rfind("}")
     start = text.rfind("{", 0, end)
     while start != -1 and end != -1:
@@ -57,11 +72,19 @@ def parse_verdict(text: str) -> dict:
             data = json.loads(text[start:end + 1])
         except ValueError:
             data = None
-        if isinstance(data, dict) and "verdict" in data:
-            findings = [f for f in data.get("findings") or [] if isinstance(f, dict) and f.get("comment")]
-            blocking = [f for f in findings if f.get("severity") == "blocking"]
-            verdict = "request_changes" if data.get("verdict") == "request_changes" and blocking else "approve"
-            return {"verdict": verdict, "summary": str(data.get("summary") or ""), "findings": findings}
+        if (verdict := _verdict(data)):
+            return verdict
+        start = text.rfind("{", 0, start)
+    # Not the object that ends at the reply's last brace: the words after the verdict hold a brace of their own
+    # ("... `{}` is still accepted."). Take the last object in the reply that is a verdict, whatever follows it.
+    start = text.rfind("{")
+    while start != -1:
+        try:
+            data, _end = json.JSONDecoder().raw_decode(text, start)
+        except ValueError:
+            data = None
+        if (verdict := _verdict(data)):
+            return verdict
         start = text.rfind("{", 0, start)
     return {"verdict": "approve", "summary": "The reviewer's reply could not be parsed; treated as no findings.", "findings": []}
 
