@@ -1266,6 +1266,16 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
   background: var(--paper); color: inherit; font: inherit; outline: 0;
 }
 .field select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+/* A picker's button where a field would have a <select> (setup's model picker): as wide as the field and looking
+   like one. It says what is chosen, cut with an ellipsis if that is too long, and ends in a chevron. What it
+   opens is a .pick-list. */
+.field .pick-button {
+  display: flex; align-items: center; gap: 8px; height: 36px; padding: 0 9px; border: 1.5px solid var(--line); border-radius: var(--radius);
+  background: var(--paper); color: inherit; font: inherit; text-align: left; outline: 0;
+}
+.field .pick-button span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.field .pick-button svg { flex: none; width: 12px; height: 12px; color: var(--text-muted); }
+.field .pick-button:focus-visible, .field .pick-button[aria-expanded="true"] { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 
 /* ---------- Setup wizard ---------- */
 .setup { position: fixed; inset: 0; z-index: 40; display: grid; grid-template-columns: 264px 1fr; background: var(--paper); animation: fade 0.2s ease-out; }
@@ -1287,6 +1297,7 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 .setup-lede { margin: 0; color: var(--muted); font-size: 15px; line-height: 1.6; }
 .setup-card { display: flex; flex-direction: column; gap: 14px; padding: 20px 22px; border: 1.5px solid var(--line); border-radius: 18px; background: var(--panel); box-shadow: 0 4px 0 var(--line); user-select: text; -webkit-user-select: text; }
 .setup-foot { display: flex; align-items: center; gap: 10px; margin-top: 4px; }
+#su-model-list { z-index: 45; }   /* the model picker's open list (.pick-list), a child of <body>: in front of .setup, behind a dialog */
 .su-check { display: flex; gap: 12px; align-items: flex-start; font-size: 13px; }
 .su-check b { margin-right: 8px; }
 .su-check span { color: var(--muted); overflow-wrap: anywhere; }
@@ -1346,10 +1357,11 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 .as-model > button svg { width: 12px; height: 12px; color: var(--text-muted); }
 .as-model input { width: 290px; font: 12px var(--mono); }
 .as-model > button:focus-visible, .as-model > button[aria-expanded="true"], .as-model input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
-/* The picker's open list. assistant.js puts it in <body>, at a fixed place under the button, so nothing around
-   the chat clips it. It is never taller than the room the window has below the button (--room, set as it is
-   placed), and scrolls inside itself. The providers' headings are alike, and every option starts at the
-   same left edge, in a group or not. */
+/* A picker's open list: the chat's model picker and setup's (pickList in assistant.js). It is put in <body>, at a
+   fixed place under the button, or above it for a picker low on the page, so nothing around the picker clips
+   it. It is never taller than the room the window has on that side of the button (--room, set as it is placed),
+   and scrolls inside itself. The groups' headings are alike, and every option starts at the same left edge, in
+   a group or not. */
 .pick-list {
   position: fixed; z-index: 30; max-width: min(380px, 100vw - 16px); max-height: min(340px, var(--room, 340px));
   overflow-y: auto; overscroll-behavior: contain; padding: 5px; outline: 0;

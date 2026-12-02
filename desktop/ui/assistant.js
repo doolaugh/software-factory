@@ -286,7 +286,8 @@
                  ({ heading, options }), top to bottom, and `value` is the option that is chosen
         choose   (value) => an option was chosen. The list has closed and the keyboard is on the button
         flip     the list may open above the button, when it does not fit under it and there is more room above
-      Returns { isOpen, open, close, toggle, paint, label, buttonKey }. */
+      Returns { isOpen, open, close, toggle, paint, label, buttonKey }: `toggle` is for a click on the button and
+      `buttonKey` for a key on it, `label` is what the button says, and `paint` draws an open list again. */
   function pickList({ id, label, button, choices, choose, flip = false }) {
     let active = null;   // while the list is open, the value of the option the keyboard is on
     const el = () => document.getElementById(id);
@@ -435,6 +436,8 @@
       buttonKey: (e) => { if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); open(); } },
     };
   }
+
+  pickList.chevron = MODEL_CHEVRON;   // what a picker's button ends with
 
   // ---------------------------------------------------------------- model
   // The picker is a button in the bar (#as-model) and, while it is open, a list the page draws itself

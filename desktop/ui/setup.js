@@ -126,38 +126,71 @@
     gpt: "OpenAI models served by Bedrock", ergo: "Amazon models served by Bedrock",
   };
 
-  /** The model agents think with, from the models Bedrock offers this account: the Claude models in a group for
-      each family, then the OpenAI ones in a group of their own, then the Amazon Ergo ones in another. An entry
-      whose `provider` is neither "openai" nor "amazon", or that has none, is a Claude model.
-      The list comes ordered, and is grouped here, never sorted. */
+  const MODEL_OTHER = "__other";   // the picker's "Other model id…": not a model id
+
+  /** What the model picker offers, in the order it lists it, from the models Bedrock offers this account: the
+      Claude models in a group for each family, then the OpenAI ones in a group of their own, then the Amazon Ergo
+      ones in another, then "Other model id…". An entry whose `provider` is neither "openai" nor "amazon", or that
+      has none, is a Claude model. The list comes ordered, and is grouped here, never sorted.
+      `rows` holds the groups ({ heading, options: [[value, label]] }) and the last option, `value` is the option
+      that is chosen, and `custom` says that it is "Other model id…". */
+  function modelChoices() {
+    const list = W.models?.models || [];
+    const current = W.state.model_id;
+    const known = list.some((m) => m.id === current);
+    const custom = W.customModel || (!known && !!current);
+    const option = (m) => [m.id, `${m.name}${m.legacy ? " (legacy)" : ""}${m.scope === "global" ? " · global routing" : ""}`];
+    const group = (heading, models) => (models.length ? [{ heading, options: models.map(option) }] : []);
+    const families = {};
+    for (const m of list) if (m.provider !== "openai" && m.provider !== "amazon") (families[m.family] ||= []).push(m);
+    const rows = [
+      ...Object.entries(families).flatMap(([family, models]) => group(`Claude ${family[0].toUpperCase() + family.slice(1)} · ${FAMILY_NOTE[family] || ""}`, models)),
+      ...group(`OpenAI GPT · ${FAMILY_NOTE.gpt}`, list.filter((m) => m.provider === "openai")),
+      ...group(`Amazon Ergo · ${FAMILY_NOTE.ergo}`, list.filter((m) => m.provider === "amazon")),
+      [MODEL_OTHER, "Other model id…"],
+    ];
+    // With no model chosen yet the first one listed is, as the first option of a <select> was.
+    return { custom, rows, value: custom ? MODEL_OTHER : known ? current : rows[0].options?.[0][0] ?? MODEL_OTHER };
+  }
+
+  // The picker is a button (#su-model-pick) and, while it is open, a list the page draws itself (#su-model-list):
+  // the one the chat's model picker has (pickList in assistant.js). The picker sits low on the page, so its list
+  // opens above the button when that is where the room is. Every repaint of the step makes a new button: render()
+  // hands an open list on to it.
+  const modelPicker = window.Assistant.pickList({
+    id: "su-model-list", label: "Default model", button: () => $("#su-model-pick"),
+    choices: modelChoices, choose: chooseModel, flip: true,
+  });
+
+  /** The model agents think with. The button has the chosen option as its `value`, which go() reads. */
   function modelPickerHtml() {
     const M = W.models;
     const current = W.state.model_id;
     if (!M) return `<div class="su-model"><b>Model</b><div class="loading" style="justify-content:flex-start">${spinner}Listing the models on Bedrock…</div></div>`;
-    const known = M.models.some((m) => m.id === current);
-    const custom = W.customModel || (!known && !!current);
-    const openai = M.models.filter((m) => m.provider === "openai"), amazon = M.models.filter((m) => m.provider === "amazon");
-    const groups = {};
-    for (const m of M.models) if (m.provider !== "openai" && m.provider !== "amazon") (groups[m.family] ||= []).push(m);
-    const group = (label, list) => `
-      <optgroup label="${esc(label)}">
-        ${list.map((m) => `<option value="${esc(m.id)}" ${!custom && m.id === current ? "selected" : ""}>${esc(m.name)}${m.legacy ? " (legacy)" : ""}${m.scope === "global" ? " · global routing" : ""}</option>`).join("")}
-      </optgroup>`;
-    const options = Object.entries(groups).map(([family, list]) => group(`Claude ${family[0].toUpperCase() + family.slice(1)} · ${FAMILY_NOTE[family] || ""}`, list)).join("")
-      + (openai.length ? group(`OpenAI GPT · ${FAMILY_NOTE.gpt}`, openai) : "")
-      + (amazon.length ? group(`Amazon Ergo · ${FAMILY_NOTE.ergo}`, amazon) : "");
+    const { custom, value } = modelChoices();
     const chosen = M.models.find((m) => m.id === current);
     return `
       <div class="su-model">
-        <label class="field"><span>Default model</span>
-          <select id="su-model-pick">${options}<option value="__other" ${custom ? "selected" : ""}>Other model id…</option></select>
+        <div class="field"><span><label for="su-model-pick">Default model</label></span>
+          <button type="button" id="su-model-pick" class="pick-button" value="${esc(value)}" aria-label="Default model" aria-haspopup="listbox" aria-expanded="false" aria-describedby="su-model-value"><span id="su-model-value">${esc(modelPicker.label())}</span>${window.Assistant.pickList.chevron}</button>
           <small>${M.error ? `Couldn't list the models (${esc(M.error)}). Enter a model id instead.`
             : custom ? "Any Bedrock model id or inference profile your account can call."
             : `${esc(chosen ? FAMILY_NOTE[chosen.provider === "openai" ? "gpt" : chosen.provider === "amazon" ? "ergo" : chosen.family] || "" : "")}. Inference profile <code>${esc(current)}</code>. The check above confirms your account can call it.`}</small>
           <small>Agents use this model unless their project chooses another: each project can override it when you connect it or in its Configuration tab. You can change the default at any time in Settings, without redeploying.</small>
-        </label>
+        </div>
         ${custom || M.error ? `<label class="field"><span>Model id</span><input id="su-model" class="code" value="${esc(current)}" spellcheck="false" placeholder="Bedrock model id or inference profile"></label>` : ""}
       </div>`;
+  }
+
+  /** An option of the picker's list was chosen, and the list has closed with the keyboard on the button. A model
+      that is not the one already chosen is checked: the checks include a real call to it. "Other model id…"
+      shows the "Model id" box and puts the keyboard in it. */
+  function chooseModel(value) {
+    if (value === modelChoices().value) return void (value === MODEL_OTHER && $("#su-model")?.focus());
+    W.customModel = value === MODEL_OTHER;
+    if (W.customModel) { render(); return void $("#su-model")?.focus(); }
+    W.state.model_id = value;
+    loadChecks();
   }
 
   async function loadModels() {
@@ -292,7 +325,12 @@
   function render() {
     renderRail();
     const html = { account: accountHtml, requirements: requirementsHtml, github: githubHtml, deploy: deployHtml }[W.step]();
+    const onPicker = document.activeElement?.id === "su-model-pick";
     $("#setup-body").innerHTML = html;
+    // The model picker's button is a new element. The keyboard stays on it if it was there, and an open list goes
+    // to it, scrolled as it was; with no picker on the screen now, the list closes.
+    if (onPicker) $("#su-model-pick")?.focus({ preventScroll: true });
+    modelPicker.paint();
     const log = $("#su-log");
     if (log) log.scrollTop = log.scrollHeight;
     watchRollout();
@@ -332,7 +370,8 @@
     if (W.deploy?.running && step !== "deploy") return;
     // Carry what's typed on this screen before it's replaced.
     if ($("#su-model")) W.state.model_id = $("#su-model").value.trim() || W.state.model_id;
-    if (W.state && $("#su-model-pick") && !W.customModel && $("#su-model-pick").value !== "__other") W.state.model_id = $("#su-model-pick").value;
+    if (W.state && $("#su-model-pick") && !W.customModel && $("#su-model-pick").value !== MODEL_OTHER) W.state.model_id = $("#su-model-pick").value;
+    modelPicker.close();
     W.step = step;
     render();
     if (step === "requirements" && !W.checks) loadChecks();
@@ -496,26 +535,21 @@
 
   function close() {
     W.open = false;
+    modelPicker.close();
     $("#setup").hidden = true;
     watchRollout();   // nothing to keep fresh while setup is closed
     if (W.deploy?.running) toast("The deploy keeps running. Reopen setup from Settings to watch it.");
   }
 
   $("#setup").addEventListener("click", (e) => {
+    if (e.target.closest("#su-model-pick")) return void modelPicker.toggle();
     const step = e.target.closest("[data-step], [data-go]");
     if (step) return void go(step.dataset.step || step.dataset.go);
     const a = e.target.closest("[data-su]");
     if (a) return void action(a.dataset.su, a);
   });
-  // Picking a model re-runs the checks, which include a real call to it.
-  $("#setup").addEventListener("change", (e) => {
-    if (e.target.id !== "su-model-pick") return;
-    W.customModel = e.target.value === "__other";
-    if (W.customModel) return void render();
-    W.state.model_id = e.target.value;
-    loadChecks();
-  });
   $("#setup").addEventListener("keydown", (e) => {
+    if (e.target.id === "su-model-pick") modelPicker.buttonKey(e);
     if (e.key === "Enter" && e.target.id === "su-model") { e.preventDefault(); action("recheck"); }
     if (e.key === "Enter" && e.target.id === "su-token") { e.preventDefault(); saveToken(); }
   });

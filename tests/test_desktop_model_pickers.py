@@ -1,9 +1,10 @@
 """The four model pickers (the setup wizard's, a project's, the chat's and Settings' default) group
 the models by provider: the Claude models, then the OpenAI ones in an "OpenAI GPT" group, then the
-Amazon Ergo ones in an "Amazon Ergo" group, then "Other model id…". Three of them are a <select>,
-with the Claude models as they always were. The chat's is a button and a list the page draws itself,
-with the Claude models under an "Anthropic Claude" heading like the other providers'; the second half
-of this file is about that list. The real
+Amazon Ergo ones in an "Amazon Ergo" group, then "Other model id…". A project's and Settings' are a
+<select>, with the Claude models as they always were. The chat's and the wizard's are a button and a
+list the page draws itself, the same list for both: the chat's has the Claude models under an
+"Anthropic Claude" heading like the other providers', the wizard's has a group for each Claude family.
+The second half of this file is about that list, in the chat and then in the wizard. The real
 index.html, app.js, setup.js, factory.js and assistant.js in a headless Chromium with the Python side
 stubbed. Skipped where Playwright has no browser to run."""
 
@@ -57,11 +58,12 @@ PLACEHOLDER = "Bedrock model id or inference profile"
 # What the pages ask the Python side for (window.pywebview.api); anything else answers {}.
 # WORLD is the test's: the model list, and the model each picker starts on. `world.calls` keeps
 # what was saved, `world.hold` keeps the model list back until `world.release()`, and
-# `world.chat_listed` says that the chat has been given it.
+# `world.chat_listed` says that the chat has been given it. The wizard's checks answer `world.checks`
+# (none, unless a test gives some) once `world.checking`, if a test has put a promise there, settles.
 BRIDGE = """
-window.world = { calls: [], hold: null, release: null, ...WORLD };
+window.world = { calls: [], hold: null, release: null, checking: null, ...WORLD };
 const said = (name, value) => { world.calls.push([name, value]); return value; };
-const listed = async () => { await world.hold; return { region: "us-east-1", current: world.default, models: world.models, error: "" }; };
+const listed = async () => { await world.hold; return { region: "us-east-1", current: world.default, models: world.models, error: world.error || "" }; };
 const project = { id: "demo", repo_url: "https://github.com/acme/demo", tracker_type: "github", trigger_label: "agent", max_agents: 2,
                   busy: 0, paused: false, has_backlog: false, counts: { READY: 0, IN_REVIEW: 0, FAILED: 0 }, model_id: world.project };
 const backend = {
@@ -82,7 +84,7 @@ const backend = {
                               arn: "", model_id: world.default, alarm_email: "", deploy: { started: false, running: false, stages: [] } }),
   setup_use_account: async (profile, region) => ({ account: "1", arn: "arn:aws:iam::1:user/dev", profile, region, model_id: world.default,
                                                 existing: { runtime_arn: null, runtime_status: null, stack_status: null, model_id: null, model_live: false } }),
-  setup_check_requirements: async (id) => { said("setup_check_requirements", id); return []; },
+  setup_check_requirements: async (id) => { said("setup_check_requirements", id); await world.checking; return world.checks || []; },
   assistant_open: async () => ({ workspace: "~/work/demo", checked_out: false, events: [], v: 0, running: false,
                                  assistant_model_id: world.chat, default_model_id: world.default }),
   assistant_set_model: async (id) => said("assistant_set_model", id) || world.default,
@@ -93,10 +95,11 @@ window.pywebview = { api: new Proxy(backend, { get: (target, name) => target[nam
 # A <select>'s contents in order: an option is its text, a group is [its label, its options' texts].
 SHAPE = """(selector) => [...document.querySelector(selector).children].map((el) =>
   el.tagName === "OPTGROUP" ? [el.label, [...el.children].map((o) => o.textContent.trim())] : el.textContent.trim())"""
-# The same of the chat's open list, where a group is an element named by its heading. With it: the value of the
-# option marked as chosen, the name of the group that one is in (null for one in no group), and the list's markup.
-CHAT_LIST = """() => {
-  const list = document.querySelector("#as-model-list"), chosen = list.querySelectorAll('[role="option"][aria-selected="true"]');
+# The same of an open list of the page's own (the chat's, or the wizard's), where a group is an element named by
+# its heading. With it: the value of the option marked as chosen, the name of the group that one is in (null for
+# one in no group), and the list's markup.
+CHAT_LIST = """(selector) => {
+  const list = document.querySelector(selector), chosen = list.querySelectorAll('[role="option"][aria-selected="true"]');
   const heading = (group) => group && document.getElementById(group.getAttribute("aria-labelledby")).textContent;
   if (chosen.length !== 1) throw new Error(`${chosen.length} options are marked as chosen`);
   return { shape: [...list.children].map((el) => el.getAttribute("role") === "group"
@@ -106,13 +109,14 @@ CHAT_LIST = """() => {
 
 WIZARD, PROJECT, CHAT, SETTINGS = "#su-model-pick", "#f-settings-form select[data-model-pick]", "#as-model", "#set-model"
 LIST = "#as-model-list"   # the chat's list, in the page while it is open
+LISTS = {CHAT: LIST, WIZARD: "#su-model-list"}   # the pickers that have such a list, and theirs
 
 
-def open_app(browser, models=MIXED, default=SONNET, project="", chat="", hold=False, height=800):
-    page = browser.new_page(viewport={"width": 1300, "height": height})
+def open_app(browser, models=MIXED, default=SONNET, project="", chat="", hold=False, height=800, width=1300, **more):
+    page = browser.new_page(viewport={"width": width, "height": height})
     page.errors = []
     page.on("pageerror", lambda e: page.errors.append(str(e)))
-    world = {"models": models, "default": default, "project": project, "chat": chat}
+    world = {"models": models, "default": default, "project": project, "chat": chat, **more}
     page.add_init_script(f"const WORLD = {json.dumps(world)};{BRIDGE}"
                          + ("world.hold = new Promise((done) => { world.release = done; });" if hold else ""))
     page.goto((UI / "index.html").as_uri())
@@ -152,36 +156,42 @@ def to_settings(page):
 OPEN = {WIZARD: to_wizard, PROJECT: to_project, CHAT: to_chat, SETTINGS: to_settings}
 
 
-def chat_list(page):
-    """What the chat's list says (CHAT_LIST). It is opened for the reading, and closed again, unless it is open already."""
-    was_open = page.locator(LIST).count() == 1
+def chat_list(page, picker=CHAT):
+    """What the chat's list says (CHAT_LIST), or the wizard's. It is opened for the reading, and closed again,
+    unless it is open already."""
+    was_open = page.locator(LISTS[picker]).count() == 1
     if not was_open:
-        page.click(CHAT)
-    said = page.evaluate(CHAT_LIST)
+        page.click(picker)
+    said = page.evaluate(CHAT_LIST, LISTS[picker])
     if not was_open:
         page.keyboard.press("Escape")
-        assert page.locator(LIST).count() == 0
+        assert page.locator(LISTS[picker]).count() == 0
     return said
 
 
-def pick(page, value):
-    """Choose an option of the chat's list with the mouse."""
-    if page.locator(LIST).count() == 0:
-        page.click(CHAT)
-    page.click(f'{LIST} [role="option"][data-value="{value}"]')
-    assert page.locator(LIST).count() == 0
+def pick(page, value, picker=CHAT):
+    """Choose an option of the chat's list, or of the wizard's, with the mouse."""
+    if page.locator(LISTS[picker]).count() == 0:
+        page.click(picker)
+    page.click(f'{LISTS[picker]} [role="option"][data-value="{value}"]')
+    assert page.locator(LISTS[picker]).count() == 0
 
 
 def shape(page, picker):
-    return chat_list(page)["shape"] if picker == CHAT else page.evaluate(SHAPE, picker)
+    return chat_list(page, picker)["shape"] if picker in LISTS else page.evaluate(SHAPE, picker)
 
 
 def chosen(page, picker):
-    return chat_list(page)["chosen"] if picker == CHAT else page.eval_on_selector(picker, "(el) => el.value")
+    if picker not in LISTS:
+        return page.eval_on_selector(picker, "(el) => el.value")
+    value = chat_list(page, picker)["chosen"]
+    if picker == WIZARD:   # its button has the chosen option as its value, which the wizard reads as it leaves the step
+        assert page.eval_on_selector(picker, "(el) => el.value") == value
+    return value
 
 
 def markup(page, picker):
-    return chat_list(page)["html"] if picker == CHAT else page.inner_html(picker)
+    return chat_list(page, picker)["html"] if picker in LISTS else page.inner_html(picker)
 
 
 def saved(page):
@@ -192,7 +202,7 @@ def saved(page):
 
 @pytest.mark.parametrize("picker", OPEN)
 def test_a_list_of_claude_models_has_no_openai_group(browser, picker):
-    """The three <select>s show such a list as they always did. The chat's list has its one heading."""
+    """The <select>s and the wizard's list show such a list as they always did. The chat's list has its one heading."""
     page = open_app(browser, models=CLAUDE)
     OPEN[picker](page)
     expected = {WIZARD: [*WIZARD_CLAUDE, OTHER], PROJECT: [DEFAULT, *CLAUDE_LABELS, OTHER],
@@ -200,7 +210,7 @@ def test_a_list_of_claude_models_has_no_openai_group(browser, picker):
     assert shape(page, picker) == expected
     assert chosen(page, picker) == (SONNET if picker in (WIZARD, SETTINGS) else "")
     html = markup(page, picker)
-    assert "OpenAI" not in html and ("<optgroup" in html) == (picker == WIZARD)
+    assert "OpenAI" not in html and "<optgroup" not in html
     assert not page.errors
     page.close()
 
@@ -232,7 +242,7 @@ def test_the_wizard_takes_a_gpt_model_and_says_nothing_of_claude_around_the_pick
     page.evaluate("world.release()")
     page.wait_for_selector(WIZARD)
 
-    page.select_option(WIZARD, GPT)
+    pick(page, GPT, WIZARD)
     page.wait_for_function("world.calls.length === 2")
     assert saved(page) == [["setup_check_requirements", GPT]]   # picking a model checks the account can call it
     page.wait_for_selector(".su-check.pending", state="detached")   # drawn again once the check is back
@@ -240,7 +250,7 @@ def test_the_wizard_takes_a_gpt_model_and_says_nothing_of_claude_around_the_pick
     assert f"OpenAI models served by Bedrock. Inference profile {GPT}." in page.inner_text(".su-model small >> nth=0")
 
     # Any other id is typed as it is, and goes to the check as typed.
-    page.select_option(WIZARD, "__other")
+    pick(page, "__other", WIZARD)
     assert page.get_attribute("#su-model", "placeholder") == PLACEHOLDER
     page.fill("#su-model", CUSTOM)
     page.press("#su-model", "Enter")
@@ -404,12 +414,12 @@ def test_a_list_with_no_ergo_model_has_no_amazon_group(browser, picker):
 def test_the_wizard_takes_an_ergo_model_and_shows_a_saved_one_in_its_group(browser):
     page = open_app(browser, models=ALL)
     to_wizard(page)
-    page.select_option(WIZARD, ERGO)
+    pick(page, ERGO, WIZARD)
     page.wait_for_function("world.calls.length === 2")
     assert saved(page) == [["setup_check_requirements", ERGO]]   # checked like any other model
     page.wait_for_selector(".su-check.pending", state="detached")
     assert chosen(page, WIZARD) == ERGO and page.locator("#su-model").count() == 0
-    assert page.eval_on_selector(WIZARD, GROUP) == WIZARD_AMAZON[0]
+    assert chat_list(page, WIZARD)["group"] == WIZARD_AMAZON[0]
     note = page.inner_text(".su-model small >> nth=0")
     assert f"Amazon models served by Bedrock. Inference profile {ERGO}." in note and "Claude" not in note and "OpenAI" not in note
     assert not page.errors
@@ -418,7 +428,7 @@ def test_the_wizard_takes_an_ergo_model_and_shows_a_saved_one_in_its_group(brows
     page = open_app(browser, models=ALL, default=ERGO)
     to_wizard(page)
     assert chosen(page, WIZARD) == ERGO and page.locator("#su-model").count() == 0
-    assert page.eval_on_selector(WIZARD, GROUP) == WIZARD_AMAZON[0]
+    assert chat_list(page, WIZARD)["group"] == WIZARD_AMAZON[0]
     assert "Amazon models served by Bedrock." in page.inner_text(".su-model small >> nth=0")
     page.close()
 
@@ -493,23 +503,25 @@ def test_settings_takes_an_ergo_model_as_the_default_and_shows_a_saved_one_in_it
     page.close()
 
 
-# ---- the chat's list: the page's own, where the other three pickers have the system's menu ----------------------
+# ---- the chat's list: the page's own, where a project's picker and Settings' have the system's menu -------------
 # Thirty models, about as many as Bedrock lists: more than a short window has room for.
 MANY = ([model(f"us.anthropic.claude-sonnet-{n}", f"Claude Sonnet {n}", "sonnet") for n in range(19, 4, -1)]
         + [model(f"us.openai.gpt-{n}", f"GPT-{n}", "gpt", provider="openai") for n in range(19, 4, -1)])
 DEEP = "us.openai.gpt-8"   # far down the list
 VALUES = ["", *(m["id"] for m in MANY), "__other"]   # the options' values, top to bottom
 
-# The open list: where it is, how far it is scrolled and can be, which options are wholly inside its box (`first`,
-# `last`, and those of the chosen option and of the one the keyboard is on), and where the keyboard is.
-STATE = """() => {
-  const list = document.querySelector("#as-model-list"), button = document.querySelector("#as-model");
+# The open list of a picker (its list, its button): where it is, how far it is scrolled and can be, which options
+# are wholly inside its box (`first`, `last`, how many that is, and those of the chosen option and of the one the
+# keyboard is on), and where the keyboard is. `under` and `above` are the button's bottom and top edges.
+STATE = """([list_selector, button_selector]) => {
+  const list = document.querySelector(list_selector), button = document.querySelector(button_selector);
   const box = list.getBoundingClientRect(), at = button.getBoundingClientRect(), options = [...list.querySelectorAll('[role="option"]')];
   const seen = (o) => { const b = o.getBoundingClientRect(); return b.top >= box.top - 0.5 && b.bottom <= box.bottom + 0.5; };
   const chosen = options.filter((o) => o.getAttribute("aria-selected") === "true"), on = list.querySelectorAll(".active");
   const active = document.getElementById(list.getAttribute("aria-activedescendant"));
   if (on.length !== 1 || on[0] !== active) throw new Error("the option the keyboard is on is not the one marked");
-  return { top: box.top, bottom: box.bottom, left: box.left, right: box.right, under: at.bottom, window: [innerWidth, innerHeight],
+  return { top: box.top, bottom: box.bottom, left: box.left, right: box.right, under: at.bottom, above: at.top, window: [innerWidth, innerHeight],
+           shown: options.filter(seen).length, button: [at.left, at.right], controls: button.getAttribute("aria-controls"),
            scroll: list.scrollTop, most: list.scrollHeight - list.clientHeight, values: options.map((o) => o.dataset.value),
            first: seen(options[0]), last: seen(options[options.length - 1]),
            chosen: chosen.map((o) => o.dataset.value), chosen_seen: chosen.every(seen), active: active.dataset.value, active_seen: seen(active),
@@ -517,13 +529,13 @@ STATE = """() => {
 }"""
 
 
-def state(page):
-    return page.evaluate(STATE)
+def state(page, picker=CHAT):
+    return page.evaluate(STATE, [LISTS[picker], picker])
 
 
-def closed(page):
+def closed(page, picker=CHAT):
     """The list is out of the page, and the button says so."""
-    return page.locator(LIST).count() == 0 and page.get_attribute(CHAT, "aria-expanded") == "false"
+    return page.locator(LISTS[picker]).count() == 0 and page.get_attribute(picker, "aria-expanded") == "false"
 
 
 def test_the_chats_picker_is_a_button_and_a_list_of_the_pages_own_with_both_providers_grouped_alike(browser):
@@ -744,4 +756,362 @@ def test_the_list_stays_open_where_it_is_scrolled_to_when_the_model_list_arrives
     page.keyboard.press("Enter")
     page.wait_for_function("world.calls.length === 1")
     assert saved(page) == [["assistant_set_model", ""]] and closed(page) and not page.errors
+    page.close()
+
+
+# ---- the wizard's list: the same list, by a picker that sits low on a page that is drawn again under it ---------
+WIZARD_LIST = LISTS[WIZARD]
+WIZARD_VALUES = [*(m["id"] for m in MANY), "__other"]   # the options' values, top to bottom: no "Default model" here
+MANY_SHAPE = [["Claude Sonnet · Balanced speed and quality", [m["name"] for m in MANY[:15]]],
+              ["OpenAI GPT · OpenAI models served by Bedrock", [m["name"] for m in MANY[15:]]], OTHER]
+# What the checks answer in the app: four rows above the picker, which put it in the lower half of a short window.
+CHECKS = [{"key": key, "label": label, "ok": True, "blocking": True, "detail": "Found", "fix": ""}
+          for key, label in (("cli", "AWS CLI"), ("docker", "Docker is running"), ("arm", "Docker can build ARM64 images"), ("model", "Bedrock model access"))]
+SMALLEST = {"width": 900, "height": 600}   # the app's smallest window (min_size in desktop/app.py)
+
+
+def checked(page):
+    """The models the wizard has run its checks with, in order. The first is the check made as the step opens."""
+    calls = page.evaluate("world.calls")
+    assert all(name == "setup_check_requirements" for name, _ in calls), calls
+    return [model_id for _, model_id in calls]
+
+
+def attached(at):
+    """The open list is by its button: right under it or right above it, and all of it inside the window."""
+    by = at["under"] <= at["top"] <= at["under"] + 8 or at["above"] - 8 <= at["bottom"] <= at["above"]
+    return by and at["top"] >= 0 and at["bottom"] <= at["window"][1] and at["left"] >= 0 and at["right"] <= at["window"][0]
+
+
+def wizard_open(page):
+    return page.is_visible("#setup") and page.evaluate("window.Setup.isOpen()")
+
+
+def test_the_wizards_picker_is_a_button_and_a_list_of_the_pages_own_with_the_groups_its_select_had(browser):
+    page = open_app(browser, models=ALL, default=ERGO)
+    to_wizard(page)
+    # No <select> on the step: a button named "Default model", as wide as its field, that says what is chosen
+    # and that it opens a list.
+    assert page.locator("#setup-body select").count() == 0 and page.eval_on_selector(WIZARD, "(el) => el.tagName") == "BUTTON"
+    assert page.get_by_role("button", name="Default model", exact=True).count() == 1 and page.inner_text(WIZARD) == "Amazon Ergo 1.0"
+    assert page.get_attribute(WIZARD, "aria-haspopup") == "listbox" and closed(page, WIZARD)
+    edges = "(el) => { const b = el.getBoundingClientRect(); return [b.left, b.right]; }"
+    assert page.eval_on_selector(WIZARD, edges) == page.eval_on_selector(".su-model .field", edges)
+
+    page.click(WIZARD)
+    assert page.get_attribute(WIZARD, "aria-expanded") == "true" and page.get_attribute(WIZARD, "aria-controls") == "su-model-list"
+    assert page.get_by_role("listbox", name="Default model").count() == 1
+    # Top to bottom, what the <select> had: a group for each Claude family, the two other providers', "Other model id…".
+    said = chat_list(page, WIZARD)
+    assert said["shape"] == [*WIZARD_CLAUDE, WIZARD_OPENAI, WIZARD_AMAZON, OTHER]
+    for heading, labels in said["shape"][:-1]:   # each group is named by its heading
+        group = page.get_by_role("group", name=heading, exact=True)
+        assert group.count() == 1 and group.get_by_role("option").count() == len(labels)
+    # Every option says whether it is the chosen one, and one is.
+    assert page.locator(f'{WIZARD_LIST} [role="option"]:not([aria-selected="true"]):not([aria-selected="false"])').count() == 0
+    assert said["chosen"] == ERGO and said["group"] == WIZARD_AMAZON[0]
+    assert page.get_by_role("option", selected=True).inner_text() == "Amazon Ergo 1.0"
+    # With room under the button the list is there, starting at the button's left edge and at least as wide.
+    at = state(page, WIZARD)
+    assert attached(at) and at["under"] <= at["top"] and at["chosen_seen"] and at["focus"] == "su-model-list", at
+    assert at["left"] == pytest.approx(at["button"][0], abs=0.5) and at["right"] >= at["button"][1] - 0.5, at
+    # A heading is not a choice: a click on one does nothing.
+    page.click(f'{WIZARD_LIST} [role="group"] > :not([role="option"]) >> nth=1')
+    assert page.locator(WIZARD_LIST).count() == 1 and checked(page) == [ERGO]
+    page.keyboard.press("Escape")
+    assert closed(page, WIZARD)
+
+    # The field's name is the button's label: a click on it is a click on the button. The notes under it are not.
+    page.click('label[for="su-model-pick"]')
+    assert page.locator(WIZARD_LIST).count() == 1
+    page.click('label[for="su-model-pick"]')
+    assert closed(page, WIZARD)
+    page.click(".su-model small >> nth=1")
+    assert closed(page, WIZARD) and checked(page) == [ERGO] and not page.errors
+    page.close()
+
+
+def test_thirty_models_in_the_smallest_window_open_above_the_button_and_scroll_both_ways_as_often_as_asked(browser):
+    page = open_app(browser, models=MANY, default=DEEP, checks=CHECKS, **SMALLEST)
+    to_wizard(page)
+    page.wait_for_selector(".su-check.pending", state="detached")
+    assert shape(page, WIZARD) == MANY_SHAPE
+    page.click(WIZARD)
+    at = state(page, WIZARD)
+    # The picker is low in the window, so the list is above the button: all of it inside the window, and shorter
+    # than its thirty models, so it scrolls inside itself.
+    assert at["window"] == [900, 600] and at["under"] > 300 and attached(at) and at["bottom"] <= at["above"], at
+    assert at["shown"] >= 4 and at["most"] > 500 and at["values"] == WIZARD_VALUES, at
+    # It opens on the chosen option: marked, in view, and where the keyboard is. The keyboard is in the list.
+    assert at["chosen"] == [DEEP] and at["chosen_seen"] and at["active"] == DEEP and at["focus"] == "su-model-list", at
+    assert at["scroll"] > 0 and not at["first"], at
+    # It is in front of the wizard, which covers the page: its corners and its middle are the list's.
+    on = page.evaluate("""([s, at]) => [[at.left + 4, at.top + 4], [at.right - 4, at.top + 4], [at.left + 4, at.bottom - 4], [at.right - 4, at.bottom - 4],
+                                        [(at.left + at.right) / 2, (at.top + at.bottom) / 2]]
+                                       .map(([x, y]) => !!document.elementFromPoint(x, y)?.closest(s))""", [WIZARD_LIST, at])
+    assert on == [True] * 5
+
+    middle = ((at["left"] + at["right"]) / 2, (at["top"] + at["bottom"]) / 2)
+    page.mouse.move(*middle)
+    top, bottom = f"document.querySelector('{WIZARD_LIST}').scrollTop === 0", (
+        "(s) => { const l = document.querySelector(s); return l.scrollTop >= l.scrollHeight - l.clientHeight - 1; }")
+    page.mouse.wheel(0, -4000)   # up first, from where it opened
+    page.wait_for_function(top)
+    assert state(page, WIZARD)["first"]
+    for _ in range(3):   # to the bottom and back to the top, more than once
+        page.mouse.wheel(0, 4000)
+        page.wait_for_function(bottom, arg=WIZARD_LIST)
+        down = state(page, WIZARD)
+        assert down["last"] and not down["first"], down
+        page.mouse.wheel(0, -4000)
+        page.wait_for_function(top)
+        up = state(page, WIZARD)
+        assert up["first"] and not up["last"], up
+    # A little at a time, both ways, comes back to where it started.
+    for step in (120, 120, 120, -120, -120, -120):
+        before = state(page, WIZARD)["scroll"]
+        page.mouse.wheel(0, step)
+        page.wait_for_function("([s, to]) => document.querySelector(s).scrollTop === to", arg=[WIZARD_LIST, before + step])
+    # Scrolling chose nothing and moved nothing else: the list is where it was, open, and nothing was checked.
+    after = state(page, WIZARD)
+    assert (after["scroll"], after["top"], after["bottom"]) == (0, at["top"], at["bottom"]) and after["chosen"] == [DEEP]
+    assert page.eval_on_selector(".setup-main", "(el) => el.scrollTop") == 0 and checked(page) == [DEEP]
+
+    # A click in the middle of the list lands on an option, not on the wizard behind it: that model is checked.
+    under = page.evaluate("([s, [x, y]]) => document.elementFromPoint(x, y).closest(`${s} [role='option']`)?.dataset.value", [WIZARD_LIST, middle])
+    assert under in WIZARD_VALUES[:-1] and under != DEEP
+    page.mouse.click(*middle)
+    page.wait_for_function("world.calls.length === 2")
+    assert checked(page) == [DEEP, under] and closed(page, WIZARD) and wizard_open(page) and not page.errors
+    page.close()
+
+
+def test_the_wizards_model_is_chosen_with_the_mouse_or_with_the_keyboard_alone(browser):
+    page = open_app(browser, models=MANY, checks=CHECKS, **SMALLEST)
+    to_wizard(page)
+    label = lambda text: page.wait_for_function("([s, t]) => document.querySelector(s)?.textContent === t", arg=[f"{WIZARD} span", text])
+    focused = lambda: page.evaluate("document.activeElement.id")
+    # The checks are back and the step is drawn again with them. The keyboard is still on the picker's button.
+    landed = lambda: page.wait_for_function("document.querySelectorAll('.su-check.ok').length === 4") and focused() == "su-model-pick"
+    assert landed() is False and page.inner_text(WIZARD) == "Claude Sonnet 5"   # nothing has put the keyboard there yet
+
+    # The mouse: a click on an option checks that model and closes the list. The keyboard is back on the button,
+    # and stays there while the step is drawn again around it.
+    pick(page, DEEP, WIZARD)
+    page.wait_for_function("world.calls.length === 2")
+    assert checked(page) == [SONNET, DEEP] and closed(page, WIZARD) and focused() == "su-model-pick"
+    label("GPT-8")
+    assert landed() and page.locator("#su-model").count() == 0
+
+    # The keyboard alone, from the button: Enter opens the list on the chosen option.
+    page.keyboard.press("Enter")
+    at = state(page, WIZARD)
+    assert at["focus"] == "su-model-list" and at["active"] == DEEP and at["active_seen"] and at["chosen"] == [DEEP], at
+    # Home and End go to the first and the last option, and the list goes with them.
+    page.keyboard.press("Home")
+    at = state(page, WIZARD)
+    assert at["active"] == WIZARD_VALUES[0] and at["first"] and at["scroll"] == 0, at
+    page.keyboard.press("End")
+    at = state(page, WIZARD)
+    assert at["active"] == "__other" and at["last"] and at["scroll"] == at["most"], at
+    # Up and Down go through every option, one at a time, and stop at the ends. The option the keyboard is on is in view.
+    for key, values in (("ArrowUp", [*WIZARD_VALUES[-2::-1], WIZARD_VALUES[0]]), ("ArrowDown", [*WIZARD_VALUES[1:], "__other"])):
+        for value in values:
+            page.keyboard.press(key)
+            at = state(page, WIZARD)
+            assert at["active"] == value and at["active_seen"] and attached(at), (key, value, at)
+    # Moving chose nothing.
+    assert at["chosen"] == [DEEP] and len(checked(page)) == 2
+    # Enter chooses the option the keyboard is on: checked, the list closed, the keyboard back on the button.
+    page.keyboard.press("Home")
+    page.keyboard.press("ArrowDown")
+    page.keyboard.press("Enter")
+    page.wait_for_function("world.calls.length === 3")
+    assert checked(page)[-1] == WIZARD_VALUES[1] and closed(page, WIZARD) and focused() == "su-model-pick"
+    label("Claude Sonnet 18")
+    assert landed()
+
+    # Space opens the list and chooses, too.
+    page.keyboard.press("Space")
+    assert state(page, WIZARD)["active"] == WIZARD_VALUES[1]
+    page.keyboard.press("ArrowDown")
+    page.keyboard.press("Space")
+    page.wait_for_function("world.calls.length === 4")
+    assert checked(page)[-1] == WIZARD_VALUES[2] and closed(page, WIZARD) and focused() == "su-model-pick"
+    label("Claude Sonnet 17")
+    assert landed()
+    # An arrow on the button opens the list, as it does a <select>. Choosing what is chosen already checks nothing.
+    page.keyboard.press("ArrowDown")
+    assert state(page, WIZARD)["active"] == WIZARD_VALUES[2] and state(page, WIZARD)["chosen"] == [WIZARD_VALUES[2]]
+    page.keyboard.press("Enter")
+    assert closed(page, WIZARD) and focused() == "su-model-pick"
+    pick(page, WIZARD_VALUES[2], WIZARD)   # and with the mouse
+    assert focused() == "su-model-pick" and len(checked(page)) == 4
+
+    # "Other model id…" by keyboard shows the "Model id" box with the cursor in it. Nothing is checked yet.
+    page.keyboard.press("ArrowUp")
+    page.keyboard.press("End")
+    page.keyboard.press("Enter")
+    assert closed(page, WIZARD) and focused() == "su-model" and page.inner_text(WIZARD) == OTHER and len(checked(page)) == 4
+    assert chosen(page, WIZARD) == "__other"
+    # Chosen again, it puts the cursor back in the box.
+    pick(page, "__other", WIZARD)
+    assert focused() == "su-model" and len(checked(page)) == 4
+    # An id typed there and confirmed with Enter is checked as typed, and the picker stays on "Other model id…".
+    page.fill("#su-model", CUSTOM)
+    page.press("#su-model", "Enter")
+    page.wait_for_function("world.calls.length === 5")
+    page.wait_for_function("document.querySelectorAll('.su-check.ok').length === 4")
+    assert checked(page)[-1] == CUSTOM and page.input_value("#su-model") == CUSTOM and page.inner_text(WIZARD) == OTHER
+    # A listed model after that takes the box away.
+    pick(page, DEEP, WIZARD)
+    page.wait_for_function("world.calls.length === 6")
+    assert checked(page)[-1] == DEEP and landed() and page.locator("#su-model").count() == 0 and page.inner_text(WIZARD) == "GPT-8"
+    assert wizard_open(page) and not page.errors
+    page.close()
+
+
+def test_escape_and_a_click_outside_close_the_wizards_list_check_nothing_and_leave_the_wizard_open(browser):
+    page = open_app(browser, models=MANY, default=DEEP, checks=CHECKS, **SMALLEST)
+    to_wizard(page)
+    page.wait_for_selector(".su-check.pending", state="detached")
+    # What the rest of the app hears of the keys pressed in the list.
+    page.evaluate("() => { window.heard = []; document.addEventListener('keydown', (e) => window.heard.push(e.key)); }")
+    focused = lambda: page.evaluate("document.activeElement.id")
+
+    # Escape: the list closes, the keyboard is back on the button, and the option it was on is not chosen.
+    page.click(WIZARD)
+    page.keyboard.press("ArrowUp")
+    page.keyboard.press("ArrowUp")
+    assert state(page, WIZARD)["active"] == WIZARD_VALUES[WIZARD_VALUES.index(DEEP) - 2]
+    page.keyboard.press("Escape")
+    assert closed(page, WIZARD) and focused() == "su-model-pick" and page.inner_text(WIZARD) == "GPT-8" and wizard_open(page)
+    assert page.evaluate("window.heard") == []   # the arrows and the Escape were the list's alone
+    # Opened again, it is on the chosen option, not on where the keyboard was left.
+    page.click(WIZARD)
+    assert state(page, WIZARD)["active"] == DEEP and state(page, WIZARD)["chosen"] == [DEEP]
+
+    # A click outside the list closes it. The click is its own: the keyboard is not pulled back to the button.
+    page.click(".setup-rail", position={"x": 130, "y": 400})   # an empty part of the wizard's side rail
+    assert closed(page, WIZARD) and focused() != "su-model-pick" and wizard_open(page)
+    # So does a click on the button.
+    page.click(WIZARD)
+    assert page.locator(WIZARD_LIST).count() == 1
+    page.click(WIZARD)
+    assert closed(page, WIZARD)
+    # Tab closes it and goes on from the button.
+    page.click(WIZARD)
+    page.keyboard.press("Tab")
+    assert closed(page, WIZARD) and focused() not in ("su-model-pick", "su-model-list")
+    assert page.evaluate("document.activeElement.closest('#setup') !== null")
+    # None of that chose a model, and the step is as it was.
+    assert checked(page) == [DEEP] and chosen(page, WIZARD) == DEEP and page.locator(".su-check.ok").count() == 4
+
+    # Leaving the step takes an open list with it, and so does closing the wizard. (Clicks made by the page, as a
+    # press of the mouse anywhere outside the list has closed it already.)
+    page.click(WIZARD)
+    page.evaluate("""document.querySelector('.setup-foot [data-go="account"]').click()""")
+    page.wait_for_selector("#su-profile")
+    assert page.locator(WIZARD_LIST).count() == 0
+    page.click('.setup-foot [data-go="requirements"]:not([disabled])')
+    page.click(WIZARD)
+    assert page.locator(WIZARD_LIST).count() == 1 and state(page, WIZARD)["chosen"] == [DEEP]   # what was chosen came back with the step
+    page.evaluate("document.querySelector('#setup-close').click()")
+    assert page.locator(WIZARD_LIST).count() == 0 and page.is_hidden("#setup")
+    assert checked(page) == [DEEP] and not page.errors
+    page.close()
+
+
+def test_the_wizards_list_stays_open_where_it_is_scrolled_to_when_the_checks_land_under_it(browser):
+    # The last check comes back with something to fix, which makes its row taller and moves the picker down.
+    checks = [*CHECKS[:3], {**CHECKS[3], "ok": False, "blocking": False, "detail": "Not confirmed", "fix": "Enable access to the model in the Bedrock console. " * 4}]
+    page = open_app(browser, models=MANY, default=DEEP, checks=checks, **SMALLEST)
+    page.evaluate("() => { world.checking = new Promise((done) => { world.landed = done; }); }")   # the checks are kept back
+    to_wizard(page)
+    assert page.locator(".su-check.pending").count() == 4
+    page.eval_on_selector(WIZARD, "(el) => { el.dataset.was = 'here'; }")   # the button there is now
+    page.click(WIZARD)
+    for key in ("Home", "ArrowDown", "ArrowDown", "ArrowDown", "ArrowDown"):
+        page.keyboard.press(key)
+    middle = page.eval_on_selector(WIZARD_LIST, "(el) => { const b = el.getBoundingClientRect(); return [(b.left + b.right) / 2, (b.top + b.bottom) / 2]; }")
+    page.mouse.move(*middle)
+    page.mouse.wheel(0, 150)
+    page.wait_for_function("(s) => document.querySelector(s).scrollTop === 150", arg=WIZARD_LIST)
+    before = state(page, WIZARD)
+    assert attached(before) and before["scroll"] == 150 and before["active"] == WIZARD_VALUES[4] and before["chosen"] == [DEEP], before
+
+    page.evaluate("world.landed()")
+    page.wait_for_selector(".su-check.warn")
+    assert page.locator(".su-check.pending").count() == 0 and page.get_attribute(WIZARD, "data-was") is None   # drawn again: a new button
+    after = state(page, WIZARD)
+    # Still open, scrolled to the same place, with the keyboard in it and on the same option.
+    assert after["expanded"] == "true" and after["controls"] == "su-model-list" and after["focus"] == "su-model-list", after
+    assert (after["scroll"], after["active"], after["chosen"], after["values"]) == (150, WIZARD_VALUES[4], [DEEP], WIZARD_VALUES), after
+    # And by the new button, which is not where the old one was.
+    assert after["above"] > before["above"] + 10 and attached(after) and after["bottom"] > before["bottom"] + 10, (before, after)
+    # It works as before: it scrolls back up, and an option is chosen from it.
+    page.keyboard.press("Home")
+    assert state(page, WIZARD)["scroll"] == 0 and state(page, WIZARD)["first"]
+    page.keyboard.press("Enter")
+    page.wait_for_function("world.calls.length === 2")
+    assert checked(page) == [DEEP, WIZARD_VALUES[0]] and closed(page, WIZARD) and not page.errors
+    page.close()
+
+
+def test_the_wizards_list_follows_its_button_when_the_page_scrolls_or_the_window_changes_and_closes_when_the_button_is_gone(browser):
+    page = open_app(browser, models=MANY, default=DEEP, checks=CHECKS, height=340)
+    to_wizard(page)
+    page.wait_for_selector(".su-check.pending", state="detached")
+    scroll = lambda top: page.eval_on_selector(".setup-main", "(el, top) => { el.scrollTop = top; return el.scrollTop; }", top)
+    frame = lambda: page.evaluate("() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))")
+    # A window so short that the step scrolls. Scrolled to its end, the picker is near the top of the window and
+    # the room is under the button: the list opens there, though not all of it fits, and is as tall as that room.
+    assert scroll(10_000) > 100
+    page.click(WIZARD)
+    low = state(page, WIZARD)
+    assert attached(low) and low["under"] <= low["top"] and low["above"] < 150 and low["bottom"] - low["top"] < 330, low
+    assert low["chosen_seen"] and low["shown"] >= 4, low
+
+    # The step scrolled back to its top takes the button down the window, and the list with it: above it now.
+    page.keyboard.press("Home")
+    assert scroll(0) == 0
+    frame()
+    high = state(page, WIZARD)
+    assert high["above"] > low["above"] + 100 and attached(high) and high["bottom"] <= high["above"], (low, high)
+    assert high["focus"] == "su-model-list" and high["active"] == WIZARD_VALUES[0] and high["expanded"] == "true", high
+    # A taller window: it stays by the button, and takes the room there is now.
+    page.set_viewport_size({"width": 1000, "height": 700})
+    frame()
+    tall = state(page, WIZARD)
+    assert tall["window"] == [1000, 700] and attached(tall) and tall["bottom"] - tall["top"] > high["bottom"] - high["top"], (high, tall)
+    # A window that ends well above the button: with nothing to be by, the list closes. Nothing was chosen.
+    page.set_viewport_size({"width": 1000, "height": 200})
+    page.wait_for_selector(WIZARD_LIST, state="detached")
+    assert page.get_attribute(WIZARD, "aria-expanded") == "false" and checked(page) == [DEEP] and wizard_open(page) and not page.errors
+    page.close()
+
+
+def test_the_wizard_shows_an_id_the_list_does_not_have_and_takes_one_when_the_list_cannot_be_read(browser):
+    # A saved id the list does not have is in the "Model id" box, and the picker is on "Other model id…".
+    page = open_app(browser, models=MANY, default=CUSTOM)
+    to_wizard(page)
+    assert page.inner_text(WIZARD) == OTHER and page.input_value("#su-model") == CUSTOM
+    said = chat_list(page, WIZARD)
+    assert said["shape"] == MANY_SHAPE and said["chosen"] == "__other" and said["group"] is None
+    assert checked(page) == [CUSTOM] and not page.errors
+    page.close()
+
+    # The list could not be read: the picker says so, still offers "Other model id…", and the box is there.
+    page = open_app(browser, models=[], error="AccessDeniedException: not allowed to list models")
+    to_wizard(page)
+    assert page.eval_on_selector(WIZARD, "(el) => el.tagName") == "BUTTON" and page.inner_text(WIZARD) == OTHER
+    assert "Couldn't list the models (AccessDeniedException: not allowed to list models). Enter a model id instead." in page.inner_text(".su-model small >> nth=0")
+    assert page.input_value("#su-model") == SONNET and page.get_attribute("#su-model", "placeholder") == PLACEHOLDER
+    assert shape(page, WIZARD) == [OTHER] and chosen(page, WIZARD) == "__other"
+    pick(page, "__other", WIZARD)   # the one choice there is: the cursor goes to the box
+    assert page.evaluate("document.activeElement.id") == "su-model"
+    page.fill("#su-model", CUSTOM)
+    page.press("#su-model", "Enter")
+    page.wait_for_function("world.calls.length === 2")
+    assert checked(page) == [SONNET, CUSTOM] and not page.errors
     page.close()
