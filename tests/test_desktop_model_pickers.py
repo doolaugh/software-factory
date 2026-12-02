@@ -1,8 +1,9 @@
 """The four model pickers (the setup wizard's, a project's, the chat's and Settings' default) group
-the models by provider: the Claude models, then the OpenAI ones in an "OpenAI GPT" group, then
-"Other model id…". Three of them are a <select>, with the Claude models as they always were. The
-chat's is a button and a list the page draws itself, with the Claude models under an "Anthropic
-Claude" heading like the other provider's; the second half of this file is about that list. The real
+the models by provider: the Claude models, then the OpenAI ones in an "OpenAI GPT" group, then the
+Amazon Ergo ones in an "Amazon Ergo" group, then "Other model id…". Three of them are a <select>,
+with the Claude models as they always were. The chat's is a button and a list the page draws itself,
+with the Claude models under an "Anthropic Claude" heading like the other providers'; the second half
+of this file is about that list. The real
 index.html, app.js, setup.js, factory.js and assistant.js in a headless Chromium with the Python side
 stubbed. Skipped where Playwright has no browser to run."""
 
@@ -34,12 +35,22 @@ OPENAI = [model(GPT, "GPT-6.2 Sol", "gpt", provider="openai"),
 # also see that the pickers group by `provider` and keep each group in the order received.
 MIXED = CLAUDE[:2] + OPENAI[:1] + CLAUDE[2:] + OPENAI[1:]
 
+# Amazon Ergo, as the backend lists it from its inference profiles. ALL has one Ergo entry before every other
+# model and the rest after them, for the same reason.
+ERGO = "us.amazon.ergo-1.0"
+AMAZON = [model(ERGO, "Amazon Ergo 1.0", "ergo", provider="amazon"),
+          model("global.amazon.ergo-2.0", "Amazon Ergo 2.0", "ergo", provider="amazon"),
+          model("us.amazon.ergo-0.9", "Amazon Ergo 0.9", "ergo", provider="amazon", legacy=True)]
+ALL = AMAZON[:1] + MIXED + AMAZON[1:]
+
 CLAUDE_LABELS = ["Claude Opus 4.7", "Claude Sonnet 5", "Claude Sonnet 5 · global routing", "Claude Sonnet 4.5 (legacy)", "Claude Haiku 4.5"]
 OPENAI_LABELS = ["GPT-6.2 Sol", "GPT-6.1 (legacy)", "GPT-6.2 · global routing"]
 WIZARD_CLAUDE = [["Claude Opus · Strongest reasoning", CLAUDE_LABELS[:1]],
                  ["Claude Sonnet · Balanced speed and quality", CLAUDE_LABELS[1:4]],
                  ["Claude Haiku · Fastest and cheapest", CLAUDE_LABELS[4:]]]
 WIZARD_OPENAI = ["OpenAI GPT · OpenAI models served by Bedrock", OPENAI_LABELS]
+AMAZON_LABELS = ["Amazon Ergo 1.0", "Amazon Ergo 2.0 · global routing", "Amazon Ergo 0.9 (legacy)"]
+WIZARD_AMAZON = ["Amazon Ergo · Amazon models served by Bedrock", AMAZON_LABELS]
 DEFAULT, OTHER = "Default model (Claude Sonnet 5)", "Other model id…"
 PLACEHOLDER = "Bedrock model id or inference profile"
 
@@ -336,6 +347,149 @@ def test_settings_takes_a_gpt_model_as_the_default_and_shows_a_saved_one_in_its_
     assert chosen(page, SETTINGS) == GPT
     assert shape(page, SETTINGS) == [*CLAUDE_LABELS, ["OpenAI GPT", OPENAI_LABELS]]   # in the list, so not added on its own above it
     assert page.eval_on_selector(SETTINGS, "(el) => el.selectedOptions[0].parentElement.label") == "OpenAI GPT"
+    page.close()
+
+
+# ---- Amazon Ergo: a third provider's models, in a group after OpenAI's ----------------------------------------
+# The name of the group the chosen option of a <select> is in.
+GROUP = "(el) => el.selectedOptions[0].parentElement.label"
+
+
+@pytest.mark.parametrize("picker", OPEN)
+def test_ergo_models_are_one_group_after_the_openai_ones_and_before_other(browser, picker):
+    page = open_app(browser, models=ALL)
+    OPEN[picker](page)
+    expected = {WIZARD: [*WIZARD_CLAUDE, WIZARD_OPENAI, WIZARD_AMAZON, OTHER],
+                PROJECT: [DEFAULT, *CLAUDE_LABELS, ["OpenAI GPT", OPENAI_LABELS], ["Amazon Ergo", AMAZON_LABELS], OTHER],
+                CHAT: [DEFAULT, ["Anthropic Claude", CLAUDE_LABELS], ["OpenAI GPT", OPENAI_LABELS], ["Amazon Ergo", AMAZON_LABELS], OTHER],
+                SETTINGS: [*CLAUDE_LABELS, ["OpenAI GPT", OPENAI_LABELS], ["Amazon Ergo", AMAZON_LABELS]]}[picker]
+    got = shape(page, picker)
+    assert got == expected
+    # One group has every Ergo entry, and no other group, a "Claude" one least of all, has any.
+    groups = [g for g in got if isinstance(g, list)]
+    assert [g[0] for g in groups if any("Ergo" in label for label in g[1])] == [expected[-1 if picker == SETTINGS else -2][0]]
+    assert not any("Ergo" in g for g in got if isinstance(g, str))
+    assert chosen(page, picker) == (SONNET if picker in (WIZARD, SETTINGS) else "")   # nothing but the list changed
+    assert not page.errors
+    page.close()
+
+    # With no OpenAI model in the list the Ergo group follows the Claude models, and there is no OpenAI group.
+    page = open_app(browser, models=AMAZON[1:] + CLAUDE + AMAZON[:1])
+    OPEN[picker](page)
+    labels = AMAZON_LABELS[1:] + AMAZON_LABELS[:1]   # in the order the list arrived in
+    expected = {WIZARD: [*WIZARD_CLAUDE, [WIZARD_AMAZON[0], labels], OTHER], PROJECT: [DEFAULT, *CLAUDE_LABELS, ["Amazon Ergo", labels], OTHER],
+                CHAT: [DEFAULT, ["Anthropic Claude", CLAUDE_LABELS], ["Amazon Ergo", labels], OTHER],
+                SETTINGS: [*CLAUDE_LABELS, ["Amazon Ergo", labels]]}[picker]
+    assert shape(page, picker) == expected and "OpenAI" not in markup(page, picker)
+    assert not page.errors
+    page.close()
+
+
+@pytest.mark.parametrize("picker", OPEN)
+def test_a_list_with_no_ergo_model_has_no_amazon_group(browser, picker):
+    page = open_app(browser)
+    OPEN[picker](page)
+    html = markup(page, picker)
+    assert "Amazon" not in html and "Ergo" not in html and "amazon" not in html
+    page.close()
+
+    # Only "openai" and "amazon" have a group of their own: an entry of any other provider is a Claude one, as before.
+    page = open_app(browser, models=[{"provider": "mistral", **m} for m in MIXED])
+    OPEN[picker](page)
+    assert markup(page, picker) == html
+    assert not page.errors
+    page.close()
+
+
+def test_the_wizard_takes_an_ergo_model_and_shows_a_saved_one_in_its_group(browser):
+    page = open_app(browser, models=ALL)
+    to_wizard(page)
+    page.select_option(WIZARD, ERGO)
+    page.wait_for_function("world.calls.length === 2")
+    assert saved(page) == [["setup_check_requirements", ERGO]]   # checked like any other model
+    page.wait_for_selector(".su-check.pending", state="detached")
+    assert chosen(page, WIZARD) == ERGO and page.locator("#su-model").count() == 0
+    assert page.eval_on_selector(WIZARD, GROUP) == WIZARD_AMAZON[0]
+    note = page.inner_text(".su-model small >> nth=0")
+    assert f"Amazon models served by Bedrock. Inference profile {ERGO}." in note and "Claude" not in note and "OpenAI" not in note
+    assert not page.errors
+    page.close()
+
+    page = open_app(browser, models=ALL, default=ERGO)
+    to_wizard(page)
+    assert chosen(page, WIZARD) == ERGO and page.locator("#su-model").count() == 0
+    assert page.eval_on_selector(WIZARD, GROUP) == WIZARD_AMAZON[0]
+    assert "Amazon models served by Bedrock." in page.inner_text(".su-model small >> nth=0")
+    page.close()
+
+
+def test_a_project_takes_an_ergo_model_and_shows_a_saved_one_in_its_group(browser):
+    page = open_app(browser, models=ALL)
+    to_project(page)
+    page.select_option(PROJECT, ERGO)
+    assert page.locator('#f-settings-form input[name="model_id"]').count() == 0
+    page.click('#f-settings-form button[type="submit"]')
+    page.wait_for_function("world.calls.length === 1")
+    assert saved(page) == [["factory_save_project", ERGO]]
+    assert not page.errors
+    page.close()
+
+    page = open_app(browser, models=ALL, project=ERGO)
+    to_project(page)
+    assert chosen(page, PROJECT) == ERGO and page.locator('#f-settings-form input[name="model_id"]').count() == 0
+    assert page.eval_on_selector(PROJECT, GROUP) == "Amazon Ergo"
+    page.close()
+
+
+def test_the_chat_takes_an_ergo_model_and_shows_a_saved_one_in_its_group(browser):
+    page = open_app(browser, models=ALL)
+    to_chat(page)
+    pick(page, ERGO)
+    page.wait_for_function("world.calls.length === 1")
+    assert saved(page) == [["assistant_set_model", ERGO]]
+    page.wait_for_function("(s) => document.querySelector(s).textContent === 'Amazon Ergo 1.0'", arg=f"{CHAT} span")   # the button says what is chosen
+    assert chosen(page, CHAT) == ERGO and page.is_hidden("#as-model-id")
+    assert not page.errors
+    page.close()
+
+    page = open_app(browser, models=ALL, chat=ERGO)
+    to_chat(page)
+    assert page.inner_text(CHAT) == "Amazon Ergo 1.0" and page.is_hidden("#as-model-id")
+    said = chat_list(page)
+    assert said["chosen"] == ERGO and said["group"] == "Amazon Ergo"
+    # The group is named by its heading like the other two, and its heading looks like theirs.
+    page.click(CHAT)
+    group = page.get_by_role("group", name="Amazon Ergo", exact=True)
+    assert group.count() == 1 and group.get_by_role("option").count() == 3
+    assert page.get_by_role("option", selected=True).inner_text() == "Amazon Ergo 1.0"
+    looks = page.evaluate("""() => {
+      const style = (el) => { const s = getComputedStyle(el); return [...s].map((p) => `${p}: ${s.getPropertyValue(p)}`).join("; "); };
+      const heads = [...document.querySelectorAll('#as-model-list [role="group"] > :not([role="option"])')];
+      return { heads: heads.map((h) => h.textContent), styles: [...new Set(heads.map(style))].length,
+               lefts: [...new Set([...document.querySelectorAll('#as-model-list [role="option"]')].map((o) => o.getBoundingClientRect().left))].length };
+    }""")
+    assert looks == {"heads": ["Anthropic Claude", "OpenAI GPT", "Amazon Ergo"], "styles": 1, "lefts": 1}
+    assert not page.errors
+    page.close()
+
+
+def test_settings_takes_an_ergo_model_as_the_default_and_shows_a_saved_one_in_its_group(browser):
+    page = open_app(browser, models=ALL)
+    to_settings(page)
+    page.select_option(SETTINGS, ERGO)
+    page.wait_for_function("world.calls.length === 1")
+    assert saved(page) == [["factory_set_default_model", ERGO]]
+    page.wait_for_selector(f"{SETTINGS}:not([disabled])")
+    assert chosen(page, SETTINGS) == ERGO
+    assert "Agents now use Amazon Ergo 1.0" in page.inner_text("#toasts")
+    assert not page.errors
+    page.close()
+
+    page = open_app(browser, models=ALL, default=ERGO)
+    to_settings(page)
+    assert chosen(page, SETTINGS) == ERGO and page.eval_on_selector(SETTINGS, GROUP) == "Amazon Ergo"
+    # In the list, so not added on its own above it.
+    assert shape(page, SETTINGS) == [*CLAUDE_LABELS, ["OpenAI GPT", OPENAI_LABELS], ["Amazon Ergo", AMAZON_LABELS]]
     page.close()
 
 

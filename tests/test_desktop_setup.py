@@ -315,6 +315,97 @@ def test_gpt_oss_is_left_out_by_name_and_not_for_what_it_lacks():
     assert [m["id"] for m in setup_api.bedrock_models(renamed, profile, "us-east-1")] == ["us.openai.gpt-7.1-max"]
 
 
+def profiles(*ids, status="ACTIVE"):
+    return [{"inferenceProfileId": i, "status": status} for i in ids]
+
+
+# Amazon's side of Bedrock as it is today: Ergo is two inference profiles and no foundation model summary, and
+# the models that do have summaries are not for the pickers.
+AMAZON = [
+    {"modelId": "amazon.nova-pro-v1:0", "modelName": "Nova Pro", "providerName": "Amazon", "inputModalities": ["TEXT", "IMAGE", "VIDEO"],
+     "inferenceTypesSupported": ["ON_DEMAND"]},
+    {"modelId": "amazon.titan-embed-text-v2:0", "modelName": "Titan Text Embeddings V2", "providerName": "Amazon", "inputModalities": ["TEXT"],
+     "inferenceTypesSupported": ["ON_DEMAND"]},
+]
+ERGO_PROFILES = profiles("us.amazon.ergo-1.0", "global.amazon.ergo-1.0", "us.amazon.nova-pro-v1:0", "global.amazon.nova-2-lite-v1:0")
+ERGO = {"id": "us.amazon.ergo-1.0", "name": "Amazon Ergo 1.0", "family": "ergo", "version": "1.0", "scope": "us", "legacy": False,
+        "provider": "amazon"}
+
+
+def test_the_model_picker_lists_amazon_ergo_from_its_inference_profiles_alone():
+    """Bedrock has no foundation model summary for Ergo: no name, no modalities, no lifecycle status."""
+    assert setup_api.bedrock_models(AMAZON, ERGO_PROFILES, "us-east-1") == [ERGO]
+    assert setup_api.bedrock_models([], ERGO_PROFILES, "us-west-2") == [ERGO]             # with no summaries at all
+    assert setup_api.ergo_models(AMAZON, ERGO_PROFILES, "us-east-1") == [ERGO]
+    # The geography's profile, else the global one, as for every model.
+    assert setup_api.bedrock_models(AMAZON, profiles("global.amazon.ergo-1.0"), "us-east-1") == [
+        {**ERGO, "id": "global.amazon.ergo-1.0", "scope": "global"}]
+    assert setup_api.bedrock_models(AMAZON, ERGO_PROFILES, "eu-west-1") == [{**ERGO, "id": "global.amazon.ergo-1.0", "scope": "global"}]
+    assert setup_api.bedrock_models(AMAZON, profiles("eu.amazon.ergo-1.0", "us.amazon.ergo-1.0"), "eu-west-1") == [
+        {**ERGO, "id": "eu.amazon.ergo-1.0", "scope": "eu"}]
+    # Without a summary there is no bare id to call it by: another geography's profile is no way in.
+    assert setup_api.bedrock_models(AMAZON, profiles("eu.amazon.ergo-1.0"), "us-east-1") == []
+    # A profile that is not active gives no entry, and does not stand in the way of one that is.
+    assert setup_api.bedrock_models(AMAZON, profiles("us.amazon.ergo-1.0", "global.amazon.ergo-1.0", status="DEPRECATED"), "us-east-1") == []
+    mixed = profiles("us.amazon.ergo-1.0", status="DEPRECATED") + profiles("global.amazon.ergo-1.0")
+    assert [m["id"] for m in setup_api.bedrock_models(AMAZON, mixed, "us-east-1")] == ["global.amazon.ergo-1.0"]
+
+
+def test_ergo_is_known_by_the_shape_of_its_id_and_nothing_else_of_amazons_is_listed():
+    # A later version is listed without a change, with or without a revision at the end of its id.
+    later = profiles("us.amazon.ergo-2", "us.amazon.ergo-2.5-v1:0", "us.amazon.ergo-3:0", "us.amazon.ergo-10.1-v2", "us.amazon.ergo-4-1:0")
+    assert [(m["id"], m["name"], m["version"]) for m in setup_api.bedrock_models([], later, "us-east-1")] == [
+        ("us.amazon.ergo-10.1-v2", "Amazon Ergo 10.1", "10.1"),
+        ("us.amazon.ergo-4-1:0", "Amazon Ergo 4", "4"),
+        ("us.amazon.ergo-3:0", "Amazon Ergo 3", "3"),
+        ("us.amazon.ergo-2.5-v1:0", "Amazon Ergo 2.5", "2.5"),
+        ("us.amazon.ergo-2", "Amazon Ergo 2", "2"),
+    ]
+    # Amazon's other models have profiles, summaries, image input and on-demand use, and are not listed. Nor is
+    # an id that only begins like Ergo's, or Ergo's id under another provider.
+    others = profiles("us.amazon.nova-pro-v1:0", "us.amazon.nova-premier-v1:0", "global.amazon.nova-2-lite-v1:0", "us.amazon.titan-embed-text-v2:0",
+                      "us.amazon.ergo-1.0-lite", "us.amazon.ergo-1.0.1", "us.amazon.ergo-", "us.amazon.ergo-next", "us.amazon.ergonomic-1.0",
+                      "us.amazon.nova-ergo-1.0", "us.acme.amazon.ergo-1.0", "us.openai.ergo-1.0")
+    summaries = AMAZON + [{"modelId": p["inferenceProfileId"].partition(".")[2], "inputModalities": ["TEXT", "IMAGE"],
+                           "inferenceTypesSupported": ["ON_DEMAND"]} for p in others]
+    assert setup_api.bedrock_models(summaries, others, "us-east-1") == []
+    assert setup_api.bedrock_models(summaries, others + ERGO_PROFILES, "us-east-1") == [ERGO]
+
+
+def test_ergo_versions_are_listed_newest_first_after_every_claude_and_gpt_model():
+    two = PROFILES + ERGO_PROFILES + profiles("us.amazon.ergo-1.5", "global.amazon.ergo-1.5", "global.amazon.ergo-2.0")
+    got = setup_api.bedrock_models(AMAZON + OPENAI + CLAUDE, two, "us-east-1")
+    # What came before Ergo is what the list is without it.
+    assert got[:9] == setup_api.bedrock_models(OPENAI + CLAUDE, PROFILES, "us-east-1")
+    assert [m["provider"] for m in got] == ["anthropic"] * 3 + ["openai"] * 6 + ["amazon"] * 3
+    assert [(m["id"], m["name"], m["scope"]) for m in got[9:]] == [
+        ("global.amazon.ergo-2.0", "Amazon Ergo 2.0", "global"),
+        ("us.amazon.ergo-1.5", "Amazon Ergo 1.5", "us"),
+        ("us.amazon.ergo-1.0", "Amazon Ergo 1.0", "us"),
+    ]
+    assert all(m["family"] == "ergo" and not m["legacy"] and set(m) == set(ERGO) for m in got[9:])
+    # No id is listed twice, whatever is given twice.
+    doubled = setup_api.bedrock_models((AMAZON + OPENAI + CLAUDE) * 2, two * 2, "us-east-1")
+    assert doubled == got and len({m["id"] for m in got}) == len(got) == 12
+
+
+def test_a_foundation_model_summary_for_ergo_says_whether_it_is_legacy_and_nothing_about_its_input():
+    """Should Bedrock come to list Ergo as a foundation model, `legacy` is its, and the GPT rule on modalities is not applied."""
+    summaries = [
+        {"modelId": "amazon.ergo-1.0", "modelName": "Ergo", "providerName": "Amazon", "modelLifecycle": {"status": "LEGACY"}},   # no inputModalities
+        {"modelId": "amazon.ergo-2.0", "providerName": "Amazon", "inputModalities": ["TEXT"], "modelLifecycle": {"status": "ACTIVE"}},
+        {"modelId": "amazon.ergo-3.0", "providerName": "Amazon", "inferenceTypesSupported": ["ON_DEMAND"]},                      # no profile
+        {"modelId": "amazon.ergo-4.0", "providerName": "Amazon"},                                                                # no way to call it
+    ]
+    got = setup_api.bedrock_models(summaries + AMAZON, ERGO_PROFILES + profiles("us.amazon.ergo-2.0"), "us-east-1")
+    assert [(m["id"], m["name"], m["scope"], m["legacy"]) for m in got] == [
+        ("amazon.ergo-3.0", "Amazon Ergo 3.0", "region", False),
+        ("us.amazon.ergo-2.0", "Amazon Ergo 2.0", "us", False),
+        ("us.amazon.ergo-1.0", "Amazon Ergo 1.0", "us", True),
+    ]
+    assert got[2] == {**ERGO, "legacy": True}
+
+
 class ListedBedrock:
     """Bedrock's model listing. Like the other fakes it ignores the provider it is asked for, and it pages the profiles."""
 
@@ -335,12 +426,35 @@ def test_setup_lists_both_providers_models_once_each_and_keeps_claude_as_the_def
     monkeypatch.setattr(setup_api.boto3, "client", lambda service, **_: bedrock)
     api._save_config(region="us-east-1")
     got = api.setup_models()
-    assert bedrock.providers == ["Anthropic", "OpenAI"]
+    assert bedrock.providers == ["Anthropic", "OpenAI", "Amazon"]
     assert got["error"] == "" and got["models"] == setup_api.bedrock_models(CLAUDE + OPENAI, PROFILES, "us-east-1")
     ids = [m["id"] for m in got["models"]]
     assert len(ids) == len(set(ids)) == 9 and ids[0] == "us.anthropic.claude-fable-5-2" and ids[-1] == "us.openai.gpt-5.4"
     # Listing GPT models changes no default.
     assert got["current"] == setup_api.model_for_region("us-east-1") == setup_api.DEFAULT_MODEL == "us.anthropic.claude-sonnet-5"
+
+
+class BedrockWithErgo(ListedBedrock):
+    """Bedrock as it lists Ergo today. It answers each provider with that provider's summaries, so Amazon's has
+    Nova and Titan and nothing for Ergo, which is only among the inference profiles."""
+
+    def list_foundation_models(self, byProvider=None, **_):
+        self.providers.append(byProvider)
+        return {"modelSummaries": {"Anthropic": CLAUDE, "OpenAI": OPENAI, "Amazon": AMAZON}[byProvider]}
+
+    def list_inference_profiles(self, nextToken=None, **_):
+        return {"inferenceProfileSummaries": ERGO_PROFILES} if nextToken else {"inferenceProfileSummaries": PROFILES, "nextToken": "more"}
+
+
+def test_setup_lists_ergo_after_the_other_models_and_keeps_claude_as_the_default(api, monkeypatch):
+    bedrock = BedrockWithErgo()
+    monkeypatch.setattr(setup_api.boto3, "client", lambda service, **_: bedrock)
+    api._save_config(region="us-east-1")
+    got = api.setup_models()
+    assert bedrock.providers == ["Anthropic", "OpenAI", "Amazon"]          # Amazon's is asked for, should it come to have Ergo
+    assert got["error"] == "" and got["models"] == setup_api.bedrock_models(CLAUDE + OPENAI, PROFILES, "us-east-1") + [ERGO]
+    assert len(got["models"]) == 10
+    assert got["current"] == setup_api.DEFAULT_MODEL == "us.anthropic.claude-sonnet-5"
 
 
 def test_running_setup_again_starts_from_the_deployed_model(api, monkeypatch):

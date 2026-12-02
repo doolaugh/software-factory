@@ -323,7 +323,7 @@ def test_the_chat_and_setup_list_the_same_models_claude_and_then_gpt(origin, mon
     monkeypatch.setattr(assistant_api.boto3, "client", lambda service, **_: bedrock)
     api = Api(origin, [])
     got = api.assistant_models()
-    assert bedrock.providers == ["Anthropic", "OpenAI"]
+    assert bedrock.providers == ["Anthropic", "OpenAI", "Amazon"]
     # The Claude models are what they are in an account with no OpenAI ones, and the GPT ones follow, newest first.
     claude = setup_api.claude_models(Bedrock.FOUNDATION, Bedrock.PROFILES, "us-west-2")
     assert got["error"] == "" and got["models"][:6] == claude and all(m["provider"] == "anthropic" for m in claude)
@@ -340,6 +340,39 @@ def test_the_chat_and_setup_list_the_same_models_claude_and_then_gpt(origin, mon
     listed = Setup().setup_models()
     assert listed["models"] == got["models"] and listed["error"] == ""
     assert listed["current"] == "us.anthropic.claude-sonnet-5"          # the default is still Claude
+
+
+class BedrockWithErgo(BedrockWithGpt):
+    """Bedrock as it lists Amazon Ergo: two inference profiles and no foundation model summary. Amazon's other
+    models have both."""
+
+    FOUNDATION = BedrockWithGpt.FOUNDATION + [
+        {"modelId": "amazon.nova-pro-v1:0", "modelName": "Nova Pro", "inputModalities": ["TEXT", "IMAGE"], "inferenceTypesSupported": ["ON_DEMAND"]}]
+    PROFILES = BedrockWithGpt.PROFILES + [{"inferenceProfileId": i, "status": "ACTIVE"} for i in (
+        "us.amazon.ergo-1.0", "global.amazon.ergo-1.0", "us.amazon.nova-pro-v1:0")]
+
+
+def test_the_chat_and_setup_list_the_same_models_ergo_included(origin, monkeypatch):
+    bedrock = BedrockWithErgo()
+    monkeypatch.setattr(assistant_api.boto3, "client", lambda service, **_: bedrock)
+    api = Api(origin, [])
+    got = api.assistant_models()
+    assert bedrock.providers == ["Anthropic", "OpenAI", "Amazon"]
+    # Ergo is last, after what the list is without it.
+    before = setup_api.bedrock_models(BedrockWithGpt.FOUNDATION, BedrockWithGpt.PROFILES, "us-west-2")
+    assert got["error"] == "" and len(before) == 9 and got["models"] == before + [
+        {"id": "us.amazon.ergo-1.0", "name": "Amazon Ergo 1.0", "family": "ergo", "version": "1.0", "scope": "us", "legacy": False,
+         "provider": "amazon"}]
+
+    class Setup(setup_api.SetupApi):
+        def _config(self):
+            return dict(api.settings)
+
+    listed = Setup().setup_models()
+    assert listed["models"] == got["models"] and listed["error"] == ""
+    assert listed["current"] == "us.anthropic.claude-sonnet-5"          # the default is still Claude
+    # Its id is one the chat takes like any other.
+    assert api.assistant_set_model("us.amazon.ergo-1.0") == "us.amazon.ergo-1.0" == api.settings["assistant_model_id"]
 
 
 def test_the_chosen_model_is_saved_and_used_and_the_default_clears_it(origin):
