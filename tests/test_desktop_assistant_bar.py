@@ -52,7 +52,7 @@ MEASURE = """() => {
   };
   const ws = document.querySelector("#as-ws");
   return { height: document.querySelector(".as-bar").getBoundingClientRect().height, cut: ws.scrollWidth > ws.clientWidth,
-           label: box(".as-model label"), select: box("#as-model"), input: box("#as-model-id"), path: box("#as-ws"),
+           label: box(".as-model label"), picker: box("#as-model"), input: box("#as-model-id"), path: box("#as-ws"),
            history: history(box), reset: box("#as-reset") };
 }"""
 
@@ -65,8 +65,12 @@ def open_chat(browser, item="", scheme="light"):
     page.add_script_tag(path=str(UI / "assistant.js"))
     page.evaluate("(item) => window.Assistant.show('demo', document.querySelector('#host'), { item })", item)
     page.wait_for_function("document.querySelector('#as-ws').textContent && !document.querySelector('#as-ws').hidden")
+    # The chat puts the cursor in its message box a moment after it opens (skeleton() in assistant.js), and the
+    # cursor going there closes the picker's list: a test that opens the list waits for it first.
+    page.wait_for_function("document.activeElement?.id === 'as-input'")
     if not item:
-        page.wait_for_function("document.querySelector('#as-model').options.length > 3")   # the model list has loaded
+        # The model list has loaded: the default is named, where it was an id.
+        page.wait_for_function("document.querySelector('#as-model-value').textContent === 'Default model (Claude Sonnet 4.5)'")
     return page
 
 
@@ -77,7 +81,7 @@ def measure(page, width):
 
 def assert_fits(bar, width):
     """One row, in order, nothing over anything else, nothing past the panel's right edge."""
-    shown = [bar[part] for part in ("label", "select", "input", "path", "history", "reset") if bar[part]]
+    shown = [bar[part] for part in ("label", "picker", "input", "path", "history", "reset") if bar[part]]
     for left, right in zip(shown, shown[1:]):
         assert left["right"] <= right["left"] + 0.5, (width, bar)
     assert bar["reset"] and bar["reset"]["right"] <= width, (width, bar)
@@ -98,18 +102,19 @@ def test_the_dropdown_keeps_its_floor_and_the_path_then_the_label_give_way(brows
     bars = {w: measure(page, w) for w in WIDTHS}
     for width, bar in bars.items():
         assert_fits(bar, width)
-        assert bar["select"]["width"] >= FLOOR, (width, bar)
+        assert bar["picker"]["width"] >= FLOOR, (width, bar)
         assert bar["height"] == bars[900]["height"], (width, bar)
         # The path is the first to go: while any of it shows, the dropdown is as wide as with all the room.
         if bar["path"]:
-            assert bar["select"]["width"] == bars[900]["select"]["width"], (width, bar)
+            assert bar["picker"]["width"] == bars[900]["picker"]["width"], (width, bar)
         # The label goes only after the path has.
         assert bar["label"] or not bar["path"], (width, bar)
     assert bars[900]["path"] and not bars[900]["cut"] and bars[900]["label"]
     assert bars[900]["history"]["word"] and bars[260]["history"]["icon"]   # its word with all the room, an icon in the narrowest panel
     assert any(bar["path"] and bar["cut"] for bar in bars.values())
     assert not bars[400]["path"] and not bars[260]["path"] and not bars[260]["label"]
-    assert page.get_by_role("combobox", name="Model").count() == 1   # still named with its label hidden
+    assert page.get_by_role("button", name="Model", exact=True).count() == 1   # still named with its label hidden
+    assert page.locator(".as-bar select").count() == 0   # the picker is a button and a list of the page's own
 
     measure(page, 640)
     page.click("#as-ws")
@@ -120,7 +125,8 @@ def test_the_dropdown_keeps_its_floor_and_the_path_then_the_label_give_way(brows
 
 def test_the_other_model_id_box_keeps_the_same_floor_and_new_chat_stays_in(browser):
     page = open_chat(browser)
-    page.select_option("#as-model", "__other")
+    page.click("#as-model")
+    page.click('#as-model-list [role="option"][data-value="__other"]')
     page.fill("#as-model-id", "us.anthropic.claude-sonnet-5-5")
     bars = {w: measure(page, w) for w in WIDTHS}
     for width, bar in bars.items():
@@ -128,7 +134,42 @@ def test_the_other_model_id_box_keeps_the_same_floor_and_new_chat_stays_in(brows
         assert bar["height"] == bars[900]["height"], (width, bar)
         # Two 130px fields and "New chat" need about 390px; below that the fields share what there is.
         floor = FLOOR if width >= 400 else 56
-        assert bar["select"]["width"] >= floor and bar["input"]["width"] >= floor, (width, bar)
+        assert bar["picker"]["width"] >= floor and bar["input"]["width"] >= floor, (width, bar)
+    page.close()
+
+
+# The open list's box and the picker's, the window's size, and what is on top just inside the middle of each of the
+# list's edges and at its middle: "list" where that is the list itself.
+LIST = """() => {
+  const list = document.querySelector("#as-model-list"), b = list.getBoundingClientRect(), at = document.querySelector("#as-model").getBoundingClientRect();
+  const on = (x, y) => (document.elementFromPoint(x, y)?.closest("#as-model-list") ? "list" : "other");
+  const x = (b.left + b.right) / 2, y = (b.top + b.bottom) / 2;
+  return { left: b.left, right: b.right, top: b.top, bottom: b.bottom, under: at.bottom, picker: { left: at.left, width: at.width },
+           window: [innerWidth, innerHeight], scrolls: list.scrollHeight > list.clientHeight,
+           on: [on(x, b.top + 3), on(x, b.bottom - 3), on(b.left + 3, y), on(b.right - 3, y), on(x, y)] };
+}"""
+
+
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+def test_the_open_list_is_under_the_picker_and_neither_the_bar_nor_the_panel_clips_it(browser, scheme):
+    page = open_chat(browser, scheme=scheme)
+    # A panel that clips what is in it, as the app's does (.f-body), and is shorter than the list.
+    page.evaluate("() => Object.assign(document.querySelector('#host').style, { overflow: 'hidden', height: '120px' })")
+    for width in (900, 260):
+        closed = measure(page, width)
+        page.click("#as-model")
+        at = page.evaluate(LIST)
+        assert at["under"] <= at["top"] <= at["under"] + 8, (width, at)
+        assert at["bottom"] > 120 and at["on"] == ["list"] * 5, (width, at)   # past the panel's bottom edge, and all of it on top
+        assert at["left"] >= 0 and at["right"] <= at["window"][0] and at["bottom"] <= at["window"][1], (width, at)
+        assert at["left"] == pytest.approx(at["picker"]["left"], abs=0.5) and at["right"] - at["left"] >= at["picker"]["width"], (width, at)
+        if width == 260:
+            assert at["right"] > 260, at   # wider than the narrowest panel, and whole
+        assert not at["scrolls"], at   # five rows: all of them showing
+        # The bar is as it was with the list open, and again once it has closed.
+        assert measure(page, width) == closed
+        page.keyboard.press("Escape")
+        assert page.locator("#as-model-list").count() == 0 and measure(page, width) == closed
     page.close()
 
 

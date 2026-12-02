@@ -37,7 +37,8 @@
     models: null,         // assistant_models(): { models, error }, the list a project's model picker offers
     model: null,          // the assistant's own model id, "" while it follows the default; null until the chat has opened
     defaultModel: "",     // what it uses with none chosen: the agents' model
-    customModel: false,   // "Other model id…" chosen: a text box sits next to the list
+    customModel: false,   // "Other model id…" chosen: a text box sits next to the picker
+    modelActive: null,    // while the picker's list is open, the value of the option the keyboard is on
     suggestions: null,
     drafts: {},           // chat -> unsent text
     attached: {},         // chat -> screenshots waiting to go with the next message: [{ name, data }], data a data URL
@@ -77,6 +78,8 @@
   const HISTORY_TITLE = 120;   // the longest title assistant_history_rename takes
   const HISTORY_PAUSE = 200;   // ms without a keystroke before the History view searches for what was typed
   const HISTORY_ICON = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 5.7A5.5 5.5 0 1 1 2.8 9.9M2.9 2.6v3.2h3.2M8 5.2V8l1.9 1.3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  const MODEL_CHEVRON = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6.25 4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  const MODEL_OTHER = "__other";   // the list's "Other model id…": not a model id
   const SHOT_ICON = '<svg viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/><circle cx="5.75" cy="6.5" r="1.1" fill="currentColor"/><path d="m2.5 11.5 3.5-3 2.5 2 2-1.75 3 2.75" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>';
   const attached = (key = chatKey()) => A.attached[key] || (A.attached[key] = []);
   const dataBytes = (url) => Math.floor((url.length - url.indexOf(",") - 1) * 3 / 4);
@@ -272,44 +275,184 @@
   }
 
   // ---------------------------------------------------------------- model
-  /** Fill in the model picker: the same list, labels and grouping as a project's (modelFieldHtml in factory.js).
-      With `keep`, an id being typed in the "Other model id…" box is left alone. */
-  function renderModel(keep = false) {
-    const box = $("#as-model-box");
-    if (!box || A.model === null) return;
+  // The picker is a button in the bar (#as-model) and, while it is open, a list the page draws itself
+  // (#as-model-list). It is not a <select>: the open list of one is the system's own menu, which the page can
+  // neither style nor scroll. The list is a child of <body> at a fixed place under the button, so neither the
+  // bar nor the panel the chat is in can clip it, and it scrolls inside itself (.as-model-list in styles.css).
+  const modelList = () => document.getElementById("as-model-list");
+
+  /** What the picker offers, in the order it lists it. `rows` holds options ([value, label]) and groups of them
+      ({ heading, options }), `value` is the option that is chosen, and `custom` says that it is "Other model id…".
+      The list and the labels are a project's (modelFieldHtml in factory.js). Here every model is in a group named
+      after its provider, in the order the list arrived in, and a provider with no models has no group. */
+  function modelChoices() {
     const M = A.models;
     const list = M?.models || [];
     const selected = A.model;   // "" is the default model
     const name = (id) => list.find((m) => m.id === id)?.name || id;
     // A saved id the list doesn't have is shown in the "Other model id…" box, not dropped.
     const custom = A.customModel || (!!selected && !!M && !list.some((m) => m.id === selected));
-    const option = (value, label) => `<option value="${esc(value)}" ${!custom && value === selected ? "selected" : ""}>${esc(label)}</option>`;
-    const options = (models) => models.map((m) => option(m.id, `${m.name}${m.legacy ? " (legacy)" : ""}${m.scope === "global" ? " · global routing" : ""}`)).join("");
-    const openai = list.filter((m) => m.provider === "openai");
-    $("#as-model").innerHTML = `
-      ${option("", A.defaultModel ? `Default model (${name(A.defaultModel)})` : "Default model")}
-      ${options(list.filter((m) => m.provider !== "openai"))}${openai.length ? `<optgroup label="OpenAI GPT">${options(openai)}</optgroup>` : ""}
-      ${!M && selected ? option(selected, selected) : ""}
-      <option value="__other" ${custom ? "selected" : ""}>Other model id…</option>`;
+    const option = (m) => [m.id, `${m.name}${m.legacy ? " (legacy)" : ""}${m.scope === "global" ? " · global routing" : ""}`];
+    const group = (heading, models) => (models.length ? [{ heading, options: models.map(option) }] : []);
+    return { custom, value: custom ? MODEL_OTHER : selected, rows: [
+      ["", A.defaultModel ? `Default model (${name(A.defaultModel)})` : "Default model"],
+      ...group("Anthropic Claude", list.filter((m) => m.provider !== "openai")),
+      ...group("OpenAI GPT", list.filter((m) => m.provider === "openai")),
+      ...(!M && selected ? [[selected, selected]] : []),   // the list has not arrived yet: the model in use, by its id
+      [MODEL_OTHER, "Other model id…"],
+    ] };
+  }
+  const modelOptions = (rows) => rows.flatMap((row) => row.options || [row]);
+
+  /** Fill in the model picker: the button says what is chosen, and the list, if it is open, is drawn again where
+      it is. With `keep`, an id being typed in the "Other model id…" box is left alone. */
+  function renderModel(keep = false) {
+    const box = $("#as-model-box");
+    if (!box || A.model === null) return;
+    const M = A.models;
+    const { custom, value, rows } = modelChoices();
+    $("#as-model-value").textContent = modelOptions(rows).find(([v]) => v === value)?.[1] ?? value;
     const input = $("#as-model-id");
-    if (!keep || input.hidden) input.value = selected;
+    if (!keep || input.hidden) input.value = A.model;
     input.hidden = !custom;
     const note = $("#as-model-note");
     note.hidden = !M?.error;
     note.title = M?.error || "";
     box.hidden = false;
+    if (modelList()) paintModelList();
   }
 
-  /** The list or the "Other model id…" box changed: save the choice, or put the saved one back if it is refused. */
-  async function modelChanged(target) {
-    if (target.id === "as-model" && target.value === "__other") {
+  /** Draw the open list's rows. It stays scrolled to where it was, and the keyboard stays on the option it was
+      on if the list still has that one. */
+  function paintModelList() {
+    const list = modelList(), { value, rows } = modelChoices();
+    const values = modelOptions(rows).map(([v]) => v);
+    if (!values.includes(A.modelActive)) A.modelActive = values.includes(value) ? value : values[0];
+    let n = 0;
+    const option = ([v, label]) => `<div class="as-model-opt${v === A.modelActive ? " active" : ""}" role="option" id="as-model-opt-${n++}" aria-selected="${v === value}" data-value="${esc(v)}"><span class="t">${esc(label)}</span></div>`;
+    const scrolled = list.scrollTop;
+    list.innerHTML = rows.map((row, g) => (row.options
+      ? `<div role="group" aria-labelledby="as-model-group-${g}"><div class="as-model-head" id="as-model-group-${g}">${esc(row.heading)}</div>${row.options.map(option).join("")}</div>`
+      : option(row))).join("");
+    list.setAttribute("aria-activedescendant", list.querySelector(".as-model-opt.active").id);
+    if (placeModelList()) list.scrollTop = scrolled;
+  }
+
+  /** Put the open list under the button: at least as wide as the button, inside the window, and no taller than
+      the room the window has below the button (--room: .as-model-list in styles.css caps its height with it).
+      False, with the list closed, if the button is no longer on screen. */
+  function placeModelList() {
+    const list = modelList(), at = $("#as-model")?.getBoundingClientRect();
+    if (!list) return false;
+    if (!at?.width) { closeModelList(); return false; }
+    const gap = 5, edge = 8, top = at.bottom + gap;
+    list.style.left = "0";   // measured with all the room, then moved
+    list.style.top = `${top}px`;
+    list.style.minWidth = `${at.width}px`;
+    list.style.setProperty("--room", `${Math.max(0, window.innerHeight - top - edge)}px`);
+    list.style.left = `${Math.max(edge, Math.min(at.left, window.innerWidth - edge - list.offsetWidth))}px`;
+    return true;
+  }
+  const placeOpenModelList = () => void placeModelList();
+
+  /** Put the keyboard on an option of the open list and bring it into view: with its group's heading if it is
+      the first of a group, and with the top or the bottom of the list if it is the first or the last option. */
+  function setModelActive(option) {
+    const list = modelList(), options = [...list.querySelectorAll(".as-model-opt")];
+    list.querySelector(".as-model-opt.active")?.classList.remove("active");
+    option.classList.add("active");
+    A.modelActive = option.dataset.value;
+    list.setAttribute("aria-activedescendant", option.id);
+    const heading = option.previousElementSibling?.matches(".as-model-head") ? option.previousElementSibling : option;
+    const top = option === options[0] ? 0 : heading.offsetTop;
+    const bottom = option === options[options.length - 1] ? list.scrollHeight : option.offsetTop + option.offsetHeight;
+    if (top < list.scrollTop) list.scrollTop = top;
+    else if (bottom > list.scrollTop + list.clientHeight) list.scrollTop = bottom - list.clientHeight;
+  }
+
+  /** Open the list under the button, with the chosen option marked and in view, and the keyboard in the list. */
+  function openModelList() {
+    const button = $("#as-model");
+    if (!button || modelList()) return;
+    const list = document.createElement("div");
+    list.id = "as-model-list";
+    list.className = "as-model-list";
+    list.tabIndex = -1;
+    list.setAttribute("role", "listbox");
+    list.setAttribute("aria-label", "Model");
+    list.addEventListener("click", (e) => { const option = e.target.closest(".as-model-opt"); if (option) chooseModel(option.dataset.value); });
+    list.addEventListener("keydown", modelKey);
+    // The keyboard went somewhere else in the page (a click on the button is its own way of closing).
+    list.addEventListener("focusout", (e) => { if (e.relatedTarget && e.relatedTarget !== button && !list.contains(e.relatedTarget)) closeModelList(); });
+    document.body.append(list);
+    A.modelActive = modelChoices().value;
+    paintModelList();
+    if (!modelList()) return;
+    button.setAttribute("aria-expanded", "true");
+    button.setAttribute("aria-controls", list.id);
+    // The chosen option in the middle of the list, as far as the list scrolls.
+    const chosen = list.querySelector('.as-model-opt[aria-selected="true"]');
+    if (chosen) list.scrollTop = chosen.offsetTop - (list.clientHeight - chosen.offsetHeight) / 2;
+    list.focus({ preventScroll: true });
+    document.addEventListener("mousedown", modelOutside, true);
+    window.addEventListener("resize", placeOpenModelList);
+  }
+
+  /** Close the list, if it is open, without choosing. With `focus`, the keyboard goes back to the button. */
+  function closeModelList(focus = false) {
+    const list = modelList(), button = $("#as-model");
+    if (!list) return;
+    document.removeEventListener("mousedown", modelOutside, true);
+    window.removeEventListener("resize", placeOpenModelList);
+    list.remove();
+    A.modelActive = null;
+    button?.setAttribute("aria-expanded", "false");
+    button?.removeAttribute("aria-controls");
+    if (focus) button?.focus();
+  }
+
+  /** A press anywhere but in the list or on the button (or its label, which is a click on the button) closes the list. */
+  function modelOutside(e) {
+    if (!e.target.closest?.('#as-model-list, #as-model, label[for="as-model"]')) closeModelList();
+  }
+
+  /** Keys in the open list: Up and Down move through the options, Home and End go to the first and the last,
+      Enter or Space chooses, Escape closes the list (and nothing else: not the History view, not an item's panel),
+      and Tab closes it and moves on from the button. */
+  function modelKey(e) {
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    const options = [...e.currentTarget.querySelectorAll(".as-model-opt")];
+    const at = options.findIndex((o) => o.dataset.value === A.modelActive);
+    const to = { ArrowDown: Math.min(at + 1, options.length - 1), ArrowUp: Math.max(at - 1, 0), Home: 0, End: options.length - 1 }[e.key];
+    if (e.key === "Tab") return closeModelList(true);
+    if (to !== undefined) setModelActive(options[to]);
+    else if (e.key === "Enter" || e.key === " ") chooseModel(A.modelActive);
+    else if (e.key === "Escape") closeModelList(true);
+    else return;
+    e.preventDefault();
+    e.stopPropagation();
+  }
+
+  /** An option of the open list was chosen: the list closes, and a choice that is not the one already made is
+      saved. "Other model id…" puts the keyboard in its text box. */
+  function chooseModel(value) {
+    const was = modelChoices().value;
+    closeModelList(true);
+    if (value !== was) modelChanged(value, true);
+    else if (value === MODEL_OTHER) $("#as-model-id")?.focus();
+  }
+
+  /** A choice in the list (`listed`), or the "Other model id…" box left with an id in it: save it, or put the
+      saved one back if it is refused. */
+  async function modelChanged(value, listed = false) {
+    if (listed && value === MODEL_OTHER) {
       A.customModel = true;
       renderModel();
       return void $("#as-model-id")?.focus();
     }
-    const value = target.value.trim();
+    value = value.trim();
     A.customModel = false;
-    if (value || target.id === "as-model") {   // an emptied box is not a choice: "Default model" is in the list
+    if (value || listed) {   // an emptied box is not a choice: "Default model" is in the list
       try {
         const used = await call("assistant_set_model", value);
         A.model = value ? used : "";
@@ -321,6 +464,7 @@
   }
 
   function skeleton(el) {
+    closeModelList();   // it belongs to the bar that is about to be replaced
     const ws = '<button class="meta-link" id="as-ws" hidden title="Show the local checkout in Finder"></button>';
     // The path sits inside the spacer, so it only ever gets the room nothing else in the bar wants
     // (.as-ws-slot in styles.css). An item's compact bar is the same, without the model picker.
@@ -329,7 +473,7 @@
         <div class="as-bar${A.item ? " compact" : ""}">
           ${A.item ? "" : `<div class="as-model" id="as-model-box" title="The Bedrock model that answers, called in your AWS account" hidden>
             <label for="as-model">Model</label>
-            <select id="as-model" aria-label="Model"></select>
+            <button type="button" id="as-model" aria-label="Model" aria-haspopup="listbox" aria-expanded="false" aria-describedby="as-model-value"><span id="as-model-value"></span>${MODEL_CHEVRON}</button>
             <input id="as-model-id" class="code" placeholder="Bedrock model id or inference profile" spellcheck="false" autocomplete="off" aria-label="Model id" title="Any Bedrock model id or inference profile your account can call" hidden>
             <span class="as-model-note" id="as-model-note" hidden>Couldn't load the model list</span>
           </div>`}
@@ -398,7 +542,13 @@
       input.focus();
     });
     renderAttached();
-    $("#as-model-box")?.addEventListener("change", (e) => modelChanged(e.target));
+    $("#as-model-id")?.addEventListener("change", (e) => modelChanged(e.target.value));
+    const model = $("#as-model");
+    if (model) {
+      model.onclick = () => (modelList() ? closeModelList(true) : openModelList());
+      // As a <select> does: the arrows open the list too.
+      model.onkeydown = (e) => { if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); openModelList(); } };
+    }
     renderModel();
     $("#as-ws").onclick = () => call("assistant_reveal", A.project).catch(() => {});
     $("#as-reset").onclick = reset;
@@ -1014,7 +1164,7 @@
     loadSuggestions(project);
   }
 
-  function hide() { A.shown = false; clearTimeout(A.timer); closeHistory(); }
+  function hide() { A.shown = false; clearTimeout(A.timer); closeHistory(); closeModelList(); }
 
   /** Put text in the composer, e.g. from an item's "Ask the assistant" button. */
   function prefill(project, text, item = "") {
@@ -1028,6 +1178,7 @@
   // While a title is being renamed it only closes that text box, with the title as it was, and the view stays.
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape" || !A.shown || !A.history.open || !$("#as-history-view")?.getClientRects().length) return;
+    if (modelList()) return;   // the model picker's open list takes this Escape (modelKey)
     if (document.querySelector(".modal:not([hidden])") || window.Setup?.isOpen?.()) return;
     if (A.history.renaming && e.isComposing) return;   // the input method's own Escape
     e.preventDefault();

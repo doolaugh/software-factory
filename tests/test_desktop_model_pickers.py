@@ -1,8 +1,10 @@
 """The four model pickers (the setup wizard's, a project's, the chat's and Settings' default) group
-the models by provider: the Claude models as they always were, then the OpenAI ones in an
-"OpenAI GPT" group, then "Other model id…". The real index.html, app.js, setup.js, factory.js and
-assistant.js in a headless Chromium with the Python side stubbed. Skipped where Playwright has no
-browser to run."""
+the models by provider: the Claude models, then the OpenAI ones in an "OpenAI GPT" group, then
+"Other model id…". Three of them are a <select>, with the Claude models as they always were. The
+chat's is a button and a list the page draws itself, with the Claude models under an "Anthropic
+Claude" heading like the other provider's; the second half of this file is about that list. The real
+index.html, app.js, setup.js, factory.js and assistant.js in a headless Chromium with the Python side
+stubbed. Skipped where Playwright has no browser to run."""
 
 import json
 from pathlib import Path
@@ -43,7 +45,8 @@ PLACEHOLDER = "Bedrock model id or inference profile"
 
 # What the pages ask the Python side for (window.pywebview.api); anything else answers {}.
 # WORLD is the test's: the model list, and the model each picker starts on. `world.calls` keeps
-# what was saved, and `world.hold` keeps the model list back until `world.release()`.
+# what was saved, `world.hold` keeps the model list back until `world.release()`, and
+# `world.chat_listed` says that the chat has been given it.
 BRIDGE = """
 window.world = { calls: [], hold: null, release: null, ...WORLD };
 const said = (name, value) => { world.calls.push([name, value]); return value; };
@@ -63,7 +66,7 @@ const backend = {
   factory_default_model: async () => ({ model_id: world.default, live: true }),
   factory_set_default_model: async (id) => ({ model_id: said("factory_set_default_model", id), live: true }),
   factory_save_project: async (data) => { said("factory_save_project", data.model_id); return { project: { ...project, model_id: data.model_id } }; },
-  setup_models: listed, assistant_models: listed,
+  setup_models: listed, assistant_models: async () => { const list = await listed(); world.chat_listed = true; return list; },
   setup_state: async () => ({ profiles: ["work"], profile: "work", has_env_credentials: false, regions: ["us-east-1"], region: "us-east-1",
                               arn: "", model_id: world.default, alarm_email: "", deploy: { started: false, running: false, stages: [] } }),
   setup_use_account: async (profile, region) => ({ account: "1", arn: "arn:aws:iam::1:user/dev", profile, region, model_id: world.default,
@@ -79,12 +82,23 @@ window.pywebview = { api: new Proxy(backend, { get: (target, name) => target[nam
 # A <select>'s contents in order: an option is its text, a group is [its label, its options' texts].
 SHAPE = """(selector) => [...document.querySelector(selector).children].map((el) =>
   el.tagName === "OPTGROUP" ? [el.label, [...el.children].map((o) => o.textContent.trim())] : el.textContent.trim())"""
+# The same of the chat's open list, where a group is an element named by its heading. With it: the value of the
+# option marked as chosen, the name of the group that one is in (null for one in no group), and the list's markup.
+CHAT_LIST = """() => {
+  const list = document.querySelector("#as-model-list"), chosen = list.querySelectorAll('[role="option"][aria-selected="true"]');
+  const heading = (group) => group && document.getElementById(group.getAttribute("aria-labelledby")).textContent;
+  if (chosen.length !== 1) throw new Error(`${chosen.length} options are marked as chosen`);
+  return { shape: [...list.children].map((el) => el.getAttribute("role") === "group"
+             ? [heading(el), [...el.querySelectorAll('[role="option"]')].map((o) => o.textContent.trim())] : el.textContent.trim()),
+           chosen: chosen[0].dataset.value, group: heading(chosen[0].closest('[role="group"]')), html: list.innerHTML };
+}"""
 
 WIZARD, PROJECT, CHAT, SETTINGS = "#su-model-pick", "#f-settings-form select[data-model-pick]", "#as-model", "#set-model"
+LIST = "#as-model-list"   # the chat's list, in the page while it is open
 
 
-def open_app(browser, models=MIXED, default=SONNET, project="", chat="", hold=False):
-    page = browser.new_page(viewport={"width": 1300, "height": 800})
+def open_app(browser, models=MIXED, default=SONNET, project="", chat="", hold=False, height=800):
+    page = browser.new_page(viewport={"width": 1300, "height": height})
     page.errors = []
     page.on("pageerror", lambda e: page.errors.append(str(e)))
     world = {"models": models, "default": default, "project": project, "chat": chat}
@@ -108,11 +122,14 @@ def to_project(page):
     page.wait_for_function("(s) => document.querySelector(s)?.options.length > 2", arg=PROJECT)   # the model list has loaded
 
 
-def to_chat(page):
+def to_chat(page, loaded=True):
     page.click('[data-ftab="assistant"]')
-    page.wait_for_function("(s) => document.querySelector(s)?.options.length > 2", arg=CHAT)
+    page.wait_for_selector(CHAT)
+    if loaded:
+        page.wait_for_function("world.chat_listed")   # the model list has arrived
     # The chat puts the cursor in its message box a moment after it opens (skeleton() in assistant.js). A test
-    # that types elsewhere waits for that, or the cursor can move mid-fill and take the typing with it.
+    # that types elsewhere waits for that, or the cursor can move mid-fill and take the typing with it; and the
+    # cursor going there closes the picker's open list.
     page.wait_for_function("document.activeElement?.id === 'as-input'")
 
 
@@ -124,12 +141,36 @@ def to_settings(page):
 OPEN = {WIZARD: to_wizard, PROJECT: to_project, CHAT: to_chat, SETTINGS: to_settings}
 
 
+def chat_list(page):
+    """What the chat's list says (CHAT_LIST). It is opened for the reading, and closed again, unless it is open already."""
+    was_open = page.locator(LIST).count() == 1
+    if not was_open:
+        page.click(CHAT)
+    said = page.evaluate(CHAT_LIST)
+    if not was_open:
+        page.keyboard.press("Escape")
+        assert page.locator(LIST).count() == 0
+    return said
+
+
+def pick(page, value):
+    """Choose an option of the chat's list with the mouse."""
+    if page.locator(LIST).count() == 0:
+        page.click(CHAT)
+    page.click(f'{LIST} [role="option"][data-value="{value}"]')
+    assert page.locator(LIST).count() == 0
+
+
 def shape(page, picker):
-    return page.evaluate(SHAPE, picker)
+    return chat_list(page)["shape"] if picker == CHAT else page.evaluate(SHAPE, picker)
 
 
 def chosen(page, picker):
-    return page.eval_on_selector(picker, "(el) => el.value")
+    return chat_list(page)["chosen"] if picker == CHAT else page.eval_on_selector(picker, "(el) => el.value")
+
+
+def markup(page, picker):
+    return chat_list(page)["html"] if picker == CHAT else page.inner_html(picker)
 
 
 def saved(page):
@@ -139,14 +180,15 @@ def saved(page):
 
 
 @pytest.mark.parametrize("picker", OPEN)
-def test_a_list_of_claude_models_is_shown_as_it_always_was(browser, picker):
+def test_a_list_of_claude_models_has_no_openai_group(browser, picker):
+    """The three <select>s show such a list as they always did. The chat's list has its one heading."""
     page = open_app(browser, models=CLAUDE)
     OPEN[picker](page)
     expected = {WIZARD: [*WIZARD_CLAUDE, OTHER], PROJECT: [DEFAULT, *CLAUDE_LABELS, OTHER],
-                CHAT: [DEFAULT, *CLAUDE_LABELS, OTHER], SETTINGS: CLAUDE_LABELS}[picker]
+                CHAT: [DEFAULT, ["Anthropic Claude", CLAUDE_LABELS], OTHER], SETTINGS: CLAUDE_LABELS}[picker]
     assert shape(page, picker) == expected
     assert chosen(page, picker) == (SONNET if picker in (WIZARD, SETTINGS) else "")
-    html = page.inner_html(picker)
+    html = markup(page, picker)
     assert "OpenAI" not in html and ("<optgroup" in html) == (picker == WIZARD)
     assert not page.errors
     page.close()
@@ -154,7 +196,7 @@ def test_a_list_of_claude_models_is_shown_as_it_always_was(browser, picker):
     # An entry that says it is Anthropic's is the same as one that doesn't say.
     page = open_app(browser, models=[{**m, "provider": "anthropic"} for m in CLAUDE])
     OPEN[picker](page)
-    assert page.inner_html(picker) == html
+    assert markup(page, picker) == html
     page.close()
 
 
@@ -163,7 +205,8 @@ def test_openai_models_are_one_group_after_the_claude_ones_and_before_other(brow
     page = open_app(browser)
     OPEN[picker](page)
     expected = {WIZARD: [*WIZARD_CLAUDE, WIZARD_OPENAI, OTHER], PROJECT: [DEFAULT, *CLAUDE_LABELS, ["OpenAI GPT", OPENAI_LABELS], OTHER],
-                CHAT: [DEFAULT, *CLAUDE_LABELS, ["OpenAI GPT", OPENAI_LABELS], OTHER], SETTINGS: [*CLAUDE_LABELS, ["OpenAI GPT", OPENAI_LABELS]]}[picker]
+                CHAT: [DEFAULT, ["Anthropic Claude", CLAUDE_LABELS], ["OpenAI GPT", OPENAI_LABELS], OTHER],
+                SETTINGS: [*CLAUDE_LABELS, ["OpenAI GPT", OPENAI_LABELS]]}[picker]
     assert shape(page, picker) == expected
     assert chosen(page, picker) == (SONNET if picker in (WIZARD, SETTINGS) else "")   # nothing but the list changed
     assert not page.errors
@@ -226,23 +269,44 @@ def test_the_chat_takes_a_gpt_model_and_shows_a_saved_one_in_its_group(browser):
     page = open_app(browser)
     to_chat(page)
     assert page.get_attribute("#as-model-id", "placeholder") == PLACEHOLDER
-    page.select_option(CHAT, GPT)
+    assert page.inner_text(CHAT) == DEFAULT
+    pick(page, GPT)
     page.wait_for_function("world.calls.length === 1")
     assert saved(page) == [["assistant_set_model", GPT]]
+    page.wait_for_function("(s) => document.querySelector(s).textContent === 'GPT-6.2 Sol'", arg=f"{CHAT} span")   # the button says what is chosen
     assert chosen(page, CHAT) == GPT and page.is_hidden("#as-model-id")
 
-    page.select_option(CHAT, "__other")
+    # "Other model id…" opens the text box next to the picker, with the cursor in it. Nothing is saved yet.
+    pick(page, "__other")
+    assert page.is_visible("#as-model-id") and page.evaluate("document.activeElement.id") == "as-model-id"
+    assert page.inner_text(CHAT) == OTHER and chosen(page, CHAT) == "__other" and len(saved(page)) == 1
     page.fill("#as-model-id", CUSTOM)
     page.locator("#as-model-id").blur()   # the box is saved when it is left
     page.wait_for_function("world.calls.length === 2")
     assert saved(page)[-1] == ["assistant_set_model", CUSTOM]
+    # An id the list does not have stays in the box, and the picker stays on "Other model id…".
+    assert page.input_value("#as-model-id") == CUSTOM and page.is_visible("#as-model-id") and page.inner_text(CHAT) == OTHER
+    # The default is chosen with "" and takes the box away.
+    pick(page, "")
+    page.wait_for_function("world.calls.length === 3")
+    assert saved(page)[-1] == ["assistant_set_model", ""]
+    page.wait_for_selector("#as-model-id", state="hidden")
+    assert page.inner_text(CHAT) == DEFAULT and chosen(page, CHAT) == ""
     assert not page.errors
     page.close()
 
     page = open_app(browser, chat=GPT)
     to_chat(page)
-    assert chosen(page, CHAT) == GPT and page.is_hidden("#as-model-id")
-    assert page.eval_on_selector(CHAT, "(el) => el.selectedOptions[0].parentElement.label") == "OpenAI GPT"
+    assert page.inner_text(CHAT) == "GPT-6.2 Sol" and page.is_hidden("#as-model-id")
+    assert chat_list(page)["chosen"] == GPT and chat_list(page)["group"] == "OpenAI GPT"
+    page.close()
+
+    # A saved id the list does not have is shown in the text box.
+    page = open_app(browser, chat=CUSTOM)
+    to_chat(page, loaded=False)
+    page.wait_for_selector("#as-model-id", state="visible")
+    assert page.input_value("#as-model-id") == CUSTOM and page.inner_text(CHAT) == OTHER
+    assert chat_list(page)["chosen"] == "__other" and saved(page) == [] and not page.errors
     page.close()
 
 
@@ -262,4 +326,258 @@ def test_settings_takes_a_gpt_model_as_the_default_and_shows_a_saved_one_in_its_
     assert chosen(page, SETTINGS) == GPT
     assert shape(page, SETTINGS) == [*CLAUDE_LABELS, ["OpenAI GPT", OPENAI_LABELS]]   # in the list, so not added on its own above it
     assert page.eval_on_selector(SETTINGS, "(el) => el.selectedOptions[0].parentElement.label") == "OpenAI GPT"
+    page.close()
+
+
+# ---- the chat's list: the page's own, where the other three pickers have the system's menu ----------------------
+# Thirty models, about as many as Bedrock lists: more than a short window has room for.
+MANY = ([model(f"us.anthropic.claude-sonnet-{n}", f"Claude Sonnet {n}", "sonnet") for n in range(19, 4, -1)]
+        + [model(f"us.openai.gpt-{n}", f"GPT-{n}", "gpt", provider="openai") for n in range(19, 4, -1)])
+DEEP = "us.openai.gpt-8"   # far down the list
+VALUES = ["", *(m["id"] for m in MANY), "__other"]   # the options' values, top to bottom
+
+# The open list: where it is, how far it is scrolled and can be, which options are wholly inside its box (`first`,
+# `last`, and those of the chosen option and of the one the keyboard is on), and where the keyboard is.
+STATE = """() => {
+  const list = document.querySelector("#as-model-list"), button = document.querySelector("#as-model");
+  const box = list.getBoundingClientRect(), at = button.getBoundingClientRect(), options = [...list.querySelectorAll('[role="option"]')];
+  const seen = (o) => { const b = o.getBoundingClientRect(); return b.top >= box.top - 0.5 && b.bottom <= box.bottom + 0.5; };
+  const chosen = options.filter((o) => o.getAttribute("aria-selected") === "true"), on = list.querySelectorAll(".active");
+  const active = document.getElementById(list.getAttribute("aria-activedescendant"));
+  if (on.length !== 1 || on[0] !== active) throw new Error("the option the keyboard is on is not the one marked");
+  return { top: box.top, bottom: box.bottom, left: box.left, right: box.right, under: at.bottom, window: [innerWidth, innerHeight],
+           scroll: list.scrollTop, most: list.scrollHeight - list.clientHeight, values: options.map((o) => o.dataset.value),
+           first: seen(options[0]), last: seen(options[options.length - 1]),
+           chosen: chosen.map((o) => o.dataset.value), chosen_seen: chosen.every(seen), active: active.dataset.value, active_seen: seen(active),
+           focus: document.activeElement.id, expanded: button.getAttribute("aria-expanded") };
+}"""
+
+
+def state(page):
+    return page.evaluate(STATE)
+
+
+def closed(page):
+    """The list is out of the page, and the button says so."""
+    return page.locator(LIST).count() == 0 and page.get_attribute(CHAT, "aria-expanded") == "false"
+
+
+def test_the_chats_picker_is_a_button_and_a_list_of_the_pages_own_with_both_providers_grouped_alike(browser):
+    page = open_app(browser, models=MANY, chat=DEEP)
+    to_chat(page)
+    # No <select> in the bar: a button named "Model" that says what is chosen and that it opens a list.
+    assert page.locator(".as-bar select").count() == 0 and page.eval_on_selector(CHAT, "(el) => el.tagName") == "BUTTON"
+    assert page.get_by_role("button", name="Model", exact=True).count() == 1 and page.inner_text(CHAT) == "GPT-8"
+    assert page.get_attribute(CHAT, "aria-haspopup") == "listbox" and closed(page)
+
+    page.click(CHAT)
+    assert page.get_attribute(CHAT, "aria-expanded") == "true" and page.get_attribute(CHAT, "aria-controls") == "as-model-list"
+    assert page.get_by_role("listbox", name="Model").count() == 1
+    # Top to bottom: the default, each provider's models under its heading, "Other model id…".
+    said = chat_list(page)
+    assert said["shape"] == [DEFAULT, ["Anthropic Claude", [m["name"] for m in MANY[:15]]],
+                             ["OpenAI GPT", [m["name"] for m in MANY[15:]]], OTHER]
+    assert state(page)["values"] == VALUES and page.get_by_role("option").count() == 32
+    # Each group is named by its heading, and has its provider's models.
+    for heading, count in (("Anthropic Claude", 15), ("OpenAI GPT", 15)):
+        group = page.get_by_role("group", name=heading, exact=True)
+        assert group.count() == 1 and group.get_by_role("option").count() == count
+    # Every option says whether it is the chosen one, and one is.
+    assert page.locator(f'{LIST} [role="option"]:not([aria-selected="true"]):not([aria-selected="false"])').count() == 0
+    assert said["chosen"] == DEEP and said["group"] == "OpenAI GPT"
+    assert page.get_by_role("option", selected=True).inner_text() == "GPT-8"
+
+    # The two headings look the same, and every option starts at the same left edge, in a group or not.
+    looks = page.evaluate("""() => {
+      const style = (el) => { const s = getComputedStyle(el); return [...s].map((p) => `${p}: ${s.getPropertyValue(p)}`).join("; "); };
+      const left = (el) => { const r = document.createRange(); r.selectNodeContents(el); return Math.round(r.getBoundingClientRect().left * 10) / 10; };
+      const list = document.querySelector("#as-model-list"), heads = [...list.querySelectorAll('[role="group"] > :not([role="option"])')];
+      return { heads: heads.map((h) => h.textContent), styles: heads.map(style), head_lefts: heads.map(left),
+               in_groups: [...new Set([...list.querySelectorAll('[role="group"] [role="option"]')].map(left))],
+               all: [...new Set([...list.querySelectorAll('[role="option"]')].map(left))] };
+    }""")
+    assert looks["heads"] == ["Anthropic Claude", "OpenAI GPT"] and looks["styles"][0] == looks["styles"][1]
+    assert len(looks["in_groups"]) == 1 and looks["all"] == looks["in_groups"] and looks["head_lefts"] == looks["in_groups"] * 2
+    assert not page.errors
+    page.close()
+
+
+def test_thirty_models_in_a_short_window_scroll_to_the_bottom_and_back_up_as_often_as_asked(browser):
+    page = open_app(browser, models=MANY, chat=DEEP, height=500)
+    to_chat(page)
+    page.click(CHAT)
+    at = state(page)
+    # Under the button, shorter than the window and all of it inside the window: so it scrolls inside itself.
+    assert at["under"] <= at["top"] <= at["under"] + 8 and at["bottom"] <= at["window"][1] == 500, at
+    assert at["bottom"] - at["top"] >= 100 and at["left"] >= 0 and at["right"] <= at["window"][0], at
+    assert at["most"] > 500 and len(at["values"]) == 32, at
+    # It opens on the chosen option: marked, in view, and where the keyboard is. The keyboard is in the list.
+    assert at["chosen"] == [DEEP] and at["chosen_seen"] and at["active"] == DEEP and at["focus"] == "as-model-list", at
+    assert at["scroll"] > 0 and not at["first"], at
+
+    page.mouse.move((at["left"] + at["right"]) / 2, (at["top"] + at["bottom"]) / 2)
+    for _ in range(3):   # to the bottom and back to the top, more than once
+        page.mouse.wheel(0, 4000)
+        page.wait_for_function("() => { const l = document.querySelector('#as-model-list'); return l.scrollTop >= l.scrollHeight - l.clientHeight - 1; }")
+        down = state(page)
+        assert down["last"] and not down["first"], down
+        page.mouse.wheel(0, -4000)
+        page.wait_for_function("document.querySelector('#as-model-list').scrollTop === 0")
+        up = state(page)
+        assert up["first"] and not up["last"], up
+    # A little at a time, both ways, comes back to where it started.
+    for step in (120, 120, 120, -120, -120, -120):
+        before = state(page)["scroll"]
+        page.mouse.wheel(0, step)
+        page.wait_for_function("(was) => document.querySelector('#as-model-list').scrollTop === was + %d" % step, arg=before)
+    # Scrolling chose nothing and moved nothing else: the list is where it was, open, and nothing was saved.
+    after = state(page)
+    assert (after["scroll"], after["top"], after["bottom"]) == (0, at["top"], at["bottom"]) and after["chosen"] == [DEEP]
+    assert saved(page) == [] and not page.errors
+    page.close()
+
+
+def test_a_model_is_chosen_with_the_mouse_or_with_the_keyboard_alone(browser):
+    page = open_app(browser, models=MANY, height=500)
+    to_chat(page)
+    label = lambda text: page.wait_for_function("([s, t]) => document.querySelector(s).textContent === t", arg=[f"{CHAT} span", text])
+    focused = lambda: page.evaluate("document.activeElement.id")
+
+    # The mouse: a click on an option saves it and closes the list. The keyboard is back on the button.
+    pick(page, DEEP)
+    page.wait_for_function("world.calls.length === 1")
+    label("GPT-8")
+    assert saved(page) == [["assistant_set_model", DEEP]] and closed(page) and focused() == "as-model"
+
+    # The keyboard alone, from the button: Enter opens the list on the chosen option.
+    page.keyboard.press("Enter")
+    at = state(page)
+    assert at["focus"] == "as-model-list" and at["active"] == DEEP and at["active_seen"], at
+    # Home and End go to the first and the last option, and the list goes with them.
+    page.keyboard.press("Home")
+    at = state(page)
+    assert at["active"] == "" and at["first"] and at["scroll"] == 0, at
+    page.keyboard.press("End")
+    at = state(page)
+    assert at["active"] == "__other" and at["last"] and at["scroll"] == at["most"], at
+    # Up and Down go through every option, one at a time, and stop at the ends. The option the keyboard is on is in view.
+    for key, values in (("ArrowUp", [*VALUES[-2::-1], ""]), ("ArrowDown", [*VALUES[1:], "__other"])):
+        for value in values:
+            page.keyboard.press(key)
+            at = state(page)
+            assert at["active"] == value and at["active_seen"], (key, value, at)
+    # Moving chose nothing.
+    assert at["chosen"] == [DEEP] and len(saved(page)) == 1
+    # Enter chooses the option the keyboard is on: saved, the list closed, the keyboard back on the button.
+    page.keyboard.press("Home")
+    page.keyboard.press("ArrowDown")
+    page.keyboard.press("ArrowDown")
+    page.keyboard.press("Enter")
+    page.wait_for_function("world.calls.length === 2")
+    label("Claude Sonnet 18")
+    assert saved(page)[-1] == ["assistant_set_model", VALUES[2]] and closed(page) and focused() == "as-model"
+
+    # Space opens the list and chooses, too.
+    page.keyboard.press("Space")
+    assert state(page)["active"] == VALUES[2]
+    page.keyboard.press("ArrowDown")
+    page.keyboard.press("Space")
+    page.wait_for_function("world.calls.length === 3")
+    label("Claude Sonnet 17")
+    assert saved(page)[-1] == ["assistant_set_model", VALUES[3]] and closed(page) and focused() == "as-model"
+    # An arrow on the button opens the list, as it does a <select>. Choosing what is chosen already saves nothing.
+    page.keyboard.press("ArrowDown")
+    assert state(page)["active"] == VALUES[3] and state(page)["chosen"] == [VALUES[3]]
+    page.keyboard.press("Enter")
+    assert closed(page) and focused() == "as-model"
+    # "Other model id…" by keyboard puts the cursor in its text box.
+    page.keyboard.press("Enter")
+    page.keyboard.press("End")
+    page.keyboard.press("Enter")
+    assert closed(page) and focused() == "as-model-id" and page.inner_text(CHAT) == OTHER
+    assert len(saved(page)) == 3 and not page.errors
+    page.close()
+
+
+def test_escape_and_a_click_outside_close_the_list_and_save_nothing(browser):
+    page = open_app(browser, models=MANY, chat=DEEP, height=500)
+    to_chat(page)
+    # What the rest of the app hears of the keys pressed in the list: its own Escape closes an item's panel.
+    page.evaluate("() => { window.heard = []; document.addEventListener('keydown', (e) => window.heard.push(e.key)); }")
+    focused = lambda: page.evaluate("document.activeElement.id")
+
+    # Escape: the list closes, the keyboard is back on the button, and the option it was on is not chosen.
+    page.click(CHAT)
+    page.keyboard.press("ArrowUp")
+    page.keyboard.press("ArrowUp")
+    assert state(page)["active"] == VALUES[VALUES.index(DEEP) - 2]
+    page.keyboard.press("Escape")
+    assert closed(page) and focused() == "as-model" and page.inner_text(CHAT) == "GPT-8"
+    assert page.evaluate("window.heard") == []   # the arrows and the Escape were the list's alone
+    # Opened again, it is on the chosen option, not on where the keyboard was left.
+    page.click(CHAT)
+    assert state(page)["active"] == DEEP and state(page)["chosen"] == [DEEP]
+
+    # A click outside the list closes it. The click is its own: the keyboard is not pulled back to the button.
+    page.click("#as-convo", position={"x": 6, "y": 6})   # an empty corner of the conversation
+    assert closed(page) and focused() != "as-model"
+    # So does a click on the button, and on the "Model" label beside it.
+    for target in (CHAT, ".as-model label"):
+        page.click(CHAT)
+        assert page.locator(LIST).count() == 1
+        page.click(target)
+        assert closed(page)
+    # Tab closes it and goes on from the button.
+    page.click(CHAT)
+    page.keyboard.press("Tab")
+    assert closed(page) and focused() not in ("as-model", "as-model-list", "")
+    # The cursor put somewhere else in the page closes it.
+    page.click(CHAT)
+    page.focus("#as-input")
+    assert closed(page)
+
+    # With the History view open, Escape closes the list and only the list; the next one closes the view.
+    page.click("#as-history")
+    page.wait_for_selector("#as-history-view", state="visible")
+    page.click(CHAT)
+    page.keyboard.press("Escape")
+    assert closed(page) and page.is_visible("#as-history-view") and focused() == "as-model"
+    page.keyboard.press("Escape")
+    page.wait_for_selector("#as-history-view", state="hidden")
+
+    # Leaving the chat takes an open list with it.
+    page.click(CHAT)
+    page.evaluate("document.querySelector('[data-ftab=\"board\"]').click()")
+    assert page.locator(LIST).count() == 0
+    assert saved(page) == [] and not page.errors
+    page.close()
+
+
+def test_the_list_stays_open_where_it_is_scrolled_to_when_the_model_list_arrives(browser):
+    page = open_app(browser, models=MANY, chat=DEEP, hold=True)
+    to_chat(page, loaded=False)
+    assert page.inner_text(CHAT) == DEEP   # no names yet: the model in use is its id
+    # A window with so little room under the button that even the three options there are for now scroll.
+    under = page.eval_on_selector(CHAT, "(el) => el.getBoundingClientRect().bottom")
+    page.set_viewport_size({"width": 1300, "height": round(under) + 80})
+    page.click(CHAT)
+    page.keyboard.press("End")
+    before = state(page)
+    assert before["values"] == ["", DEEP, "__other"] and before["chosen"] == [DEEP] and before["active"] == "__other", before
+    assert before["scroll"] == before["most"] > 0 and before["bottom"] <= before["window"][1], before
+
+    page.evaluate("world.release()")
+    page.wait_for_function("document.querySelectorAll('#as-model-list [role=\"option\"]').length === 32")
+    after = state(page)
+    # Still open, in the same place, scrolled to the same place, with the keyboard on the same option.
+    assert after["values"] == VALUES and after["expanded"] == "true" and after["focus"] == "as-model-list", after
+    assert (after["scroll"], after["top"], after["bottom"]) == (before["scroll"], before["top"], before["bottom"]), (before, after)
+    assert after["active"] == "__other" and after["chosen"] == [DEEP] and after["most"] > before["most"], after
+    assert page.inner_text(CHAT) == "GPT-8" and chat_list(page)["group"] == "OpenAI GPT"
+    # And it works as before: it scrolls up, and an option is chosen from it.
+    page.keyboard.press("Home")
+    assert state(page)["scroll"] == 0 and state(page)["first"]
+    page.keyboard.press("Enter")
+    page.wait_for_function("world.calls.length === 1")
+    assert saved(page) == [["assistant_set_model", ""]] and closed(page) and not page.errors
     page.close()
