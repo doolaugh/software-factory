@@ -1350,19 +1350,19 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
    the chat clips it. It is never taller than the room the window has below the button (--room, set as it is
    placed), and scrolls inside itself. The providers' headings are alike, and every option starts at the
    same left edge, in a group or not. */
-.as-model-list {
+.pick-list {
   position: fixed; z-index: 30; max-width: min(380px, 100vw - 16px); max-height: min(340px, var(--room, 340px));
   overflow-y: auto; overscroll-behavior: contain; padding: 5px; outline: 0;
   border: 1.5px solid var(--line); border-radius: 12px; background: var(--panel); box-shadow: var(--shadow-lg);
   font-size: 13px; animation: fade 0.12s ease-out;
 }
-.as-model-head { padding: 9px 10px 3px; color: var(--text-muted); font-size: 11.5px; font-weight: 700; white-space: nowrap; }
-.as-model-opt { display: flex; align-items: center; gap: 14px; padding: 7px 10px; border-radius: 8px; white-space: nowrap; cursor: pointer; }
-.as-model-opt .t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.as-model-opt:hover { background: var(--bg-hover); }
-.as-model-opt.active { background: var(--bg-active); }
-.as-model-opt[aria-selected="true"] { font-weight: 650; }
-.as-model-opt[aria-selected="true"]::after {   /* a tick, drawn: text here would be read out as part of the option's name */
+.pick-head { padding: 9px 10px 3px; color: var(--text-muted); font-size: 11.5px; font-weight: 700; white-space: nowrap; }
+.pick-opt { display: flex; align-items: center; gap: 14px; padding: 7px 10px; border-radius: 8px; white-space: nowrap; cursor: pointer; }
+.pick-opt .t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.pick-opt:hover { background: var(--bg-hover); }
+.pick-opt.active { background: var(--bg-active); }
+.pick-opt[aria-selected="true"] { font-weight: 650; }
+.pick-opt[aria-selected="true"]::after {   /* a tick, drawn: text here would be read out as part of the option's name */
   content: ""; flex: none; width: 5px; height: 9px; margin: -2px 3px 0 0; border: solid var(--accent-ink); border-width: 0 2px 2px 0; transform: rotate(45deg);
 }
 .as-model-note { flex-shrink: 100; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-weight: 500; color: var(--amber); white-space: nowrap; }

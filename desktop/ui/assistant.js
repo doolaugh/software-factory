@@ -38,7 +38,6 @@
     model: null,          // the assistant's own model id, "" while it follows the default; null until the chat has opened
     defaultModel: "",     // what it uses with none chosen: the agents' model
     customModel: false,   // "Other model id…" chosen: a text box sits next to the picker
-    modelActive: null,    // while the picker's list is open, the value of the option the keyboard is on
     suggestions: null,
     drafts: {},           // chat -> unsent text
     attached: {},         // chat -> screenshots waiting to go with the next message: [{ name, data }], data a data URL
@@ -274,12 +273,176 @@
     if (ws && A.info) ws.hidden = !A.info.checked_out;
   }
 
+  // ---------------------------------------------------------------- a picker's list
+  /** The list a picker's button opens, drawn by the page: the chat's model picker (below) and the setup wizard's
+      (setup.js, through window.Assistant.pickList) both use it. A <select> will not do: the open list of one is the
+      system's own menu, which the page can neither style nor scroll. This one is a child of <body> at a fixed
+      place by the button, so nothing around the picker clips it, and it scrolls inside itself (.pick-list in
+      styles.css).
+        id       the list's id while it is open; its options' and its headings' ids start with it
+        label    the list's accessible name
+        button   () => the picker's button. Asked for each time, as a repaint may have put a new element there
+        choices  () => { value, rows }: `rows` holds options ([value, label]) and groups of them
+                 ({ heading, options }), top to bottom, and `value` is the option that is chosen
+        choose   (value) => an option was chosen. The list has closed and the keyboard is on the button
+        flip     the list may open above the button, when it does not fit under it and there is more room above
+      Returns { isOpen, open, close, toggle, paint, label, buttonKey }. */
+  function pickList({ id, label, button, choices, choose, flip = false }) {
+    let active = null;   // while the list is open, the value of the option the keyboard is on
+    const el = () => document.getElementById(id);
+    const flat = (rows) => rows.flatMap((row) => row.options || [row]);
+
+    /** Draw the open list's rows, by the button there is now. It stays scrolled to where it was, and the
+        keyboard stays on the option it was on if the list still has that one. */
+    function paint() {
+      const list = el();
+      if (!list) return;
+      const { value, rows } = choices();
+      const values = flat(rows).map(([v]) => v);
+      if (!values.includes(active)) active = values.includes(value) ? value : values[0];
+      let n = 0;
+      const option = ([v, text]) => `<div class="pick-opt${v === active ? " active" : ""}" role="option" id="${id}-opt-${n++}" aria-selected="${v === value}" data-value="${esc(v)}"><span class="t">${esc(text)}</span></div>`;
+      const scrolled = list.scrollTop;
+      list.innerHTML = rows.map((row, g) => (row.options
+        ? `<div role="group" aria-labelledby="${id}-group-${g}"><div class="pick-head" id="${id}-group-${g}">${esc(row.heading)}</div>${row.options.map(option).join("")}</div>`
+        : option(row))).join("");
+      list.setAttribute("aria-activedescendant", list.querySelector(".pick-opt.active").id);
+      if (!place()) return;
+      list.scrollTop = scrolled;
+      button().setAttribute("aria-expanded", "true");
+      button().setAttribute("aria-controls", id);
+    }
+
+    /** Put the open list by the button: at least as wide as the button, inside the window, and no taller than
+        the room the window has on that side of the button (--room: .pick-list in styles.css caps its height
+        with it). It goes under the button, or with `flip` above it when it is too tall for the room under it and
+        there is more room above. False, with the list closed, if the button is no longer on screen. */
+    function place() {
+      const list = el(), at = button()?.getBoundingClientRect();
+      if (!list) return false;
+      if (!at?.width || at.bottom <= 0 || at.top >= window.innerHeight) { close(); return false; }
+      const gap = 5, edge = 8, below = window.innerHeight - at.bottom - gap - edge, above = at.top - gap - edge;
+      let up = false;
+      list.style.left = "0";   // measured with all the room, then moved
+      list.style.minWidth = `${at.width}px`;
+      if (flip) {
+        const scrolled = list.scrollTop;
+        list.style.removeProperty("--room");   // as tall as it is when nothing is in its way
+        up = list.offsetHeight > below && above > below;
+        list.style.setProperty("--room", `${Math.max(0, up ? above : below)}px`);
+        list.scrollTop = scrolled;
+      } else list.style.setProperty("--room", `${Math.max(0, below)}px`);
+      list.style.top = up ? "auto" : `${at.bottom + gap}px`;
+      list.style.bottom = up ? `${window.innerHeight - at.top + gap}px` : "auto";
+      list.style.left = `${Math.max(edge, Math.min(at.left, window.innerWidth - edge - list.offsetWidth))}px`;
+      return true;
+    }
+    const placeOpen = () => void place();
+    /** Something under the list was scrolled, which may have moved the button: the list goes with it. */
+    const scrolledUnder = (e) => { if (!el()?.contains(e.target)) place(); };
+
+    /** Put the keyboard on an option of the open list and bring it into view: with its group's heading if it is
+        the first of a group, and with the top or the bottom of the list if it is the first or the last option. */
+    function setActive(option) {
+      const list = el(), options = [...list.querySelectorAll(".pick-opt")];
+      list.querySelector(".pick-opt.active")?.classList.remove("active");
+      option.classList.add("active");
+      active = option.dataset.value;
+      list.setAttribute("aria-activedescendant", option.id);
+      const heading = option.previousElementSibling?.matches(".pick-head") ? option.previousElementSibling : option;
+      const top = option === options[0] ? 0 : heading.offsetTop;
+      const bottom = option === options[options.length - 1] ? list.scrollHeight : option.offsetTop + option.offsetHeight;
+      if (top < list.scrollTop) list.scrollTop = top;
+      else if (bottom > list.scrollTop + list.clientHeight) list.scrollTop = bottom - list.clientHeight;
+    }
+
+    /** Open the list by the button, with the chosen option marked and in view, and the keyboard in the list. */
+    function open() {
+      if (!button() || el()) return;
+      const list = document.createElement("div");
+      list.id = id;
+      list.className = "pick-list";
+      list.tabIndex = -1;
+      list.setAttribute("role", "listbox");
+      list.setAttribute("aria-label", label);
+      list.addEventListener("click", (e) => { const option = e.target.closest(".pick-opt"); if (option) chosen(option.dataset.value); });
+      list.addEventListener("keydown", key);
+      // The keyboard went somewhere else in the page (a click on the button is its own way of closing).
+      list.addEventListener("focusout", (e) => { if (e.relatedTarget && e.relatedTarget !== button() && !list.contains(e.relatedTarget)) close(); });
+      document.body.append(list);
+      active = choices().value;
+      paint();
+      if (!el()) return;
+      // The chosen option in the middle of the list, as far as the list scrolls.
+      const marked = list.querySelector('.pick-opt[aria-selected="true"]');
+      if (marked) list.scrollTop = marked.offsetTop - (list.clientHeight - marked.offsetHeight) / 2;
+      list.focus({ preventScroll: true });
+      document.addEventListener("mousedown", outside, true);
+      window.addEventListener("resize", placeOpen);
+      window.addEventListener("scroll", scrolledUnder, true);   // on the way down: a scroll does not bubble
+    }
+
+    /** Close the list, if it is open, without choosing. With `focus`, the keyboard goes back to the button. */
+    function close(focus = false) {
+      const list = el(), at = button();
+      if (!list) return;
+      document.removeEventListener("mousedown", outside, true);
+      window.removeEventListener("resize", placeOpen);
+      window.removeEventListener("scroll", scrolledUnder, true);
+      list.remove();
+      active = null;
+      at?.setAttribute("aria-expanded", "false");
+      at?.removeAttribute("aria-controls");
+      if (focus) at?.focus();
+    }
+
+    /** A press anywhere but in the list or on the button (or its label, which is a click on the button) closes the list. */
+    function outside(e) {
+      const at = button();
+      if (!e.target.closest?.(`#${id}`) && !at?.contains(e.target) && !e.target.closest?.(`label[for="${at?.id}"]`)) close();
+    }
+
+    /** Keys in the open list: Up and Down move through the options, Home and End go to the first and the last,
+        Enter or Space chooses, Escape closes the list (and nothing else: not what the picker is in), and Tab
+        closes it and moves on from the button. */
+    function key(e) {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const options = [...e.currentTarget.querySelectorAll(".pick-opt")];
+      const at = options.findIndex((o) => o.dataset.value === active);
+      const to = { ArrowDown: Math.min(at + 1, options.length - 1), ArrowUp: Math.max(at - 1, 0), Home: 0, End: options.length - 1 }[e.key];
+      if (e.key === "Tab") return close(true);
+      if (to !== undefined) setActive(options[to]);
+      else if (e.key === "Enter" || e.key === " ") chosen(active);
+      else if (e.key === "Escape") close(true);
+      else return;
+      e.preventDefault();
+      e.stopPropagation();
+    }
+
+    /** An option of the open list was chosen: the list closes, and the picker is told. */
+    function chosen(value) {
+      close(true);
+      choose(value);
+    }
+
+    return {
+      isOpen: () => !!el(), open, close, paint,
+      /** A click on the button: open the list, or close it. */
+      toggle: () => (el() ? close(true) : open()),
+      /** What the button says: the chosen option's label. */
+      label: () => { const { value, rows } = choices(); return flat(rows).find(([v]) => v === value)?.[1] ?? value; },
+      /** A key on the button. As a <select> does: the arrows open the list too. */
+      buttonKey: (e) => { if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); open(); } },
+    };
+  }
+
   // ---------------------------------------------------------------- model
   // The picker is a button in the bar (#as-model) and, while it is open, a list the page draws itself
-  // (#as-model-list). It is not a <select>: the open list of one is the system's own menu, which the page can
-  // neither style nor scroll. The list is a child of <body> at a fixed place under the button, so neither the
-  // bar nor the panel the chat is in can clip it, and it scrolls inside itself (.as-model-list in styles.css).
-  const modelList = () => document.getElementById("as-model-list");
+  // (#as-model-list, a pickList): under the button, where neither the bar nor the panel the chat is in clips it.
+  const modelPicker = pickList({
+    id: "as-model-list", label: "Model", button: () => $("#as-model"),
+    choices: () => modelChoices(), choose: (value) => chooseModel(value),
+  });
 
   /** What the picker offers, in the order it lists it. `rows` holds options ([value, label]) and groups of them
       ({ heading, options }), `value` is the option that is chosen, and `custom` says that it is "Other model id…".
@@ -304,7 +467,6 @@
       [MODEL_OTHER, "Other model id…"],
     ] };
   }
-  const modelOptions = (rows) => rows.flatMap((row) => row.options || [row]);
 
   /** Fill in the model picker: the button says what is chosen, and the list, if it is open, is drawn again where
       it is. With `keep`, an id being typed in the "Other model id…" box is left alone. */
@@ -312,8 +474,8 @@
     const box = $("#as-model-box");
     if (!box || A.model === null) return;
     const M = A.models;
-    const { custom, value, rows } = modelChoices();
-    $("#as-model-value").textContent = modelOptions(rows).find(([v]) => v === value)?.[1] ?? value;
+    const { custom } = modelChoices();
+    $("#as-model-value").textContent = modelPicker.label();
     const input = $("#as-model-id");
     if (!keep || input.hidden) input.value = A.model;
     input.hidden = !custom;
@@ -321,126 +483,13 @@
     note.hidden = !M?.error;
     note.title = M?.error || "";
     box.hidden = false;
-    if (modelList()) paintModelList();
+    modelPicker.paint();
   }
 
-  /** Draw the open list's rows. It stays scrolled to where it was, and the keyboard stays on the option it was
-      on if the list still has that one. */
-  function paintModelList() {
-    const list = modelList(), { value, rows } = modelChoices();
-    const values = modelOptions(rows).map(([v]) => v);
-    if (!values.includes(A.modelActive)) A.modelActive = values.includes(value) ? value : values[0];
-    let n = 0;
-    const option = ([v, label]) => `<div class="as-model-opt${v === A.modelActive ? " active" : ""}" role="option" id="as-model-opt-${n++}" aria-selected="${v === value}" data-value="${esc(v)}"><span class="t">${esc(label)}</span></div>`;
-    const scrolled = list.scrollTop;
-    list.innerHTML = rows.map((row, g) => (row.options
-      ? `<div role="group" aria-labelledby="as-model-group-${g}"><div class="as-model-head" id="as-model-group-${g}">${esc(row.heading)}</div>${row.options.map(option).join("")}</div>`
-      : option(row))).join("");
-    list.setAttribute("aria-activedescendant", list.querySelector(".as-model-opt.active").id);
-    if (placeModelList()) list.scrollTop = scrolled;
-  }
-
-  /** Put the open list under the button: at least as wide as the button, inside the window, and no taller than
-      the room the window has below the button (--room: .as-model-list in styles.css caps its height with it).
-      False, with the list closed, if the button is no longer on screen. */
-  function placeModelList() {
-    const list = modelList(), at = $("#as-model")?.getBoundingClientRect();
-    if (!list) return false;
-    if (!at?.width) { closeModelList(); return false; }
-    const gap = 5, edge = 8, top = at.bottom + gap;
-    list.style.left = "0";   // measured with all the room, then moved
-    list.style.top = `${top}px`;
-    list.style.minWidth = `${at.width}px`;
-    list.style.setProperty("--room", `${Math.max(0, window.innerHeight - top - edge)}px`);
-    list.style.left = `${Math.max(edge, Math.min(at.left, window.innerWidth - edge - list.offsetWidth))}px`;
-    return true;
-  }
-  const placeOpenModelList = () => void placeModelList();
-
-  /** Put the keyboard on an option of the open list and bring it into view: with its group's heading if it is
-      the first of a group, and with the top or the bottom of the list if it is the first or the last option. */
-  function setModelActive(option) {
-    const list = modelList(), options = [...list.querySelectorAll(".as-model-opt")];
-    list.querySelector(".as-model-opt.active")?.classList.remove("active");
-    option.classList.add("active");
-    A.modelActive = option.dataset.value;
-    list.setAttribute("aria-activedescendant", option.id);
-    const heading = option.previousElementSibling?.matches(".as-model-head") ? option.previousElementSibling : option;
-    const top = option === options[0] ? 0 : heading.offsetTop;
-    const bottom = option === options[options.length - 1] ? list.scrollHeight : option.offsetTop + option.offsetHeight;
-    if (top < list.scrollTop) list.scrollTop = top;
-    else if (bottom > list.scrollTop + list.clientHeight) list.scrollTop = bottom - list.clientHeight;
-  }
-
-  /** Open the list under the button, with the chosen option marked and in view, and the keyboard in the list. */
-  function openModelList() {
-    const button = $("#as-model");
-    if (!button || modelList()) return;
-    const list = document.createElement("div");
-    list.id = "as-model-list";
-    list.className = "as-model-list";
-    list.tabIndex = -1;
-    list.setAttribute("role", "listbox");
-    list.setAttribute("aria-label", "Model");
-    list.addEventListener("click", (e) => { const option = e.target.closest(".as-model-opt"); if (option) chooseModel(option.dataset.value); });
-    list.addEventListener("keydown", modelKey);
-    // The keyboard went somewhere else in the page (a click on the button is its own way of closing).
-    list.addEventListener("focusout", (e) => { if (e.relatedTarget && e.relatedTarget !== button && !list.contains(e.relatedTarget)) closeModelList(); });
-    document.body.append(list);
-    A.modelActive = modelChoices().value;
-    paintModelList();
-    if (!modelList()) return;
-    button.setAttribute("aria-expanded", "true");
-    button.setAttribute("aria-controls", list.id);
-    // The chosen option in the middle of the list, as far as the list scrolls.
-    const chosen = list.querySelector('.as-model-opt[aria-selected="true"]');
-    if (chosen) list.scrollTop = chosen.offsetTop - (list.clientHeight - chosen.offsetHeight) / 2;
-    list.focus({ preventScroll: true });
-    document.addEventListener("mousedown", modelOutside, true);
-    window.addEventListener("resize", placeOpenModelList);
-  }
-
-  /** Close the list, if it is open, without choosing. With `focus`, the keyboard goes back to the button. */
-  function closeModelList(focus = false) {
-    const list = modelList(), button = $("#as-model");
-    if (!list) return;
-    document.removeEventListener("mousedown", modelOutside, true);
-    window.removeEventListener("resize", placeOpenModelList);
-    list.remove();
-    A.modelActive = null;
-    button?.setAttribute("aria-expanded", "false");
-    button?.removeAttribute("aria-controls");
-    if (focus) button?.focus();
-  }
-
-  /** A press anywhere but in the list or on the button (or its label, which is a click on the button) closes the list. */
-  function modelOutside(e) {
-    if (!e.target.closest?.('#as-model-list, #as-model, label[for="as-model"]')) closeModelList();
-  }
-
-  /** Keys in the open list: Up and Down move through the options, Home and End go to the first and the last,
-      Enter or Space chooses, Escape closes the list (and nothing else: not the History view, not an item's panel),
-      and Tab closes it and moves on from the button. */
-  function modelKey(e) {
-    if (e.metaKey || e.ctrlKey || e.altKey) return;
-    const options = [...e.currentTarget.querySelectorAll(".as-model-opt")];
-    const at = options.findIndex((o) => o.dataset.value === A.modelActive);
-    const to = { ArrowDown: Math.min(at + 1, options.length - 1), ArrowUp: Math.max(at - 1, 0), Home: 0, End: options.length - 1 }[e.key];
-    if (e.key === "Tab") return closeModelList(true);
-    if (to !== undefined) setModelActive(options[to]);
-    else if (e.key === "Enter" || e.key === " ") chooseModel(A.modelActive);
-    else if (e.key === "Escape") closeModelList(true);
-    else return;
-    e.preventDefault();
-    e.stopPropagation();
-  }
-
-  /** An option of the open list was chosen: the list closes, and a choice that is not the one already made is
-      saved. "Other model id…" puts the keyboard in its text box. */
+  /** An option of the open list was chosen, and the list has closed: a choice that is not the one already made
+      is saved. "Other model id…" puts the keyboard in its text box. */
   function chooseModel(value) {
-    const was = modelChoices().value;
-    closeModelList(true);
-    if (value !== was) modelChanged(value, true);
+    if (value !== modelChoices().value) modelChanged(value, true);
     else if (value === MODEL_OTHER) $("#as-model-id")?.focus();
   }
 
@@ -466,7 +515,7 @@
   }
 
   function skeleton(el) {
-    closeModelList();   // it belongs to the bar that is about to be replaced
+    modelPicker.close();   // it belongs to the bar that is about to be replaced
     const ws = '<button class="meta-link" id="as-ws" hidden title="Show the local checkout in Finder"></button>';
     // The path sits inside the spacer, so it only ever gets the room nothing else in the bar wants
     // (.as-ws-slot in styles.css). An item's compact bar is the same, without the model picker.
@@ -547,9 +596,8 @@
     $("#as-model-id")?.addEventListener("change", (e) => modelChanged(e.target.value));
     const model = $("#as-model");
     if (model) {
-      model.onclick = () => (modelList() ? closeModelList(true) : openModelList());
-      // As a <select> does: the arrows open the list too.
-      model.onkeydown = (e) => { if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); openModelList(); } };
+      model.onclick = modelPicker.toggle;
+      model.onkeydown = modelPicker.buttonKey;
     }
     renderModel();
     $("#as-ws").onclick = () => call("assistant_reveal", A.project).catch(() => {});
@@ -1166,7 +1214,7 @@
     loadSuggestions(project);
   }
 
-  function hide() { A.shown = false; clearTimeout(A.timer); closeHistory(); closeModelList(); }
+  function hide() { A.shown = false; clearTimeout(A.timer); closeHistory(); modelPicker.close(); }
 
   /** Put text in the composer, e.g. from an item's "Ask the assistant" button. */
   function prefill(project, text, item = "") {
@@ -1180,7 +1228,7 @@
   // While a title is being renamed it only closes that text box, with the title as it was, and the view stays.
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape" || !A.shown || !A.history.open || !$("#as-history-view")?.getClientRects().length) return;
-    if (modelList()) return;   // the model picker's open list takes this Escape (modelKey)
+    if (modelPicker.isOpen()) return;   // the model picker's open list takes this Escape (pickList)
     if (document.querySelector(".modal:not([hidden])") || window.Setup?.isOpen?.()) return;
     if (A.history.renaming && e.isComposing) return;   // the input method's own Escape
     e.preventDefault();
@@ -1192,5 +1240,5 @@
   document.addEventListener("DOMContentLoaded", () => $("#as-issues-form")?.addEventListener("submit", fileIssues));
   if (document.readyState !== "loading") $("#as-issues-form")?.addEventListener("submit", fileIssues);
 
-  window.Assistant = { show, hide, prefill };
+  window.Assistant = { show, hide, prefill, pickList };
 })();
