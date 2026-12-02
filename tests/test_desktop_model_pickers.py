@@ -275,6 +275,16 @@ def test_the_chat_takes_a_gpt_model_and_shows_a_saved_one_in_its_group(browser):
     assert saved(page) == [["assistant_set_model", GPT]]
     page.wait_for_function("(s) => document.querySelector(s).textContent === 'GPT-6.2 Sol'", arg=f"{CHAT} span")   # the button says what is chosen
     assert chosen(page, CHAT) == GPT and page.is_hidden("#as-model-id")
+    assert "Model updated" in page.inner_text("#toasts")
+
+    # A choice the Python side refuses is said, and the saved one is put back.
+    page.evaluate("""() => {
+      const set = window.pywebview.api.assistant_set_model;
+      window.pywebview.api.assistant_set_model = async (id) => { if (id.includes("haiku")) throw new Error("ValueError: Bedrock refused that model"); return set(id); };
+    }""")
+    pick(page, "us.anthropic.claude-haiku-4-5")
+    page.wait_for_function("document.querySelector('#toasts').textContent.includes('Bedrock refused that model')")
+    assert page.inner_text(CHAT) == "GPT-6.2 Sol" and chosen(page, CHAT) == GPT and len(saved(page)) == 1
 
     # "Other model id…" opens the text box next to the picker, with the cursor in it. Nothing is saved yet.
     pick(page, "__other")

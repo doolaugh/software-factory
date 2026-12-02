@@ -1661,6 +1661,12 @@ Things in it that aren't obvious:
     `inputModalities` don't have both `TEXT` and `IMAGE`, or that doesn't say what it takes:
     agents and the chat send screenshots, which a text-only model refuses. Claude entries are
     not asked for their modalities.
+  - **Names.** `name` is Bedrock's `modelName`, or one built from the id for a model that has
+    none. Bedrock writes GPT names two ways, `GPT 5.4` with a space and `GPT-6.2 Sol` with a
+    hyphen, so `gpt_models` makes every one begin `GPT-<version>`: only what separates `GPT`
+    from the version number changes, the rest of the name is Bedrock's, and the built name is
+    written the same way (`GPT-6.2 Sol`). A name that doesn't begin `GPT` and a version number
+    is left alone, and so is every Claude name.
   - **How a model is called** is the same for both. Newer models are served only through
     inference profiles, so `id` is the profile for the region's geography (`us.`, `eu.`,
     `apac.`; `scope` is that prefix), else the `global.` one (`scope: "global"`, shown as

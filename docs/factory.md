@@ -328,6 +328,9 @@ read live from Bedrock for the factory's region:
   A model with none of these in the region is not listed, since there is no
   way to call it from there, and one Bedrock calls legacy is marked
   "(legacy)".
+- A model has the name Bedrock gives it, with one change: Bedrock writes some
+  GPT names with a space ("GPT 5.4") and others with a hyphen ("GPT-6.2
+  Sol"), and the pickers write them all with the hyphen, `GPT-<version>`.
 
 Being listed means Bedrock offers the model in the region, not that your
 account may call it. Access to a model, a GPT one included, is enabled in the
@@ -338,7 +341,8 @@ The pickers group what they list by provider, in the order the list arrives:
 
 - The Claude models come first. Setup shows them in a group for each family
   (Claude Opus, Claude Sonnet and so on), with a note on what the family is
-  good at; the other pickers show them as a plain list.
+  good at. The chat shows them under one **Anthropic Claude** heading. A
+  project's picker and Settings' show them as a plain list.
 - Models from OpenAI, when the list has any, follow in one **OpenAI GPT**
   group.
 - **Other model id…**, where a picker has it, is last. It takes any Bedrock
@@ -548,24 +552,40 @@ of an issue that is already filed, use the tracker.
 ### Asking about the code
 
 The **Assistant** tab in a project is a chat with a Bedrock model in your own
-AWS account. The model defaults to the one the agents use; change it in the
-**Model** dropdown at the top of the chat. It lists the same models as a
+AWS account. The model defaults to the one the agents use; change it with the
+**Model** picker at the top of the chat. It lists the same models as a
 project's Configuration tab: every Claude model from 4.5 on that Bedrock
 offers in the factory's region, newest first within each family, and then
 the OpenAI GPT models that take text and images, newest first (what is left
-out, and why, is under [The model agents use](#the-model-agents-use)). They
-are grouped the same way too: the Claude models, then any OpenAI models in an
-**OpenAI GPT** group, then **Other model id…**. So a GPT model can be chosen
-for the chat as well, once access to it is enabled in the Bedrock console.
-The choice is saved as `assistant_model_id` in `~/.cloudagent/config.json`
-and applies from the next message.
+out, and why, is under [The model agents use](#the-model-agents-use)). So a
+GPT model can be chosen for the chat as well, once access to it is enabled in
+the Bedrock console. The choice is saved as `assistant_model_id` in
+`~/.cloudagent/config.json` and applies from the next message.
+
+The picker is a button that shows the current choice. Click it and a list
+opens under it, top to bottom:
+
+- **Default model**, with the name of the model the agents use.
+- An **Anthropic Claude** heading, then the Claude models.
+- An **OpenAI GPT** heading, then the OpenAI models.
+- **Other model id…**.
+
+Both headings look the same and every model sits at the same indent. A
+provider with no models in the list has no heading. The list is drawn by the
+app, not by macOS: it is never taller than the room the window has below the
+button, and it scrolls inside itself, up and down, with the wheel or the
+trackpad. It opens on the model in use, which is ticked. Click a model to
+choose it, or use the keyboard: Up and Down move through the options, Home
+and End go to the first and the last, Enter or Space chooses. Escape or a
+click anywhere else closes the list and changes nothing.
 
 - **Default model** follows the agents' model again (it clears
   `assistant_model_id`).
-- **Other model id…** opens a box for any Bedrock model id or inference
-  profile your account can call, such as an older model or a global profile. A
-  saved model that is not in the list is shown there.
-- If the list can't be read from Bedrock, the dropdown says so and still shows
+- **Other model id…** opens a box next to the picker for any Bedrock model id
+  or inference profile your account can call, such as an older model or a
+  global profile. What you type is saved when you leave the box. A saved model
+  that is not in the list is shown there.
+- If the list can't be read from Bedrock, the picker says so and still shows
   the model in use and **Other model id…**, so an id can be typed.
 
 The chat in an item's drawer uses the same model and has no picker of its own.

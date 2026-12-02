@@ -202,6 +202,7 @@ def measure_item(page, width):
 @pytest.mark.parametrize("second_button", [False, True])
 def test_an_items_compact_bar_cuts_the_path_at_its_end_and_never_at_the_left(browser, scheme, second_button):
     page = open_chat(browser, item="7", scheme=scheme)
+    assert page.locator("#as-model-box, #as-model, #as-model-list").count() == 0   # an item's chat has no model picker
     # The bar has a real "Turn into issues" button. It is swapped for the stand-in, or taken out, so the bar is
     # measured both ways with a second button whose width doesn't depend on the fonts here.
     page.evaluate("() => document.querySelector('#as-issues')?.remove()")
