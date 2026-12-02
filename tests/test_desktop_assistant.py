@@ -1469,6 +1469,22 @@ def cache_points(request):
     return {where: points for where, points in found.items() if points}
 
 
+def test_the_assistant_is_told_that_a_question_ends_the_reply_with_no_steps_after_it():
+    told = " ".join(assistant_api.SYSTEM.split())
+    # The person cannot answer while it works, and a question above its steps is missed: asking is the last thing it does.
+    assert "The person cannot reply while you are working" in told
+    assert "never write a question before tool calls in the same reply" in told
+    assert "ask and end the reply there, calling no tool after asking" in told
+    # Work that does not need the answer goes on, on an assumption it names, and the question comes at the very end.
+    assert "say what you assume, do the work, and put any question still open at the end of your final reply" in told
+    assert "(factory_items, factory_item, project_settings) may come first" in told
+    # A bug report follows the same rule: it is no longer told to ask and keep looking in the same turn.
+    assert "If that is not clear and it decides where to look, ask and stop; otherwise go on." in told
+    assert "while you start looking" not in told and "in your first reply" not in told
+    # The text is sent as it is, never formatted.
+    assert "{" not in assistant_api.SYSTEM and "}" not in assistant_api.SYSTEM
+
+
 def test_the_chat_request_is_cached_up_to_the_tools_the_fixed_instructions_and_the_conversation(origin, monkeypatch):
     bedrock = CachingBedrock([[{"text": "Looking."}, use("factory_items")], [use("checkout", pull_request=7)],
                               [use("read_file", path="src/game.js")], [{"text": "It drops by `ROWS`."}]])

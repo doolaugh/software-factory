@@ -620,9 +620,12 @@ For looking and trying things out it has tools that run on your Mac:
 - it checks a page served from your Mac in a hidden browser: it loads a `localhost` URL in the Chrome, Edge, Chromium or Brave you already have, runs a script it wrote (click this, type that, read the page) and gets back what the script returned, the console, uncaught errors, failed requests and every navigation. That is how it reproduces a bug that only exists in a running page, such as a button whose click never reaches the code behind it. It asks first and shows you the script; only `localhost` pages can be loaded;
 - it reads the project's settings as the factory has them stored, with the time they were last saved, without asking. "Did my change save?" is answered from the table, not from the code.
 
-When you report a bug it is told to ask what you saw, check what is stored,
-and reproduce the problem where you saw it (in the page, for a page) before it
-reads much code or files anything.
+When you report a bug it is told to check what is stored and reproduce the
+problem where you saw it (in the page, for a page) before it reads much code
+or files anything. When it needs an answer from you to know what to look at or
+do, it is told to ask and wait: the question ends its reply, with no steps
+after it. When the work can go on without the answer, it says what it assumed
+and puts any open question at the end of its final reply.
 
 A message can carry screenshots, so you can ask about what you see ("what is
 wrong with this column?"): paste one into the message box, drop it there, or
