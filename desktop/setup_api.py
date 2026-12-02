@@ -97,6 +97,7 @@ _CLAUDE = re.compile(r"anthropic\.claude-(haiku|sonnet|opus|fable|mythos)-(\d+)(
 # openai.gpt-<major>[.<minor>][-<variant>], with or without a trailing revision (-v1:0, -v1, -1:0, :0).
 _GPT = re.compile(r"openai\.gpt-(\d+)(?:\.(\d+))?(?=$|[-:])")
 _REVISION = re.compile(r"(?:-v\d+(?::\d+)?|-\d+:\d+|:\d+)$")
+_GPT_NAME = re.compile(r"^GPT[\s-]*(?=\d)")   # "GPT" and what separates it from the version number: "GPT 5.4", "GPT-5.4"
 GPT_EXCLUDED = "gpt-oss"            # the open-weight models and the gpt-oss-safeguard classifiers: not for agents or the chat
 GPT_INPUT = {"TEXT", "IMAGE"}       # agents and the chat send screenshots
 
@@ -170,7 +171,8 @@ def gpt_models(foundation: list[dict], profiles: list[dict], region: str) -> lis
     images, one entry per model: {id, name, family: "gpt", version, scope, legacy,
     provider: "openai"}, newest version first and then by variant name. `id` is chosen as
     for Claude. Any id with "gpt-oss" in it is left out, and so is a model whose
-    `inputModalities` lack TEXT or IMAGE."""
+    `inputModalities` lack TEXT or IMAGE. Bedrock writes some names "GPT 5.4" and others
+    "GPT-6.2 Sol": every name here begins "GPT-<version>", and the rest of it is Bedrock's."""
     by_model = _profiles_by_model(profiles)
     out = []
     for m in foundation:
@@ -185,8 +187,8 @@ def gpt_models(foundation: list[dict], profiles: list[dict], region: str) -> lis
         major, minor = int(found.group(1)), int(found.group(2) or 0)
         version = f"{major}.{minor}" if found.group(2) else f"{major}"
         variant = _REVISION.sub("", m["modelId"][found.end():]).strip("-")
-        built = " ".join(["GPT", version] + [word.title() for word in variant.split("-") if word])
-        out.append({"id": how[0], "name": m.get("modelName") or built, "family": "gpt", "version": version,
+        built = " ".join([f"GPT-{version}"] + [word.title() for word in variant.split("-") if word])
+        out.append({"id": how[0], "name": _GPT_NAME.sub("GPT-", m.get("modelName") or built, count=1), "family": "gpt", "version": version,
                     "scope": how[1], "legacy": (m.get("modelLifecycle") or {}).get("status") == "LEGACY",
                     "provider": "openai", "_v": (-major, -minor, variant)})
     out.sort(key=lambda x: x["_v"])

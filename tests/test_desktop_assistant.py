@@ -299,7 +299,7 @@ class BedrockWithGpt(Bedrock):
     and, like Bedrock above, answers every one of them with the whole list."""
 
     FOUNDATION = Bedrock.FOUNDATION + [
-        {"modelId": "openai.gpt-5.4", "modelName": "GPT-5.4", "inputModalities": ["TEXT", "IMAGE"], "modelLifecycle": {"status": "LEGACY"}},
+        {"modelId": "openai.gpt-5.4", "modelName": "GPT 5.4", "inputModalities": ["TEXT", "IMAGE"], "modelLifecycle": {"status": "LEGACY"}},   # named with a space
         {"modelId": "openai.gpt-6.2-sol", "modelName": "GPT-6.2 Sol", "inputModalities": ["TEXT", "IMAGE"]},
         {"modelId": "openai.gpt-7.3-nova", "modelName": "GPT-7.3 Nova", "inputModalities": ["TEXT", "IMAGE"]},
         {"modelId": "openai.gpt-6.2-text", "modelName": "GPT-6.2 Text", "inputModalities": ["TEXT"]},              # takes no screenshots

@@ -234,7 +234,7 @@ CLAUDE = [
     {"modelId": "anthropic.claude-fable-5-2", "modelName": "Claude Fable 5.2", "inputModalities": ["TEXT"]},
 ]
 OPENAI = [
-    gpt("openai.gpt-5.4", "GPT-5.4", modelLifecycle={"status": "LEGACY"}),
+    gpt("openai.gpt-5.4", "GPT 5.4", modelLifecycle={"status": "LEGACY"}),                    # Bedrock writes some with a space
     gpt("openai.gpt-6.2", "GPT-6.2"),                                                         # only a global profile
     gpt("openai.gpt-6.2-sol"),                                                                # no name: built from the id
     gpt("openai.gpt-6.2-mini-v1:0"),
@@ -270,8 +270,8 @@ def test_the_model_picker_lists_gpt_models_after_the_claude_ones():
         ("us.openai.gpt-7.3-nova", "GPT-7.3 Nova", "7.3", "us"),
         ("openai.gpt-7", "GPT-7", "7", "region"),
         ("global.openai.gpt-6.2", "GPT-6.2", "6.2", "global"),
-        ("us.openai.gpt-6.2-mini-v1:0", "GPT 6.2 Mini", "6.2", "us"),
-        ("us.openai.gpt-6.2-sol", "GPT 6.2 Sol", "6.2", "us"),
+        ("us.openai.gpt-6.2-mini-v1:0", "GPT-6.2 Mini", "6.2", "us"),
+        ("us.openai.gpt-6.2-sol", "GPT-6.2 Sol", "6.2", "us"),
         ("us.openai.gpt-5.4", "GPT-5.4", "5.4", "us"),
     ]
     assert got[4] == {"id": "openai.gpt-7", "name": "GPT-7", "family": "gpt", "version": "7", "scope": "region", "legacy": False, "provider": "openai"}
@@ -285,6 +285,22 @@ def test_the_model_picker_lists_gpt_models_after_the_claude_ones():
     assert [m["id"] for m in eu[3:]] == ["global.openai.gpt-7.3-nova", "openai.gpt-7", "global.openai.gpt-6.2",
                                          "global.openai.gpt-6.2-mini-v1:0", "global.openai.gpt-6.2-sol", "global.openai.gpt-5.4"]
     assert {m["scope"] for m in eu[3:]} == {"global", "region"}
+
+
+def test_every_gpt_name_begins_gpt_hyphen_version_and_the_rest_is_bedrocks():
+    """Bedrock writes "GPT 5.4" with a space and "GPT-6.2 Sol" with a hyphen. The pickers show one spelling."""
+    named = [gpt("openai.gpt-5.4", "GPT 5.4"), gpt("openai.gpt-5.5-pro", "GPT 5.5 Pro (Preview)"), gpt("openai.gpt-6.2-sol", "GPT-6.2 Sol"),
+             gpt("openai.gpt-6", "GPT  6"), gpt("openai.gpt-7.3-nova"), gpt("openai.gpt-8")]
+    profiles = [{"inferenceProfileId": f"us.{m['modelId']}"} for m in named]
+    got = {m["id"]: m["name"] for m in setup_api.gpt_models(named, profiles, "us-east-1")}
+    assert got == {"us.openai.gpt-5.4": "GPT-5.4", "us.openai.gpt-5.5-pro": "GPT-5.5 Pro (Preview)", "us.openai.gpt-6.2-sol": "GPT-6.2 Sol",
+                   "us.openai.gpt-6": "GPT-6", "us.openai.gpt-7.3-nova": "GPT-7.3 Nova", "us.openai.gpt-8": "GPT-8"}   # the last two are built from the id
+    # Only the separator after "GPT" changes: a name that does not begin "GPT" and a version is Bedrock's, untouched.
+    odd = [gpt("openai.gpt-9", "OpenAI GPT 9"), gpt("openai.gpt-9.1", "GPT Turbo 9.1")]
+    profiles = [{"inferenceProfileId": f"us.{m['modelId']}"} for m in odd]
+    assert [m["name"] for m in setup_api.gpt_models(odd, profiles, "us-east-1")] == ["GPT Turbo 9.1", "OpenAI GPT 9"]
+    # A Claude name is never touched.
+    assert [m["name"] for m in setup_api.claude_models(CLAUDE, PROFILES, "us-east-1")] == ["Claude Fable 5.2", "Claude Sonnet 5", "Claude Sonnet 4.5"]
 
 
 def test_gpt_oss_is_left_out_by_name_and_not_for_what_it_lacks():
