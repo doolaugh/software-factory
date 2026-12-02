@@ -123,11 +123,12 @@
   const FAMILY_NOTE = {
     fable: "Most capable", mythos: "Most capable, for approved organizations", opus: "Strongest reasoning",
     sonnet: "Balanced speed and quality", haiku: "Fastest and cheapest",
-    gpt: "OpenAI models served by Bedrock",
+    gpt: "OpenAI models served by Bedrock", ergo: "Amazon models served by Bedrock",
   };
 
   /** The model agents think with, from the models Bedrock offers this account: the Claude models in a group for
-      each family, then the OpenAI ones in a group of their own. An entry with no `provider` is a Claude model.
+      each family, then the OpenAI ones in a group of their own, then the Amazon Ergo ones in another. An entry
+      whose `provider` is neither "openai" nor "amazon", or that has none, is a Claude model.
       The list comes ordered, and is grouped here, never sorted. */
   function modelPickerHtml() {
     const M = W.models;
@@ -135,15 +136,16 @@
     if (!M) return `<div class="su-model"><b>Model</b><div class="loading" style="justify-content:flex-start">${spinner}Listing the models on Bedrock…</div></div>`;
     const known = M.models.some((m) => m.id === current);
     const custom = W.customModel || (!known && !!current);
-    const openai = M.models.filter((m) => m.provider === "openai");
+    const openai = M.models.filter((m) => m.provider === "openai"), amazon = M.models.filter((m) => m.provider === "amazon");
     const groups = {};
-    for (const m of M.models) if (m.provider !== "openai") (groups[m.family] ||= []).push(m);
+    for (const m of M.models) if (m.provider !== "openai" && m.provider !== "amazon") (groups[m.family] ||= []).push(m);
     const group = (label, list) => `
       <optgroup label="${esc(label)}">
         ${list.map((m) => `<option value="${esc(m.id)}" ${!custom && m.id === current ? "selected" : ""}>${esc(m.name)}${m.legacy ? " (legacy)" : ""}${m.scope === "global" ? " · global routing" : ""}</option>`).join("")}
       </optgroup>`;
     const options = Object.entries(groups).map(([family, list]) => group(`Claude ${family[0].toUpperCase() + family.slice(1)} · ${FAMILY_NOTE[family] || ""}`, list)).join("")
-      + (openai.length ? group(`OpenAI GPT · ${FAMILY_NOTE.gpt}`, openai) : "");
+      + (openai.length ? group(`OpenAI GPT · ${FAMILY_NOTE.gpt}`, openai) : "")
+      + (amazon.length ? group(`Amazon Ergo · ${FAMILY_NOTE.ergo}`, amazon) : "");
     const chosen = M.models.find((m) => m.id === current);
     return `
       <div class="su-model">
@@ -151,7 +153,7 @@
           <select id="su-model-pick">${options}<option value="__other" ${custom ? "selected" : ""}>Other model id…</option></select>
           <small>${M.error ? `Couldn't list the models (${esc(M.error)}). Enter a model id instead.`
             : custom ? "Any Bedrock model id or inference profile your account can call."
-            : `${esc(chosen ? FAMILY_NOTE[chosen.provider === "openai" ? "gpt" : chosen.family] || "" : "")}. Inference profile <code>${esc(current)}</code>. The check above confirms your account can call it.`}</small>
+            : `${esc(chosen ? FAMILY_NOTE[chosen.provider === "openai" ? "gpt" : chosen.provider === "amazon" ? "ergo" : chosen.family] || "" : "")}. Inference profile <code>${esc(current)}</code>. The check above confirms your account can call it.`}</small>
           <small>Agents use this model unless their project chooses another: each project can override it when you connect it or in its Configuration tab. You can change the default at any time in Settings, without redeploying.</small>
         </label>
         ${custom || M.error ? `<label class="field"><span>Model id</span><input id="su-model" class="code" value="${esc(current)}" spellcheck="false" placeholder="Bedrock model id or inference profile"></label>` : ""}

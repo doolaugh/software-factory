@@ -1212,7 +1212,8 @@
   }
 
   /** The Settings dialog's "Default model": the default for every project, changed in place.
-      The Claude models are listed as they come; the OpenAI ones (`provider: "openai"`) follow in a group of their own. */
+      The Claude models are listed as they come; the OpenAI ones (`provider: "openai"`) follow in a group of their own,
+      and the Amazon Ergo ones (`provider: "amazon"`) in another after it. */
   async function renderModelSetting() {
     const sel = $("#set-model"), note = $("#set-model-note");
     sel.disabled = true;
@@ -1227,9 +1228,11 @@
     const models = listed.models || [];
     const option = (id, name) => `<option value="${esc(id)}" ${id === cur.model_id ? "selected" : ""}>${esc(name)}</option>`;
     const options = (group) => group.map((m) => option(m.id, `${m.name}${m.legacy ? " (legacy)" : ""}${m.scope === "global" ? " · global routing" : ""}`)).join("");
-    const openai = models.filter((m) => m.provider === "openai");
+    const openai = models.filter((m) => m.provider === "openai"), amazon = models.filter((m) => m.provider === "amazon");
     sel.innerHTML = (models.some((m) => m.id === cur.model_id) || !cur.model_id ? "" : option(cur.model_id, cur.model_id))
-      + options(models.filter((m) => m.provider !== "openai")) + (openai.length ? `<optgroup label="OpenAI GPT">${options(openai)}</optgroup>` : "");
+      + options(models.filter((m) => m.provider !== "openai" && m.provider !== "amazon"))
+      + (openai.length ? `<optgroup label="OpenAI GPT">${options(openai)}</optgroup>` : "")
+      + (amazon.length ? `<optgroup label="Amazon Ergo">${options(amazon)}</optgroup>` : "");
     sel.disabled = !cur.live;
     note.textContent = cur.live
       ? "Used by every project that doesn't set its own in its Configuration tab, and by Tasks. A change applies from the next run; nothing is redeployed."

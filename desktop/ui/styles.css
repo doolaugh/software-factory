@@ -1348,7 +1348,7 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 .as-model > button:focus-visible, .as-model > button[aria-expanded="true"], .as-model input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 /* The picker's open list. assistant.js puts it in <body>, at a fixed place under the button, so nothing around
    the chat clips it. It is never taller than the room the window has below the button (--room, set as it is
-   placed), and scrolls inside itself. The two providers' headings are alike, and every option starts at the
+   placed), and scrolls inside itself. The providers' headings are alike, and every option starts at the
    same left edge, in a group or not. */
 .as-model-list {
   position: fixed; z-index: 30; max-width: min(380px, 100vw - 16px); max-height: min(340px, var(--room, 340px));

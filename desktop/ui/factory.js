@@ -1114,7 +1114,8 @@
 
   // ---------------------------------------------------------------- model
   /** The "Model" picker in a project form. `selected` is a model id; "" means the factory's default model.
-      The Claude models are listed as they come; the OpenAI ones (`provider: "openai"`) follow in a group of their own. */
+      The Claude models are listed as they come; the OpenAI ones (`provider: "openai"`) follow in a group of their own,
+      and the Amazon Ergo ones (`provider: "amazon"`) in another after it. */
   function modelFieldHtml(selected) {
     const M = F.models;
     const list = M?.models || [];
@@ -1123,12 +1124,12 @@
     const custom = F.customModel || (!!selected && !!M && !list.some((m) => m.id === selected));
     const option = (value, label) => `<option value="${esc(value)}" ${!custom && value === selected ? "selected" : ""}>${esc(label)}</option>`;
     const options = (models) => models.map((m) => option(m.id, `${m.name}${m.legacy ? " (legacy)" : ""}${m.scope === "global" ? " · global routing" : ""}`)).join("");
-    const openai = list.filter((m) => m.provider === "openai");
+    const openai = list.filter((m) => m.provider === "openai"), amazon = list.filter((m) => m.provider === "amazon");
     return `
       <span>Model</span>
       <select ${custom ? "data-model-pick" : 'name="model_id" data-model-pick'}>
         ${option("", fallback)}
-        ${options(list.filter((m) => m.provider !== "openai"))}${openai.length ? `<optgroup label="OpenAI GPT">${options(openai)}</optgroup>` : ""}
+        ${options(list.filter((m) => m.provider !== "openai" && m.provider !== "amazon"))}${openai.length ? `<optgroup label="OpenAI GPT">${options(openai)}</optgroup>` : ""}${amazon.length ? `<optgroup label="Amazon Ergo">${options(amazon)}</optgroup>` : ""}
         ${!M && selected ? option(selected, selected) : ""}
         <option value="__other" ${custom ? "selected" : ""}>Other model id…</option>
       </select>

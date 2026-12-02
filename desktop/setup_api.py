@@ -97,6 +97,8 @@ _CLAUDE = re.compile(r"anthropic\.claude-(haiku|sonnet|opus|fable|mythos)-(\d+)(
 # openai.gpt-<major>[.<minor>][-<variant>], with or without a trailing revision (-v1:0, -v1, -1:0, :0).
 _GPT = re.compile(r"openai\.gpt-(\d+)(?:\.(\d+))?(?=$|[-:])")
 _REVISION = re.compile(r"(?:-v\d+(?::\d+)?|-\d+:\d+|:\d+)$")
+# amazon.ergo-<major>[.<minor>], with or without a trailing revision, and nothing else of Amazon's.
+_ERGO = re.compile(r"amazon\.ergo-(\d+)(?:\.(\d+))?")
 _GPT_NAME = re.compile(r"^GPT[\s-]*(?=\d)")   # "GPT" and what separates it from the version number: "GPT 5.4", "GPT-5.4"
 GPT_EXCLUDED = "gpt-oss"            # the open-weight models and the gpt-oss-safeguard classifiers: not for agents or the chat
 GPT_INPUT = {"TEXT", "IMAGE"}       # agents and the chat send screenshots
@@ -195,11 +197,44 @@ def gpt_models(foundation: list[dict], profiles: list[dict], region: str) -> lis
     return _unique(out)
 
 
+def ergo_models(foundation: list[dict], profiles: list[dict], region: str) -> list[dict]:
+    """Amazon Ergo models that can be called in `region`, one entry per model: {id, name:
+    "Amazon Ergo <version>", family: "ergo", version, scope, legacy, provider: "amazon"},
+    newest version first. Bedrock lists Ergo as inference profiles with no foundation model
+    summary, so an entry is built from the active profiles alone: `id` is the profile for the
+    region's geography, else the global one. Where a summary does exist, `legacy` is taken
+    from it, and the bare model id is used when it can be called on demand, as for Claude.
+    Bedrock states no modalities for Ergo, so none are asked for. No other Amazon model is
+    listed."""
+    by_model = _profiles_by_model(profiles)
+    summaries: dict[str, dict] = {}
+    for m in foundation:
+        summaries.setdefault(m["modelId"], m)
+    out = []
+    for model_id in {*summaries, *by_model}:
+        found = _ERGO.match(model_id)
+        rest = model_id[found.end():] if found else ""
+        if not found or (rest and not _REVISION.fullmatch(rest)):
+            continue
+        m = summaries.get(model_id) or {"modelId": model_id}
+        how = _how_to_call(m, by_model, region)
+        if not how:
+            continue                                  # no way to call it from this region
+        major, minor = int(found.group(1)), int(found.group(2) or 0)
+        version = f"{major}.{minor}" if found.group(2) else f"{major}"
+        out.append({"id": how[0], "name": f"Amazon Ergo {version}", "family": "ergo", "version": version,
+                    "scope": how[1], "legacy": (m.get("modelLifecycle") or {}).get("status") == "LEGACY",
+                    "provider": "amazon", "_v": (-major, -minor, model_id)})
+    out.sort(key=lambda x: x["_v"])
+    return _unique(out)
+
+
 def bedrock_models(foundation: list[dict], profiles: list[dict], region: str) -> list[dict]:
     """What every model picker in the app offers, from Bedrock's foundation model summaries
-    and inference profiles: claude_models(), then gpt_models(). Each entry has `provider`
-    ("anthropic" or "openai"), and no id is listed twice."""
-    return _unique(claude_models(foundation, profiles, region) + gpt_models(foundation, profiles, region))
+    and inference profiles: claude_models(), then gpt_models(), then ergo_models(). Each entry
+    has `provider` ("anthropic", "openai" or "amazon"), and no id is listed twice."""
+    return _unique(claude_models(foundation, profiles, region) + gpt_models(foundation, profiles, region)
+                   + ergo_models(foundation, profiles, region))
 
 
 def list_bedrock_models(region: str) -> list[dict]:
@@ -207,7 +242,7 @@ def list_bedrock_models(region: str) -> list[dict]:
     the app offers. Raises ClientError or BotoCoreError when Bedrock can't be read."""
     bedrock = boto3.client("bedrock", region_name=region)
     foundation = []
-    for provider in ("Anthropic", "OpenAI"):
+    for provider in ("Anthropic", "OpenAI", "Amazon"):   # Amazon: for an Ergo summary, where Bedrock has one
         foundation += bedrock.list_foundation_models(byProvider=provider)["modelSummaries"]
     profiles, token = [], None
     while True:
@@ -433,8 +468,8 @@ class SetupApi:
 
     def setup_models(self) -> dict:
         """The models the agents can use in the configured region, for the wizard's picker:
-        Claude (4.5 and later), then OpenAI GPT (setup_api.bedrock_models). Listed live from
-        Bedrock; empty with an error if it can't be read."""
+        Claude (4.5 and later), then OpenAI GPT, then Amazon Ergo (setup_api.bedrock_models).
+        Listed live from Bedrock; empty with an error if it can't be read."""
         config = self._config()
         region = config.get("region") or "us-west-2"
         current = config.get("model_id") or model_for_region(region)

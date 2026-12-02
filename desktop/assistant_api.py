@@ -657,7 +657,7 @@ class AssistantApi:
         return self._assistant_chat(project_id, item_id).since(int(since or 0))
 
     def assistant_models(self) -> dict:
-        """The models the model picker offers, Claude and then OpenAI GPT: the list a project's
+        """The models the model picker offers, Claude, then OpenAI GPT, then Amazon Ergo: the list a project's
         Configuration offers (setup_api.bedrock_models). Empty with an error if Bedrock can't be read."""
         region = self._assistant_settings().get("region") or "us-west-2"
         try:

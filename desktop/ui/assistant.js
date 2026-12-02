@@ -284,7 +284,8 @@
   /** What the picker offers, in the order it lists it. `rows` holds options ([value, label]) and groups of them
       ({ heading, options }), `value` is the option that is chosen, and `custom` says that it is "Other model id…".
       The list and the labels are a project's (modelFieldHtml in factory.js). Here every model is in a group named
-      after its provider, in the order the list arrived in, and a provider with no models has no group. */
+      after its provider, in the order the list arrived in, and a provider with no models has no group. A model
+      whose `provider` is neither "openai" nor "amazon" is a Claude one. */
   function modelChoices() {
     const M = A.models;
     const list = M?.models || [];
@@ -296,8 +297,9 @@
     const group = (heading, models) => (models.length ? [{ heading, options: models.map(option) }] : []);
     return { custom, value: custom ? MODEL_OTHER : selected, rows: [
       ["", A.defaultModel ? `Default model (${name(A.defaultModel)})` : "Default model"],
-      ...group("Anthropic Claude", list.filter((m) => m.provider !== "openai")),
+      ...group("Anthropic Claude", list.filter((m) => m.provider !== "openai" && m.provider !== "amazon")),
       ...group("OpenAI GPT", list.filter((m) => m.provider === "openai")),
+      ...group("Amazon Ergo", list.filter((m) => m.provider === "amazon")),
       ...(!M && selected ? [[selected, selected]] : []),   // the list has not arrived yet: the model in use, by its id
       [MODEL_OTHER, "Other model id…"],
     ] };
