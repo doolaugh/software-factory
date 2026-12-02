@@ -119,7 +119,7 @@ setup wizard walks through four steps:
 
 Everything is created in your own account, and the wizard finds an existing
 deployment if the account already has one. Reopen it any time from
-Settings → **Run setup…**. The rest of this README covers the same steps by
+Settings → **Setup**. The rest of this README covers the same steps by
 hand and the CLI.
 
 ## Prerequisites

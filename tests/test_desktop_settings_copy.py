@@ -24,6 +24,8 @@ const backend = {
   factory_mcp_command: async () => ({ command: COMMAND }),
   factory_github_accounts: async () => ({ default: "acme", accounts: [{ login: "acme", default: true }] }),
   factory_default_model: async () => ({ model_id: "a-model" }), setup_models: async () => ({ models: [{ id: "a-model", name: "A model" }] }),
+  setup_state: async () => ({ profiles: ["default"], profile: "default", has_env_credentials: false, regions: ["us-west-2"], region: "us-west-2",
+                              arn: "", model_id: "a-model", alarm_email: "", deploy: { started: false, running: false } }),
 };
 window.pywebview = { api: new Proxy(backend, { get: (target, name) => target[name] || (async () => ({})) }) };
 window.copied = [];
@@ -134,5 +136,19 @@ def test_the_icon_is_a_named_button_the_keyboard_reaches_with_a_focus_ring(brows
     page.hover("#set-arn")
     page.hover("#set-mcp-copy")
     page.wait_for_function("(rest) => getComputedStyle(document.querySelector('#set-mcp-copy')).color !== rest", arg=rest["color"])
+    assert page.errors == []
+    page.close()
+
+
+def test_the_setup_button_reads_setup_and_still_opens_the_wizard(browser):
+    page = open_settings(browser)
+    button = page.locator("#open-setup")
+    assert button.inner_text().strip() == "Setup" and button.get_attribute("class") == "btn btn-ghost"
+    assert page.evaluate("[...document.querySelectorAll('button')].filter((b) => /run setup/i.test(b.textContent)).length") == 0
+    assert page.is_hidden("#setup")
+
+    button.click()   # closes the dialog and opens the wizard, as before
+    page.wait_for_selector("#setup-body select")   # its first step, drawn from setup_state
+    assert page.is_visible("#setup") and page.is_hidden("#settings-modal")
     assert page.errors == []
     page.close()
