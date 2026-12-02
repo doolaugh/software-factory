@@ -307,9 +307,9 @@ default; a runtime with no saved default, such as one deployed before this
 existed, uses the `BEDROCK_MODEL_ID` it was deployed with, and its model can
 only be changed by updating the deployment.
 
-The model can be a Claude model or an OpenAI GPT model that Bedrock serves:
-either can be chosen as the default for agents, for one project, and for the
-chat. The model pickers (setup's, **Default model** in Settings, a project's
+The model can be a Claude model, an OpenAI GPT model or Amazon's Ergo model,
+as Bedrock serves them: any of them can be chosen as the default for agents,
+for one project, and for the chat. The model pickers (setup's, **Default model** in Settings, a project's
 **Model** in its Configuration tab, and the chat's) all offer the same list,
 read live from Bedrock for the factory's region:
 
@@ -322,20 +322,41 @@ read live from Bedrock for the factory's region:
   rather than do an agent's work, and the others are OpenAI's open-weight
   models, not the GPT line the pickers are for. One of them can still be
   typed under **Other model id…**.
+- Amazon Ergo, newest version first, as "Amazon Ergo 1.0". Bedrock lists
+  Ergo differently from the others: it has inference profiles
+  (`us.amazon.ergo-1.0`, `global.amazon.ergo-1.0`) and no foundation model
+  entry, so the pickers list it from its active inference profiles alone.
+  With no such entry Bedrock gives no name for it and does not say whether
+  it takes images, so the rule that keeps text-only GPT models out is not
+  applied to it: Ergo is listed without knowing whether it can read a
+  screenshot. A later Ergo version is listed when Bedrock has a profile for
+  it. Amazon's other models (Nova and the rest) are not listed, and can be
+  typed under **Other model id…**.
 - A model is listed by the id it is called with: the inference profile for
   the region's geography (`us.`, `eu.`, `apac.`), else the global one (marked
   "global routing"), else the model's own id where Bedrock runs it on demand.
   A model with none of these in the region is not listed, since there is no
   way to call it from there, and one Bedrock calls legacy is marked
   "(legacy)".
-- A model has the name Bedrock gives it, with one change: Bedrock writes some
-  GPT names with a space ("GPT 5.4") and others with a hyphen ("GPT-6.2
-  Sol"), and the pickers write them all with the hyphen, `GPT-<version>`.
+- A model has the name Bedrock gives it, with two exceptions. Bedrock writes
+  some GPT names with a space ("GPT 5.4") and others with a hyphen ("GPT-6.2
+  Sol"), and the pickers write them all with the hyphen, `GPT-<version>`. And
+  Ergo, which Bedrock gives no name, is "Amazon Ergo" and its version.
 
 Being listed means Bedrock offers the model in the region, not that your
-account may call it. Access to a model, a GPT one included, is enabled in the
-Bedrock console; until then a call to it is refused. The default stays Claude
-Sonnet 5 until you choose another.
+account may call it. Access to a model, a GPT one or Ergo included, is
+enabled in the Bedrock console; until then a call to it is refused. This
+matters most for Ergo: when it was added to the pickers, Bedrock listed its
+profiles as active and still refused every call to it from the account it
+was checked in ("The provided model identifier is invalid"), so nothing
+about how it works as an agent's model, with tools, screenshots or prompt
+caching, has been tried. Setup and **Default model** in Settings make their
+two calls to it as to any model, and save nothing while they are refused; a
+project's **Model** and the chat's are saved without a call. So before
+choosing Ergo for agents, pick it in the Assistant chat and send a message;
+then, on one project, confirm that a run makes its tool calls and that a
+screenshot is either read or refused with a clear message. The default stays
+Claude Sonnet 5 until you choose another.
 
 The pickers group what they list by provider, in the order the list arrives:
 
@@ -345,6 +366,10 @@ The pickers group what they list by provider, in the order the list arrives:
   project's picker and Settings' show them as a plain list.
 - Models from OpenAI, when the list has any, follow in one **OpenAI GPT**
   group.
+- Amazon Ergo, when the list has it, follows in one **Amazon Ergo** group,
+  shown the way that picker shows the OpenAI group. In setup the group is
+  "Amazon Ergo · Amazon models served by Bedrock". A list with no Ergo entry
+  has no such group.
 - **Other model id…**, where a picker has it, is last. It takes any Bedrock
   model id or inference profile your account can call, whoever makes the
   model.
@@ -555,11 +580,16 @@ The **Assistant** tab in a project is a chat with a Bedrock model in your own
 AWS account. The model defaults to the one the agents use; change it with the
 **Model** picker at the top of the chat. It lists the same models as a
 project's Configuration tab: every Claude model from 4.5 on that Bedrock
-offers in the factory's region, newest first within each family, and then
-the OpenAI GPT models that take text and images, newest first (what is left
-out, and why, is under [The model agents use](#the-model-agents-use)). So a
-GPT model can be chosen for the chat as well, once access to it is enabled in
-the Bedrock console. The choice is saved as `assistant_model_id` in
+offers in the factory's region, newest first within each family, then
+the OpenAI GPT models that take text and images, newest first, and then
+Amazon Ergo (what is left out, and why, is under
+[The model agents use](#the-model-agents-use)). So a GPT model or Ergo can be
+chosen for the chat as well, once access to it is enabled in the Bedrock
+console. Ergo is listed from its inference profiles: Bedrock does not say
+whether it takes images, and being listed does not mean your account can
+call it. The chat is the place to find out: when Bedrock won't run the
+chosen model, the first message is answered with an error that says so. The
+choice is saved as `assistant_model_id` in
 `~/.cloudagent/config.json` and applies from the next message.
 
 The picker is a button that shows the current choice. Click it and a list
@@ -568,9 +598,10 @@ opens under it, top to bottom:
 - **Default model**, with the name of the model the agents use.
 - An **Anthropic Claude** heading, then the Claude models.
 - An **OpenAI GPT** heading, then the OpenAI models.
+- An **Amazon Ergo** heading, then the Ergo models.
 - **Other model id…**.
 
-Both headings look the same and every model sits at the same indent. A
+The headings look the same and every model sits at the same indent. A
 provider with no models in the list has no heading. The list is drawn by the
 app, not by macOS: it is never taller than the room the window has below the
 button, and it scrolls inside itself, up and down, with the wheel or the
@@ -605,7 +636,8 @@ and the issue drafts work the same way. What differs:
   chat shows and keeps what the model says and does, not its reasoning.
 - **Screenshots** are sent to any model. One that takes no images refuses the
   message; the chat says so and leaves the screenshots out of the
-  conversation so that your next message goes through.
+  conversation so that your next message goes through. Whether Amazon Ergo
+  takes them is not known: Bedrock does not say, and it could not be tried.
 - **Drafting issues** is described under "Describing work in your own words".
 
 Code is changed in one place only: by an agent in a cloud sandbox, where the

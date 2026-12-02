@@ -1646,10 +1646,10 @@ Things in it that aren't obvious:
 - **The model list** (`list_bedrock_models` in `setup_api.py`) is what every model picker offers:
   the wizard's, Settings' **Default model** and a project's **Model** through `setup_models`, the
   chat's through `assistant_models`, which return the same list. It is read live from Bedrock
-  in the configured region: the foundation models of two providers (`byProvider="Anthropic"`,
-  then `"OpenAI"`) and the system-defined inference profiles, page by page. `bedrock_models`
-  turns those into entries, with no Bedrock call of its own, so the tests give it made-up
-  summaries. Each entry is `{id, name, family, version, scope, legacy, provider}`.
+  in the configured region: the foundation models of three providers (`byProvider="Anthropic"`,
+  then `"OpenAI"`, then `"Amazon"`) and the system-defined inference profiles, page by page.
+  `bedrock_models` turns those into entries, with no Bedrock call of its own, so the tests give
+  it made-up summaries and profiles. Each entry is `{id, name, family, version, scope, legacy, provider}`.
   - **Claude** (`claude_models`, `provider: "anthropic"`): the models from 4.5 on (`MIN_VERSION`),
     most capable family first (`FAMILIES`) and newest first within a family.
   - **OpenAI GPT** (`gpt_models`, `provider: "openai"`, `family: "gpt"`), after all the Claude
@@ -1661,19 +1661,51 @@ Things in it that aren't obvious:
     `inputModalities` don't have both `TEXT` and `IMAGE`, or that doesn't say what it takes:
     agents and the chat send screenshots, which a text-only model refuses. Claude entries are
     not asked for their modalities.
+  - **Amazon Ergo** (`ergo_models`, `provider: "amazon"`, `family: "ergo"`), after all the GPT
+    ones: newest version first. It is recognised by the shape of its id,
+    `amazon.ergo-<major>[.<minor>]` with or without a revision at the end, and not from a list
+    of ids, so a later version is listed without a change here. An id with anything else after
+    the version (a variant, a third number) is not Ergo's, and nothing else of Amazon's is
+    listed (Nova, Titan). Ergo is the one model built from its inference profiles alone. What
+    was found when it was added (issue #210, from the project owner's account, in us-east-1 and
+    us-west-2): `list-inference-profiles` has `us.amazon.ergo-1.0` and
+    `global.amazon.ergo-1.0`, both `ACTIVE`, while `list-foundation-models` has no Ergo and
+    `get-foundation-model amazon.ergo-1.0` answers "The provided model identifier is invalid".
+    So there is no summary to start from, and
+    `ergo_models` goes through the ids the active profiles name as well as the summaries. With
+    no summary, Bedrock states no `modelName`, no `inputModalities` and no lifecycle status:
+    `name` is always built (`Amazon Ergo <version>`), `legacy` is false, and the GPT rule on
+    modalities is not applied, so Ergo is listed without knowing whether it takes images.
+    `byProvider="Amazon"` is asked for the day Bedrock does have a summary for it: `legacy` is
+    then the summary's, and a summary that supports `ON_DEMAND` lets the bare id stand in where
+    no profile serves the region, as for the others. Its name and modalities are not used.
+    Being in the list says the least about Ergo: in the same account `converse` refused `us.amazon.ergo-1.0`, `global.amazon.ergo-1.0`, the
+    bare id and the profile's ARN in both regions with that same `ValidationException`, so no
+    request has reached the model, and whether it takes tools, images or cache points is not
+    known. No request is built differently for it. What the code does for any model that is
+    not Claude applies to it unchanged, and untried: `provider_of` reads `amazon` from the id,
+    so agents send it none of Claude's fields and wait out a long silence, and an agent or the
+    chat asks again without cache points if it refuses them.
   - **Names.** `name` is Bedrock's `modelName`, or one built from the id for a model that has
-    none. Bedrock writes GPT names two ways, `GPT 5.4` with a space and `GPT-6.2 Sol` with a
-    hyphen, so `gpt_models` makes every one begin `GPT-<version>`: only what separates `GPT`
-    from the version number changes, the rest of the name is Bedrock's, and the built name is
-    written the same way (`GPT-6.2 Sol`). A name that doesn't begin `GPT` and a version number
+    none (an Ergo name is always built). Bedrock writes GPT names two ways, `GPT 5.4` with a
+    space and `GPT-6.2 Sol` with a hyphen, so `gpt_models` makes every one begin
+    `GPT-<version>`: only what separates `GPT` from the version number changes, the rest of the
+    name is Bedrock's, and the built name is written the same way (`GPT-6.2 Sol`). A name that doesn't begin `GPT` and a version number
     is left alone, and so is every Claude name.
-  - **How a model is called** is the same for both. Newer models are served only through
+  - **How a model is called** is the same for all three. Newer models are served only through
     inference profiles, so `id` is the profile for the region's geography (`us.`, `eu.`,
     `apac.`; `scope` is that prefix), else the `global.` one (`scope: "global"`, shown as
     "global routing"), else the bare model id when the model supports `ON_DEMAND`
     (`scope: "region"`). Only `ACTIVE` profiles count, and a model with no way to call it from
     the region is not listed. `legacy` is Bedrock's `modelLifecycle.status == "LEGACY"`. No id
-    is listed twice.
+    is listed twice. For Ergo, which has no summary, that leaves the two profiles: the
+    geography's, else the global one, and no entry in a region that neither serves.
+  - **The pickers** group the entries by `provider`, keeping the order they arrive in:
+    `"openai"` in an **OpenAI GPT** group, `"amazon"` in an **Amazon Ergo** group after it, and
+    every other entry, one with no `provider` included, as Claude. **Other model id…** is last.
+    A provider with no entries has no group, so a list without Ergo gives the markup it gave
+    before Ergo was listed (`modelPickerHtml` in `setup.js`, `renderModelSetting` in `app.js`,
+    `modelFieldHtml` in `factory.js`, `modelChoices` in `assistant.js`).
 
   The list says what Bedrock offers in the region, not what the account has been given access
   to: that is enabled per model in the Bedrock console, and the check below finds out with a
