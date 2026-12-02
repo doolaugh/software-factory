@@ -378,6 +378,37 @@ A saved model that is in the list is shown selected in its group; one that
 is not is shown in the **Other model id…** box (Settings has no such box, and
 lists it by its id above the others).
 
+Setup's picker, like the chat's, is a button that shows the current choice
+and a list drawn by the app, not by macOS. A project's **Model** and
+Settings' **Default model** are still the system's own menus. Click the
+button, or the **Default model** label above it, and the list opens:
+
+- Top to bottom it has a heading for each Claude family with its models
+  under it ("Claude Opus · Strongest reasoning" and so on), then the
+  "OpenAI GPT · OpenAI models served by Bedrock" and "Amazon Ergo · Amazon
+  models served by Bedrock" groups, then **Other model id…**. A heading
+  cannot be chosen.
+- It opens under the button when it fits there. The picker sits below the
+  checks, often low in the window, so when there is less room under the
+  button than the list needs and more above, it opens above the button
+  instead. Either way it is never taller than the room the window has on
+  that side, it stays inside the window and in front of setup, and it
+  scrolls inside itself, up and down, with the wheel or the trackpad.
+- It opens on the model in use, which is ticked. Click a model to choose it,
+  or use the keyboard: Up and Down move through the options, Home and End go
+  to the first and the last, Enter or Space chooses. Escape or a click
+  anywhere else closes the list and changes nothing; setup stays open.
+- Choosing a model runs the checks again with it, the call to the model
+  included. Choosing the model already chosen runs nothing.
+- **Other model id…** shows a **Model id** box under the picker with the
+  cursor in it. Type an id and press Enter, or **Check again**, to check it.
+  The box is also there when the list can't be read from Bedrock: the picker
+  says so and offers only **Other model id…**.
+- The step is drawn again when the checks come back. A list that is open
+  then stays open, scrolled to where it was. It follows the button if the
+  page is scrolled or the window resized, and closes if the button is no
+  longer in the window, or when you leave the step or close setup.
+
 ### More than one GitHub account
 
 The factory can hold a token for each GitHub account you work in. Setup's

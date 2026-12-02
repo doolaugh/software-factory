@@ -1704,8 +1704,11 @@ Things in it that aren't obvious:
     `"openai"` in an **OpenAI GPT** group, `"amazon"` in an **Amazon Ergo** group after it, and
     every other entry, one with no `provider` included, as Claude. **Other model id…** is last.
     A provider with no entries has no group, so a list without Ergo gives the markup it gave
-    before Ergo was listed (`modelPickerHtml` in `setup.js`, `renderModelSetting` in `app.js`,
-    `modelFieldHtml` in `factory.js`, `modelChoices` in `assistant.js`).
+    before Ergo was listed (`modelChoices` in `setup.js`, `renderModelSetting` in `app.js`,
+    `modelFieldHtml` in `factory.js`, `modelChoices` in `assistant.js`). The wizard's picker and
+    the chat's are a button and a list the page draws itself, one piece of code for both
+    (`pickList` in `assistant.js`): the open list of a `<select>`, which the other two still
+    are, is a macOS menu that the page can neither style nor scroll.
 
   The list says what Bedrock offers in the region, not what the account has been given access
   to: that is enabled per model in the Bedrock console, and the check below finds out with a
