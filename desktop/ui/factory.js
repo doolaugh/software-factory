@@ -155,12 +155,15 @@
     return `<${tag} class="${cls}" ${attrs} data-act="${esc(keys.join(" "))}"${on ? ' aria-busy="true"' : ""}${disabled}>${on ? `<span class="spinner"></span>${busy}` : html}</${tag}>`;
   }
 
-  // Where action buttons are drawn, and what paints each again.
+  // Where action buttons are drawn, and what paints each again. A project form is never painted again for its
+  // button, only the button is: renderColumns() leaves the Configuration tab alone, and redrawSubmit() does the rest.
   const ACTION_VIEWS = [
     ["#f-tabs", () => renderHeader()],
     ["#f-body", () => renderColumns()],
     ["#f-drawer", () => (F.backlogItem ? renderBacklogDrawer() : renderDrawer())],
     ["#f-review-foot", () => renderReviewFoot()],
+    ["#f-settings-form", () => redrawSubmit($("#f-settings-form"))],   // in the page only while the Configuration tab is
+    ["#f-project-form", () => redrawSubmit($("#f-project-form"))],
   ];
 
   /** An action started or ended: paint again whatever is showing a button of its. Only that: a view without
@@ -168,7 +171,7 @@
    *  replaces that element, so the keyboard goes back to it when it has ended up nowhere. */
   function redrawAction(key, held) {
     const shown = `[data-act~="${CSS.escape(key)}"]`;
-    for (const [view, draw] of ACTION_VIEWS) if ($(shown, $(view))) draw();
+    for (const [view, draw] of ACTION_VIEWS) if ($(`${view} ${shown}`)) draw();
     if (!held || (document.activeElement && document.activeElement !== document.body)) return;
     const el = $(held);
     if (el && !$$(".modal").some((m) => !m.hidden && !m.contains(el))) el.focus({ preventScroll: true });
@@ -176,7 +179,7 @@
 
   /** How to find the element the keyboard is on again once a repaint has replaced it: by its tag and its data attributes. */
   function keyboardAt() {
-    const el = document.activeElement?.closest?.("#view-factory, #f-review-modal") && document.activeElement;
+    const el = document.activeElement?.closest?.("#view-factory, #f-review-modal, #f-project-modal") && document.activeElement;
     const data = el ? [...el.attributes].filter((a) => a.name.startsWith("data-")) : [];
     return data.length ? el.tagName.toLowerCase() + data.map((a) => `[${a.name}="${CSS.escape(a.value)}"]`).join("") : null;
   }
@@ -1108,8 +1111,24 @@
       <div class="modal-actions">
         <span class="spacer"></span>
         ${isNew ? '<button type="button" class="btn btn-ghost" data-close>Cancel</button>' : ""}
-        <button type="submit" class="btn btn-primary">${!isNew ? "Save changes" : F.repoMode === "new" ? "Create repo and connect" : "Connect project"}</button>
+        ${submitBtnHtml(isNew, saveKey(isNew, p?.id))}
       </div>`;
+  }
+
+  /** What act() runs a project form's save under: the connect dialog has one key, and each project's Configuration tab its own. */
+  const saveKey = (isNew, id) => (isNew ? "connect" : `save:${id}`);
+
+  /** A project form's submit button. It is an action button (actionBtn), so while the form's save runs it is
+   *  disabled and says so, also in a form drawn meanwhile: the Configuration tab left and opened again. */
+  function submitBtnHtml(isNew, key) {
+    const label = !isNew ? "Save changes" : F.repoMode === "new" ? "Create repo and connect" : "Connect project";
+    return actionBtn(key, { cls: "btn btn-primary", attrs: 'type="submit"', html: label, busy: isNew ? "Connecting…" : "Saving…" });
+  }
+
+  /** Draw a project form's submit button again, and nothing else of the form: painting the form would lose what is typed in it. */
+  function redrawSubmit(form) {
+    const button = form && $('button[type="submit"]', form);
+    if (button) button.outerHTML = submitBtnHtml(form.dataset.new === "1", button.dataset.act);
   }
 
   // ---------------------------------------------------------------- model
@@ -1317,20 +1336,20 @@
     }
   }
 
+  /** Save a project form: the connect dialog's, or the Configuration tab's. The save is an action (act), so the
+   *  form's button says it is under way until it has returned, and a second submit meanwhile starts nothing. */
   async function submitProject(form) {
     const isNew = form.dataset.new === "1";
-    const data = { ...readForm(form), new: isNew };
-    const budget = form.elements.monthly_token_budget, unlimited = form.elements.monthly_token_unlimited;
-    if (budget && unlimited && (unlimited.checked || !budget.value.trim())) {      // "No limit" is sent as null, never as 0
-      unlimited.checked = true;
-      budget.value = "";
-      data.monthly_token_budget = null;
-    }
-    delete data.monthly_token_unlimited;
-    if (!isNew) { data.id = F.project; data.related_repos = F.related.list.map((r) => ({ url: r.url, note: r.note || "", writable: !!r.writable })); }
-    const button = $('button[type="submit"]', form);
-    button.disabled = true;
-    try {
+    await act(saveKey(isNew, F.project), async () => {
+      const data = { ...readForm(form), new: isNew };
+      const budget = form.elements.monthly_token_budget, unlimited = form.elements.monthly_token_unlimited;
+      if (budget && unlimited && (unlimited.checked || !budget.value.trim())) {      // "No limit" is sent as null, never as 0
+        unlimited.checked = true;
+        budget.value = "";
+        data.monthly_token_budget = null;
+      }
+      delete data.monthly_token_unlimited;
+      if (!isNew) { data.id = F.project; data.related_repos = F.related.list.map((r) => ({ url: r.url, note: r.note || "", writable: !!r.writable })); }
       const result = await call("factory_save_project", data);
       const id = result.project.id;
       if (isNew) {
@@ -1347,7 +1366,7 @@
         toast("Saved", "success");
         await loadOverview();
       }
-    } catch { /* shown by call() */ } finally { button.disabled = false; }
+    });
   }
 
   // ---------------------------------------------------------------- settings

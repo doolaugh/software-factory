@@ -1325,6 +1325,7 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 .su-done-mark { display: grid; place-items: center; width: 64px; height: 64px; border-radius: 22px; background: var(--green); color: #fff; box-shadow: 0 4px 0 color-mix(in srgb, var(--green) 60%, #000); }
 .su-done-mark svg { width: 30px; height: 30px; }
 .btn .spinner { width: 12px; height: 12px; }
+.btn-primary .spinner { border-color: color-mix(in srgb, var(--on-accent) 30%, transparent); border-top-color: var(--on-accent); }   /* the spinner's own arc is the button's orange: it would not show */
 
 /* ---------- Navy rails ----------
    The sidebar and the setup rail are AWS navy in both themes. Tokens that are

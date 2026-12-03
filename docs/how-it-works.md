@@ -1337,9 +1337,18 @@ Things in it that aren't obvious:
   or failed, and puts the keyboard back where it was when a repaint replaced the element it was on.
   A new button needs only to be rendered with `actionBtn` under the key its `act` call uses. An
   action whose result has to be read back before the button can be drawn truthfully (Retry,
-  releasing a plan) does that read inside its `act`, so the button is never idle in between. The
-  buttons that are still drawn by hand are the ones with a flow of their own ("Merge all", the
-  review's two-step merge, "Draft issue") and the submit buttons of the forms.
+  releasing a plan) does that read inside its `act`, so the button is never idle in between.
+  The submit button of a project form is one of these buttons: "Save changes" in the Configuration
+  tab says "Saving…", and the connect dialog's ("Connect project" or "Create repo and connect")
+  says "Connecting…". `submitProject` runs the save through `act` under `save:<project id>`, or
+  `connect` for the dialog, and `projectFormHtml` draws the button with `actionBtn`
+  (`submitBtnHtml`), so a Configuration tab that was left and opened again mid-save shows the save
+  as still running, and a second submit, Enter in a field included, starts nothing. What differs
+  is the repaint: a form someone is typing in is never painted again, so `act` replaces the button
+  alone (`redrawSubmit`) and every field keeps what it holds. A spinner on an orange button
+  (`.btn-primary`) is drawn in the colour of the button's text, since its usual arc is that orange.
+  The buttons that are still drawn by hand are the ones with a flow of their own ("Merge all", the
+  review's two-step merge, "Draft issue") and the submit buttons of the other forms.
 - **The checks view** reads `checks.json` and `checks-before.json` from the newest attempt, and
   shows each check as passed, failed, timed out, already failing, or not installed.
 - **The Assistant** (`assistant_api.py`) is a Bedrock model with tools that run on your Mac: read
