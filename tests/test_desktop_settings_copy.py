@@ -1,5 +1,6 @@
 """The Settings dialog's Claude Code command: one code block as wide as its field, with a copy icon
-inside it at the right end. The Codex command under it is the same block again. The real index.html, styles.css and app.js in a headless Chromium with
+inside it at the right end. The Codex command under it is the same block again, and one explanation under the
+two says what running either does. The real index.html, styles.css and app.js in a headless Chromium with
 the Python side stubbed. Skipped where Playwright has no browser to run."""
 
 import json
@@ -34,6 +35,19 @@ window.copied = [];
 Object.defineProperty(navigator, "clipboard", { value: { writeText: async (text) => { window.copied.push(text); } } });
 """
 
+# The explanation the two commands share: every piece of help text in their group, and where the group and its rows are.
+SHARED = """() => {
+  const box = (el) => { const b = el.getBoundingClientRect(); return { left: b.left, right: b.right, top: b.top, bottom: b.bottom }; };
+  const group = document.querySelector(".set-clients"), form = document.querySelector("#settings-form");
+  const said = (within) => [...within.querySelectorAll("small")].filter((el) => /Terminal/.test(el.textContent));
+  return {
+    help: said(group).map((el) => ({ id: el.id, text: el.textContent, shown: el.getClientRects().length > 0, ...box(el) })),
+    everywhere: said(form).length, role: group.getAttribute("role"), described: group.getAttribute("aria-describedby"),
+    fields: [...group.querySelectorAll(".field")].map((el) => el.querySelector("span").textContent),
+    rows: [...group.querySelectorAll(".set-copy")].map(box), group: box(group),
+  };
+}"""
+
 # The field's parts, the command's scrolling, and how the icon button is drawn.
 MEASURE = """() => {
   const box = (el) => { const b = el.getBoundingClientRect(); return { left: b.left, right: b.right, top: b.top, bottom: b.bottom, width: b.width, height: b.height }; };
@@ -43,7 +57,7 @@ MEASURE = """() => {
   range.selectNodeContents(code);
   const look = (el) => { const c = getComputedStyle(el); return { background: c.backgroundColor, border: c.borderTopWidth, shadow: c.boxShadow, color: c.color, outline: c.outlineStyle, radius: c.borderTopLeftRadius }; };
   return {
-    field: box(field), help: box(field.querySelector("small")), other: box(document.querySelector("#set-arn")),
+    field: box(field), help: box(document.querySelector("#set-clients-help")), other: box(document.querySelector("#set-arn")),
     block: box(block), holds: [...block.children].map((el) => el.id), buttons: field.querySelectorAll("button").length,
     code: box(code), text: box(range), across: code.clientWidth, whole: code.scrollWidth, scrolled: code.scrollLeft,
     selectable: getComputedStyle(code).userSelect,
@@ -54,13 +68,15 @@ MEASURE = """() => {
 CLEAR = "rgba(0, 0, 0, 0)"
 
 # The two command fields side by side: what each is called and holds, where its parts are, and how they are drawn.
+# `help` is whatever explanation a field has to itself: none, now that the two share one.
 BOTH = """() => {
   const box = (el) => { const b = el.getBoundingClientRect(); return { left: b.left, right: b.right, width: b.width, height: b.height }; };
   const look = (el) => { const c = getComputedStyle(el); return [c.backgroundColor, c.borderTopWidth, c.borderTopLeftRadius, c.boxShadow, c.color, c.font, c.padding, c.outlineStyle]; };
   return [...document.querySelectorAll(".set-copy")].map((block) => {
     const field = block.closest(".field"), code = block.querySelector("code"), button = block.querySelector("button");
     return {
-      name: field.querySelector("span").textContent, help: field.querySelector("small").textContent, top: block.getBoundingClientRect().top,
+      name: field.querySelector("span").textContent, help: [...field.querySelectorAll("small")].map((el) => el.textContent), top: block.getBoundingClientRect().top,
+      bottom: block.getBoundingClientRect().bottom,
       holds: [...block.children].map((el) => el.id), command: code.textContent, across: code.clientWidth, whole: code.scrollWidth,
       label: button.getAttribute("aria-label"), title: button.title, icon: button.innerHTML,
       boxes: [block, button, button.querySelector("svg")].map(box), offset: block.getBoundingClientRect().right - button.getBoundingClientRect().right,
@@ -177,11 +193,45 @@ def test_codex_has_a_command_of_its_own_under_claude_code_drawn_the_same(browser
     claude, codex = page.evaluate(BOTH)   # the two of them, in this order
     assert (claude["name"], codex["name"]) == ("Claude Code", "Codex") and claude["top"] < codex["top"]
     assert codex["holds"] == ["set-codex", "set-codex-copy"] and codex["command"] == CODEX and claude["command"] == COMMAND
-    assert codex["help"] == claude["help"].replace("Claude Code", "Codex") and "Run this once in Terminal" in codex["help"]
+    assert claude["help"] == codex["help"] == []   # neither repeats the explanation: see the test below
     # The same block, icon and drawing as the one above, with a name that tells the two buttons apart.
     assert codex["boxes"] == claude["boxes"] and codex["offset"] == claude["offset"] and codex["looks"] == claude["looks"]
     assert codex["icon"] == claude["icon"] and codex["title"] == "Copy" and codex["label"] == "Copy Codex command"
     assert codex["whole"] > codex["across"]   # one line that scrolls, not wrapped
+    assert page.errors == []
+    page.close()
+
+
+def test_one_explanation_under_the_two_commands_covers_both_clients(browser):
+    page = open_settings(browser)
+    at = page.evaluate(SHARED)
+    # Said once in the whole dialog, in the group the two rows are in, and shown.
+    assert at["fields"] == ["Claude Code", "Codex"] and len(at["help"]) == 1 and at["everywhere"] == 1, at
+    said = at["help"][0]
+    text = said["text"]
+    assert said["shown"] and text.count("Terminal") == 1 and text.count("Claude Code") == 1 and text.count("Codex") == 1
+    # What it told each client's reader before: how to set it up, what the client can then do, and what it can't.
+    for part in ("once in Terminal", "read the board, file issues and send instructions to the agents from any folder",
+                 "change a project's code through this; that stays with the agents"):
+        assert part in text, text
+    # Under both rows, as wide as they are, and tied to the group for a screen reader.
+    claude, codex = at["rows"]
+    assert claude["bottom"] < codex["top"] and codex["bottom"] < said["top"] and said["bottom"] <= at["group"]["bottom"] + 0.1, at
+    assert said["top"] - codex["bottom"] == pytest.approx(5, abs=0.6)   # as close as any field's help is to its control
+    for row in (claude, codex):
+        assert row["left"] == pytest.approx(said["left"], abs=0.1) and row["right"] == pytest.approx(said["right"], abs=0.1), at
+    assert at["role"] == "group" and at["described"] == said["id"] == "set-clients-help"
+    assert page.errors == []
+    page.close()
+
+
+def test_each_icon_copies_its_own_client_s_whole_command(browser):
+    page = open_settings(browser)
+    for presses, (button, command) in enumerate([("#set-mcp-copy", COMMAND), ("#set-codex-copy", CODEX), ("#set-mcp-copy", COMMAND)], start=1):
+        page.click(button)
+        page.wait_for_function("(n) => window.copied.length === n", arg=presses)
+        assert page.evaluate("window.copied.at(-1)") == command   # all of it, and never the other client's
+    assert page.locator(".toast.success").count() == 3
     assert page.errors == []
     page.close()
 
