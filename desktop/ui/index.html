@@ -316,15 +316,17 @@
         <div id="set-accounts"></div>
         <small>New projects use the default; each project can choose another in its Configuration tab. Add accounts in setup's GitHub step, or from a project's GitHub account menu.</small>
       </div>
-      <div class="field">
-        <span>Claude Code</span>
-        <div class="set-copy"><code id="set-mcp"></code><button type="button" id="set-mcp-copy" aria-label="Copy command" title="Copy"></button></div>
-        <small>Run this once in Terminal. Claude Code can then read the board, file issues and send instructions to the agents from any folder. It can't change a project's code through this; that stays with the agents.</small>
-      </div>
-      <div class="field">
-        <span>Codex</span>
-        <div class="set-copy"><code id="set-codex"></code><button type="button" id="set-codex-copy" aria-label="Copy Codex command" title="Copy"></button></div>
-        <small>Run this once in Terminal. Codex can then read the board, file issues and send instructions to the agents from any folder. It can't change a project's code through this; that stays with the agents.</small>
+      <!-- Claude Code's command and Codex's, each with a copy button of its own, and one explanation for the two. -->
+      <div class="set-clients" role="group" aria-label="Claude Code and Codex" aria-describedby="set-clients-help">
+        <div class="field">
+          <span>Claude Code</span>
+          <div class="set-copy"><code id="set-mcp"></code><button type="button" id="set-mcp-copy" aria-label="Copy command" title="Copy"></button></div>
+        </div>
+        <div class="field">
+          <span>Codex</span>
+          <div class="set-copy"><code id="set-codex"></code><button type="button" id="set-codex-copy" aria-label="Copy Codex command" title="Copy"></button></div>
+        </div>
+        <small id="set-clients-help">Run either command once in Terminal. Claude Code or Codex, whichever it is for, can then read the board, file issues and send instructions to the agents from any folder. Neither can change a project's code through this; that stays with the agents.</small>
       </div>
       <div id="conn-result" class="conn-result"></div>
       <div class="modal-actions">
