@@ -61,6 +61,7 @@ PLACEHOLDER = "Bedrock model id or inference profile"
 # what was saved, `world.hold` keeps the model list back until `world.release()`, and
 # `world.chat_listed` says that the chat has been given it. The wizard's checks answer `world.checks`
 # (none, unless a test gives some) once `world.checking`, if a test has put a promise there, settles.
+# `world.accounts` is the logins of GitHub accounts added to the one there always is.
 BRIDGE = """
 window.world = { calls: [], hold: null, release: null, checking: null, ...WORLD };
 const said = (name, value) => { world.calls.push([name, value]); return value; };
@@ -76,7 +77,7 @@ const backend = {
   factory_backlog: async () => ({ supported: true, issues: [] }),
   factory_webhook_info: async () => ({ url: "https://hooks.example/demo", events: ["issues"], secret_id: "demo" }),
   factory_related_repos: async () => ({ candidates: [], suggested: [] }),
-  factory_github_accounts: async () => ({ default: "acme", accounts: [{ login: "acme", default: true }] }),
+  factory_github_accounts: async () => ({ default: "acme", accounts: [{ login: "acme", default: true }, ...(world.accounts || []).map((login) => ({ login }))] }),
   factory_default_model: async () => ({ model_id: world.default, live: true }),
   factory_set_default_model: async (id) => ({ model_id: said("factory_set_default_model", id), live: true }),
   factory_save_project: async (data) => { said("factory_save_project", data.model_id); return { project: { ...project, model_id: data.model_id } }; },
@@ -1484,7 +1485,9 @@ def test_settings_button_is_disabled_and_says_why_while_loading_when_unreadable_
 
 
 def test_settings_list_follows_its_button_when_the_dialog_scrolls_or_the_window_changes_and_closes_when_the_button_is_out_of_view(browser):
-    page = open_app(browser, models=MANY, default=DEEP, **SMALLEST)
+    # Three GitHub accounts: with their rows under the picker, the dialog scrolls far enough to take the button
+    # out of its view (with one account it scrolls, but not that far).
+    page = open_app(browser, models=MANY, default=DEEP, accounts=["beta", "gamma"], **SMALLEST)
     to_settings(page)
     scroll = lambda top: page.eval_on_selector(CARD, "(el, top) => { el.scrollTop = top; return el.scrollTop; }", top)
     # The dialog is taller than the smallest window, so its card scrolls.
@@ -1505,7 +1508,7 @@ def test_settings_list_follows_its_button_when_the_dialog_scrolls_or_the_window_
     # window: with nothing to be seen by, the list closes. Nothing was chosen.
     page.set_viewport_size(SMALLEST)
     page.evaluate(FRAME)
-    assert scroll(0) == 0 and scroll(before["under"] - 6) > 350
+    assert scroll(0) == 0 and scroll(before["under"] - 6) == pytest.approx(before["under"] - 6, abs=1)
     page.wait_for_selector(SET_LIST, state="detached")
     edges = "(el) => { const b = el.getBoundingClientRect(); return [b.top, b.bottom]; }"
     assert 0 < page.eval_on_selector(SETTINGS, edges)[1] < page.eval_on_selector(CARD, edges)[0]
