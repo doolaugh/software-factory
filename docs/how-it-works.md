@@ -1713,11 +1713,19 @@ Things in it that aren't obvious:
     `"openai"` in an **OpenAI GPT** group, `"amazon"` in an **Amazon Ergo** group after it, and
     every other entry, one with no `provider` included, as Claude. **Other model id…** is last.
     A provider with no entries has no group, so a list without Ergo gives the markup it gave
-    before Ergo was listed (`modelChoices` in `setup.js`, `renderModelSetting` in `app.js`,
-    `modelFieldHtml` in `factory.js`, `modelChoices` in `assistant.js`). The wizard's picker and
-    the chat's are a button and a list the page draws itself, one piece of code for both
-    (`pickList` in `assistant.js`): the open list of a `<select>`, which the other two still
-    are, is a macOS menu that the page can neither style nor scroll.
+    before Ergo was listed (`modelChoices` in `setup.js`, `modelSettingChoices` in `app.js`,
+    `modelFieldHtml` in `factory.js`, `modelChoices` in `assistant.js`). The wizard's picker,
+    the chat's and Settings' are a button and a list the page draws itself, one piece of code
+    for all three (`pickList` in `assistant.js`): the open list of a `<select>`, which a
+    project's still is, is a macOS menu that the page can neither style nor scroll.
+    Settings' differs from the wizard's in four ways. `app.js` loads before `assistant.js`, so
+    it makes its list when Settings first shows the picker (`modelSettingList`), not as the
+    file is read. The list is a child of `<body>` and the dialog is `position: fixed`, so the
+    list has a `z-index` above `.modal`'s (`#set-model-list` in `styles.css`). `closeModals()`
+    closes the list, which is not inside the dialog it hides. And a press on the dialog's
+    backdrop that finds the list open closes the list only: a listener on `window` notes
+    whether the list is open before `pickList`'s own listener on `document` closes it, and
+    the backdrop's handler leaves the dialog open if it was.
 
   The list says what Bedrock offers in the region, not what the account has been given access
   to: that is enabled per model in the Bedrock console, and the check below finds out with a

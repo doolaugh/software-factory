@@ -1257,6 +1257,8 @@
     button.disabled = disabled;
   }
 
+  /** Read the default model and the models there are, and draw the picker: "Loading…" meanwhile, "Unavailable"
+      with the reason in the note if that fails, and disabled on a deployment that cannot take a change. */
   async function renderModelSetting() {
     const button = $("#set-model"), note = $("#set-model-note"), run = ++MS.run;
     button.onclick = () => modelSettingList().toggle();
@@ -1288,7 +1290,7 @@
     const run = MS.run, button = $("#set-model");
     const name = modelSettingChoices().rows.flatMap((row) => row.options || [row]).find(([v]) => v === value)?.[1] ?? value;
     MS.saving = true;
-    showModelSetting({ disabled: true });
+    showModelSetting({ text: name, disabled: true });   // what was picked, as a <select> shows while it is saved
     let saved = null;
     try {
       saved = await call("factory_set_default_model", value);

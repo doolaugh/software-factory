@@ -378,9 +378,9 @@ A saved model that is in the list is shown selected in its group; one that
 is not is shown in the **Other model id…** box (Settings has no such box, and
 lists it by its id above the others).
 
-Setup's picker, like the chat's, is a button that shows the current choice
-and a list drawn by the app, not by macOS. A project's **Model** and
-Settings' **Default model** are still the system's own menus. Click the
+Setup's picker, the chat's and Settings' **Default model** are each a button
+that shows the current choice and a list drawn by the app, not by macOS. Only
+a project's **Model** is still the system's own menu. In setup, click the
 button, or the **Default model** label above it, and the list opens:
 
 - Top to bottom it has a heading for each Claude family with its models
@@ -408,6 +408,35 @@ button, or the **Default model** label above it, and the list opens:
   then stays open, scrolled to where it was. It follows the button if the
   page is scrolled or the window resized, and closes if the button is no
   longer in the window, or when you leave the step or close setup.
+
+**Default model** in Settings opens the same list, the same way: by a click
+on the button or on its label, or with the Up or Down arrow on the button.
+
+- Top to bottom it has what the menu had: a saved id the list does not have,
+  shown by its id; the Claude models, with no heading; then the **OpenAI
+  GPT** and **Amazon Ergo** groups. There is no **Other model id…** here.
+- It opens under the button, or above it when there is less room under it
+  than the list needs and more above. It is in front of the Settings dialog
+  and not cut off by it, never taller than the room the window has on that
+  side of the button, and it scrolls inside itself, up and down. It opens on
+  the model in use, which is ticked, and the keys are setup's.
+- Choosing a model saves it at once, after the two calls to it described
+  above, and says "Agents now use <name>, from their next run". The button
+  is disabled while that runs. If the model is refused the message says why
+  and the button shows the saved model again. Choosing the model already
+  chosen saves nothing.
+- Escape or a click anywhere else closes the list and changes nothing, and
+  Settings stays open. That includes a click on the dimmed area around the
+  dialog: the first closes the list, the next closes Settings. Closing
+  Settings any other way (**Cancel**, **Save**, **Setup**) closes the list
+  with it.
+- The list follows the button if Settings is scrolled or the window resized,
+  and closes once the button is scrolled out of view.
+- The button is disabled, and opens nothing, in three cases: while the list
+  is being read ("Loading…"), when it can't be read ("Unavailable", with the
+  reason under it), and on a deployment made before the model could be
+  changed here, where it shows the model in use and the note under it says
+  to update the deployment once.
 
 ### More than one GitHub account
 

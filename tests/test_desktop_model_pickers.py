@@ -1274,10 +1274,10 @@ def test_settings_model_is_chosen_with_the_mouse_or_with_the_keyboard_alone_and_
     assert page.inner_text(SETTINGS) == "Claude Sonnet 5"
 
     # The mouse: a click on an option closes the list and saves that model. While it is being saved the button is
-    # disabled; after it, the button says the model, is enabled again and has the keyboard.
+    # disabled and says what was picked; after it, the button says the model, is enabled again and has the keyboard.
     page.evaluate("world.wait()")
     pick(page, DEEP, SETTINGS)
-    assert page.is_disabled(SETTINGS) and closed(page, SETTINGS) and set_calls(page) == []
+    assert page.is_disabled(SETTINGS) and page.inner_text(SETTINGS) == "GPT-8" and closed(page, SETTINGS) and set_calls(page) == []
     page.click(SETTINGS, force=True)   # a disabled button opens nothing
     assert page.locator(SET_LIST).count() == 0
     page.evaluate("world.go()")
@@ -1337,7 +1337,7 @@ def test_settings_model_is_chosen_with_the_mouse_or_with_the_keyboard_alone_and_
     # A save the Python side refuses is said, and the button goes back to showing the model that is saved.
     page.evaluate("() => { world.refuse = true; world.wait(); }")
     pick(page, DEEP, SETTINGS)
-    assert page.is_disabled(SETTINGS)
+    assert page.is_disabled(SETTINGS) and page.inner_text(SETTINGS) == "GPT-8"
     page.evaluate("world.go()")
     page.wait_for_selector(f"{SETTINGS}:not([disabled])")
     assert toasts()[-1] == "Bedrock refused that model" and page.inner_text(SETTINGS) == "Claude Sonnet 17" and chosen(page, SETTINGS) == SET_VALUES[2]
