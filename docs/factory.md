@@ -870,6 +870,46 @@ project's code: that stays with the agents, behind the checks and the reviewer.
 Claude Code asks before it calls a tool, which is the confirmation step for the
 two that start agent work.
 
+### From Codex
+
+Codex can connect to the same MCP server. It starts `desktop/mcp_server.py` as
+a subprocess and talks to it over stdio, as Claude Code does, so there is
+nothing else to run or deploy. Add this entry to `~/.codex/config.toml`
+(create the file if it does not exist):
+
+```toml
+[mcp_servers.software-factory]
+command = "/path/to/software-factory/.venv/bin/python"
+args = ["-m", "desktop.mcp_server"]
+cwd = "/path/to/software-factory"
+```
+
+Replace both example paths with your own, written out in full (no `~`):
+
+- `command` is the absolute path to the Python of the environment the factory
+  is installed in, the one that runs the desktop app. It is the same path as
+  in the command the app's Settings shows under **Claude Code**.
+- `cwd` is the directory of your checkout of this repository, the one that
+  contains `desktop/`. The server is started from there, so
+  `-m desktop.mcp_server` is found even if the environment does not have the
+  package installed.
+
+Codex reads `config.toml` when it starts, so a session that is already open
+does not see the new entry. After saving the file, quit Codex and start it
+again (in an editor extension, reload the editor window), then open a new
+session.
+
+To check the connection, ask Codex to list your factory projects, for example
+"List my Software Factory projects". It should call `list_projects` and answer
+with each project's name, repository and item counts. If it says it has no
+such tool, or the server fails to start, check the two paths in the entry and
+that the desktop app itself works with the same environment: the server reads
+the app's settings from `~/.cloudagent/config.json`.
+
+Codex gets the same five tools described above, with the same rules:
+`create_issue` and `tell_agent` can start paid agent work, and there is no tool
+that changes a project's code.
+
 ### Other trackers
 
 The code always lives on GitHub (that's where agents push and open pull
