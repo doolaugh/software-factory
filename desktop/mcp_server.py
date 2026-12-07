@@ -2,6 +2,7 @@
 terminal can see the board, file issues and talk to the agents.
 
     claude mcp add --scope user software-factory -- /path/to/python -m desktop.mcp_server
+    codex mcp add software-factory --env PYTHONPATH=/path/to/checkout -- /path/to/python -m desktop.mcp_server
 
 It speaks MCP over stdio: one JSON-RPC message per line on stdin and stdout.
 It uses the same AWS account, region and stack as the desktop app, read from

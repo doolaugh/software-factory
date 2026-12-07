@@ -1,8 +1,12 @@
 """The MCP server that lets Claude Code hand work to the factory."""
 
 import json
+import shlex
+import subprocess
+import sys
 
-from desktop import mcp_server
+from desktop import mcp_server, setup_api
+from desktop.factory_api import FactoryApi
 
 
 class Api:
@@ -132,3 +136,24 @@ def test_problems_come_back_as_tool_errors_the_model_can_read():
     assert failed and text == "Say which project: web, api"
     assert "| Add a health check |" in call(Api(("web", "api")), "list_items", project="api")[0]
     assert call(Api(), "delete_everything")[1] is True
+
+
+def test_the_settings_commands_register_this_server_with_this_installation_s_paths_quoted_for_a_shell(tmp_path, monkeypatch):
+    python, checkout = tmp_path / "Software Factory" / ".venv" / "bin" / "python", tmp_path / "Software Factory's checkout"
+    monkeypatch.setattr(sys, "executable", str(python))
+    monkeypatch.setattr(setup_api, "PROJECT_ROOT", checkout)
+    commands = FactoryApi().factory_mcp_command()
+    server = [str(python), "-m", "desktop.mcp_server"]                # what a shell hands on, spaces and the quote included
+    assert shlex.split(commands["command"]) == ["claude", "mcp", "add", "--scope", "user", "software-factory", "--", *server]
+    assert shlex.split(commands["codex"]) == ["codex", "mcp", "add", "software-factory", "--env", f"PYTHONPATH={checkout}", "--", *server]
+    assert "\n" not in commands["codex"]                              # one line to paste
+
+
+def test_the_server_codex_is_given_starts_in_any_folder_with_only_what_the_command_names(tmp_path):
+    words = shlex.split(FactoryApi().factory_mcp_command()["codex"])
+    name, value = words[words.index("--env") + 1].split("=", 1)
+    hello = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}) + "\n"
+    done = subprocess.run(words[words.index("--") + 1:], input=hello, capture_output=True, text=True, timeout=120,
+                          cwd=tmp_path, env={name: value, "HOME": str(tmp_path)})   # no settings file there: it starts without one
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout)["result"]["serverInfo"]["name"] == "software-factory"

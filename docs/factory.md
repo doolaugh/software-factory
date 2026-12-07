@@ -870,6 +870,18 @@ project's code: that stays with the agents, behind the checks and the reviewer.
 Claude Code asks before it calls a tool, which is the confirmation step for the
 two that start agent work.
 
+### From Codex
+
+Codex can use the same server. Settings shows a second command under
+**Codex**; run it once in Terminal, from any folder:
+
+```
+codex mcp add software-factory --env PYTHONPATH=/path/to/checkout -- /path/to/.venv/bin/python -m desktop.mcp_server
+```
+
+The command the app shows has this installation's own paths in it, quoted
+where they need it, so paste it as it is. Codex then has the same five tools.
+
 ### Other trackers
 
 The code always lives on GitHub (that's where agents push and open pull

@@ -1206,9 +1206,13 @@
     window.Factory?.accounts($("#set-accounts"));
     renderModelSetting();
     renderHistorySetting();
-    api().factory_mcp_command().then((r) => { $("#set-mcp").textContent = r.command; }).catch(() => { $("#set-mcp").textContent = "Unavailable"; });
-    $("#set-mcp-copy").innerHTML = ICONS.copy;
-    $("#set-mcp-copy").onclick = async () => { await copyText($("#set-mcp").textContent); toast("Copied. Paste it into Terminal.", "success"); };
+    // One command each for Claude Code and for Codex, both from the same call.
+    const commands = api().factory_mcp_command();
+    for (const [id, key] of [["#set-mcp", "command"], ["#set-codex", "codex"]]) {
+      commands.then((r) => { $(id).textContent = r[key] || "Unavailable"; }).catch(() => { $(id).textContent = "Unavailable"; });
+      $(`${id}-copy`).innerHTML = ICONS.copy;
+      $(`${id}-copy`).onclick = async () => { await copyText($(id).textContent); toast("Copied. Paste it into Terminal.", "success"); };
+    }
   }
 
   /** The Settings dialog's "Default model": the default for every project, changed in place.

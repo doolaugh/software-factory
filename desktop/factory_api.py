@@ -1195,8 +1195,13 @@ class FactoryApi:
         return {"released": len(result["released"]), "failed": failed}
 
     def factory_mcp_command(self) -> dict:
-        """The command that connects Claude Code to this factory (desktop/mcp_server.py)."""
-        return {"command": f"claude mcp add --scope user software-factory -- {shlex.quote(sys.executable)} -m desktop.mcp_server"}
+        """The commands that connect Claude Code (`command`) and Codex (`codex`) to this factory
+        (desktop/mcp_server.py), built from the Python this app runs on. Codex's also names this
+        checkout as PYTHONPATH, so the server is found whichever folder Codex starts it in."""
+        from desktop.setup_api import PROJECT_ROOT
+        server = f"{shlex.quote(sys.executable)} -m desktop.mcp_server"
+        return {"command": f"claude mcp add --scope user software-factory -- {server}",
+                "codex": f"codex mcp add software-factory --env {shlex.quote(f'PYTHONPATH={PROJECT_ROOT}')} -- {server}"}
 
     def factory_default_model(self) -> dict:
         """The model agents use unless their project names one. `live` says whether this

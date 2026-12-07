@@ -1,5 +1,5 @@
 """The Settings dialog's Claude Code command: one code block as wide as its field, with a copy icon
-inside it at the right end. The real index.html, styles.css and app.js in a headless Chromium with
+inside it at the right end. The Codex command under it is the same block again. The real index.html, styles.css and app.js in a headless Chromium with
 the Python side stubbed. Skipped where Playwright has no browser to run."""
 
 import json
@@ -13,6 +13,8 @@ UI = Path(__file__).parent.parent / "desktop" / "ui"
 # Longer than the dialog is wide, as the real one is.
 COMMAND = ("claude mcp add --scope user software-factory -- /Applications/Software\\ Factory.app/Contents/MacOS/python "
            "-m desktop.mcp_server --region us-west-2 --table factory-prod")
+CODEX = ("codex mcp add software-factory --env 'PYTHONPATH=/Users/me/Software Factory' -- "
+         "'/Users/me/Software Factory/.venv/bin/python' -m desktop.mcp_server")
 TOAST = "Copied. Paste it into Terminal."
 
 # What app.js asks the Python side for (window.pywebview.api); anything else answers {}. What is copied is kept in window.copied.
@@ -21,7 +23,7 @@ const backend = {
   get_settings: async () => ({ arn: "arn:aws:bedrock-agentcore:us-west-2:1:runtime/demo", region: "us-west-2", ui: {} }),
   list_sessions: async () => [], recent_repos: async () => [],
   factory_overview: async () => ({ connected: true, paused: false, projects: [], working: [], needs: [] }),
-  factory_mcp_command: async () => ({ command: COMMAND }),
+  factory_mcp_command: async () => ({ command: COMMAND, codex: CODEX }),
   factory_github_accounts: async () => ({ default: "acme", accounts: [{ login: "acme", default: true }] }),
   factory_default_model: async () => ({ model_id: "a-model" }), setup_models: async () => ({ models: [{ id: "a-model", name: "A model" }] }),
   setup_state: async () => ({ profiles: ["default"], profile: "default", has_env_credentials: false, regions: ["us-west-2"], region: "us-west-2",
@@ -51,12 +53,28 @@ MEASURE = """() => {
 }"""
 CLEAR = "rgba(0, 0, 0, 0)"
 
+# The two command fields side by side: what each is called and holds, where its parts are, and how they are drawn.
+BOTH = """() => {
+  const box = (el) => { const b = el.getBoundingClientRect(); return { left: b.left, right: b.right, width: b.width, height: b.height }; };
+  const look = (el) => { const c = getComputedStyle(el); return [c.backgroundColor, c.borderTopWidth, c.borderTopLeftRadius, c.boxShadow, c.color, c.font, c.padding, c.outlineStyle]; };
+  return [...document.querySelectorAll(".set-copy")].map((block) => {
+    const field = block.closest(".field"), code = block.querySelector("code"), button = block.querySelector("button");
+    return {
+      name: field.querySelector("span").textContent, help: field.querySelector("small").textContent, top: block.getBoundingClientRect().top,
+      holds: [...block.children].map((el) => el.id), command: code.textContent, across: code.clientWidth, whole: code.scrollWidth,
+      label: button.getAttribute("aria-label"), title: button.title, icon: button.innerHTML,
+      boxes: [block, button, button.querySelector("svg")].map(box), offset: block.getBoundingClientRect().right - button.getBoundingClientRect().right,
+      looks: [block, code, button].map(look), focused: document.activeElement === button,
+    };
+  });
+}"""
+
 
 def open_settings(browser, scheme="light"):
     page = browser.new_page(viewport={"width": 1100, "height": 900}, color_scheme=scheme)
     page.errors = []
     page.on("pageerror", lambda e: page.errors.append(str(e)))
-    page.add_init_script(f"const COMMAND = {json.dumps(COMMAND)};{BRIDGE}")
+    page.add_init_script(f"const COMMAND = {json.dumps(COMMAND)}, CODEX = {json.dumps(CODEX)};{BRIDGE}")
     page.goto((UI / "index.html").as_uri())
     page.click("#settings-btn")
     page.wait_for_function("document.querySelector('#set-mcp').textContent")
@@ -150,5 +168,42 @@ def test_the_setup_button_reads_setup_and_still_opens_the_wizard(browser):
     button.click()   # closes the dialog and opens the wizard, as before
     page.wait_for_selector("#setup-body select")   # its first step, drawn from setup_state
     assert page.is_visible("#setup") and page.is_hidden("#settings-modal")
+    assert page.errors == []
+    page.close()
+
+
+def test_codex_has_a_command_of_its_own_under_claude_code_drawn_the_same(browser):
+    page = open_settings(browser)
+    claude, codex = page.evaluate(BOTH)   # the two of them, in this order
+    assert (claude["name"], codex["name"]) == ("Claude Code", "Codex") and claude["top"] < codex["top"]
+    assert codex["holds"] == ["set-codex", "set-codex-copy"] and codex["command"] == CODEX and claude["command"] == COMMAND
+    assert codex["help"] == claude["help"].replace("Claude Code", "Codex") and "Run this once in Terminal" in codex["help"]
+    # The same block, icon and drawing as the one above, with a name that tells the two buttons apart.
+    assert codex["boxes"] == claude["boxes"] and codex["offset"] == claude["offset"] and codex["looks"] == claude["looks"]
+    assert codex["icon"] == claude["icon"] and codex["title"] == "Copy" and codex["label"] == "Copy Codex command"
+    assert codex["whole"] > codex["across"]   # one line that scrolls, not wrapped
+    assert page.errors == []
+    page.close()
+
+
+def test_the_codex_icon_copies_the_whole_codex_command_by_pointer_and_by_keyboard(browser):
+    page = open_settings(browser)
+    page.click("#set-codex-copy")
+    page.wait_for_selector(".toast.success")
+    assert page.evaluate("window.copied") == [CODEX]   # all of it, quotes and all, and not the command above
+    assert page.inner_text(".toast.success").strip() == TOAST
+
+    page.focus("#set-mcp-copy")
+    for _ in range(2):   # the next button after Claude Code's icon; a browser may stop on the scrolling command on the way
+        page.keyboard.press("Tab")
+        if page.evaluate(BOTH)[1]["focused"]:
+            break
+    codex = page.evaluate(BOTH)[1]
+    assert codex["focused"] and codex["looks"][2][-1] == "solid", codex
+    for presses, key in enumerate(["Enter", "Space"], start=2):
+        page.keyboard.press(key)
+        page.wait_for_function("(n) => window.copied.length === n", arg=presses)
+    assert page.evaluate("window.copied") == [CODEX, CODEX, CODEX]
+    assert page.locator(".toast.success").count() == 3
     assert page.errors == []
     page.close()

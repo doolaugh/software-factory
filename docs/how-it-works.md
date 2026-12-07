@@ -1816,6 +1816,10 @@ and hand work to the agents, without the desktop app being open.
 - **Connecting it.** The app's Settings shows the command (`FactoryApi.factory_mcp_command`), built
   from the Python the app itself is running, so it points at the right environment:
   `claude mcp add --scope user software-factory -- <python> -m desktop.mcp_server`.
+- **Codex.** Settings shows a second command under **Codex**, from the same call, for the same
+  server: `codex mcp add software-factory --env PYTHONPATH=<checkout> -- <python> -m desktop.mcp_server`.
+  `<checkout>` is `setup_api.PROJECT_ROOT`, so `desktop` is importable whichever folder Codex
+  starts the server in. Both paths are quoted for a shell (`shlex.quote`).
 - **It is the desktop app's API, not a second implementation.** `Factory` subclasses `FactoryApi`
   and reads the same `~/.cloudagent/config.json` for the AWS profile and region. An issue filed
   from Claude Code goes through `factory_create_issue`, exactly as one filed from the app does,
