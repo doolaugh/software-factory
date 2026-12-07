@@ -1266,8 +1266,8 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
   background: var(--paper); color: inherit; font: inherit; outline: 0;
 }
 .field select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
-/* A picker's button where a field would have a <select> (setup's model picker): as wide as the field and looking
-   like one. It says what is chosen, cut with an ellipsis if that is too long, and ends in a chevron. What it
+/* A picker's button where a field would have a <select> (setup's model picker, and Settings' Default model): as
+   wide as the field and looking like one. It says what is chosen, cut with an ellipsis if that is too long, and ends in a chevron. What it
    opens is a .pick-list. */
 .field .pick-button {
   display: flex; align-items: center; gap: 8px; height: 36px; padding: 0 9px; border: 1.5px solid var(--line); border-radius: var(--radius);
@@ -1276,6 +1276,7 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 .field .pick-button span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .field .pick-button svg { flex: none; width: 12px; height: 12px; color: var(--text-muted); }
 .field .pick-button:focus-visible, .field .pick-button[aria-expanded="true"] { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.field .pick-button:disabled { opacity: 0.6; cursor: default; }
 
 /* ---------- Setup wizard ---------- */
 .setup { position: fixed; inset: 0; z-index: 40; display: grid; grid-template-columns: 264px 1fr; background: var(--paper); animation: fade 0.2s ease-out; }
@@ -1358,7 +1359,7 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 .as-model > button svg { width: 12px; height: 12px; color: var(--text-muted); }
 .as-model input { width: 290px; font: 12px var(--mono); }
 .as-model > button:focus-visible, .as-model > button[aria-expanded="true"], .as-model input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
-/* A picker's open list: the chat's model picker and setup's (pickList in assistant.js). It is put in <body>, at a
+/* A picker's open list: the chat's model picker, setup's and Settings' (pickList in assistant.js). It is put in <body>, at a
    fixed place under the button, or above it for a picker low on the page, so nothing around the picker clips
    it. It is never taller than the room the window has on that side of the button (--room, set as it is placed),
    and scrolls inside itself. The groups' headings are alike, and every option starts at the same left edge, in
@@ -1520,6 +1521,7 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 .set-history { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 12.5px; }
 .set-history input[type="number"] { width: 84px; }
 #settings-modal .modal-card { overflow-y: auto; }   /* with the field, the dialog is taller than the window the app opens in */
+#set-model-list { z-index: 55; }   /* Default model's open list (.pick-list), a child of <body>: in front of the dialog (.modal), behind the toasts */
 .set-copy { display: flex; align-items: center; gap: 8px; padding: 7px 10px; border-radius: var(--radius); background: var(--bg-subtle); }
 .set-copy code { flex: 1; min-width: 0; font: 12px var(--mono); overflow-x: auto; white-space: nowrap; user-select: text; -webkit-user-select: text; }
 .set-copy button {

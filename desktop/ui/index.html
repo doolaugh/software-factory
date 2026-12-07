@@ -297,11 +297,11 @@
         </div>
         <small>Scene animations, confetti, and the parallax. Calm keeps the scenes gently moving without confetti; Off holds them still.</small>
       </div>
-      <label class="field">
-        <span>Default model</span>
-        <select id="set-model" disabled><option>Loading…</option></select>
+      <div class="field">
+        <span><label for="set-model">Default model</label></span>
+        <button type="button" id="set-model" class="pick-button" aria-label="Default model" aria-haspopup="listbox" aria-expanded="false" aria-describedby="set-model-value" disabled><span id="set-model-value">Loading…</span></button>
         <small id="set-model-note"></small>
-      </label>
+      </div>
       <div class="field">
         <span>Chat history</span>
         <div class="set-history">

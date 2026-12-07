@@ -274,11 +274,11 @@
   }
 
   // ---------------------------------------------------------------- a picker's list
-  /** The list a picker's button opens, drawn by the page: the chat's model picker (below) and the setup wizard's
-      (setup.js, through window.Assistant.pickList) both use it. A <select> will not do: the open list of one is the
-      system's own menu, which the page can neither style nor scroll. This one is a child of <body> at a fixed
-      place by the button, so nothing around the picker clips it, and it scrolls inside itself (.pick-list in
-      styles.css).
+  /** The list a picker's button opens, drawn by the page: the chat's model picker (below), the setup wizard's
+      (setup.js) and Settings' Default model (app.js), the last two through window.Assistant.pickList, all use it.
+      A <select> will not do: the open list of one is the system's own menu, which the page can neither style nor
+      scroll. This one is a child of <body> at a fixed place by the button, so nothing around the picker clips it,
+      and it scrolls inside itself (.pick-list in styles.css).
         id       the list's id while it is open; its options' and its headings' ids start with it
         label    the list's accessible name
         button   () => the picker's button. Asked for each time, as a repaint may have put a new element there

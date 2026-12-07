@@ -1121,7 +1121,11 @@
     $(id).hidden = false;
     setTimeout(() => $(`${id} input`)?.focus(), 0);
   }
-  function closeModals() { $$(".modal").forEach((m) => (m.hidden = true)); }
+  /** Close every dialog, and with Settings the open list of its model picker, which is not inside the dialog. */
+  function closeModals() {
+    MS.list?.close();
+    $$(".modal").forEach((m) => (m.hidden = true));
+  }
 
   /** Ask before something that can't be taken back. `option` adds a checkbox; read it from
    *  #confirm-option after this resolves true. `no` names the way out (default "Cancel"). */
@@ -1215,42 +1219,87 @@
     }
   }
 
-  /** The Settings dialog's "Default model": the default for every project, changed in place.
-      The Claude models are listed as they come; the OpenAI ones (`provider: "openai"`) follow in a group of their own,
-      and the Amazon Ergo ones (`provider: "amazon"`) in another after it. */
+  /** The Settings dialog's "Default model": the default for every project, changed in place. The picker is a
+      button (#set-model) and, while it is open, a list the page draws itself (#set-model-list): the one the chat's
+      and the setup wizard's model pickers have (pickList in assistant.js). That file loads after this one, so the
+      list is made when Settings first shows the picker. It may open above the button, and it is in front of the
+      dialog (styles.css). */
+  const MS = { cur: null, models: [], saving: false, run: 0, list: null };
+  const modelSettingList = () => (MS.list ||= window.Assistant.pickList({
+    id: "set-model-list", label: "Default model", button: () => $("#set-model"),
+    choices: modelSettingChoices, choose: chooseModelSetting, flip: true,
+  }));
+
+  /** What the picker offers, in the order it lists it: a saved id the list does not have, shown by its id; the
+      Claude models as they come; the OpenAI ones (`provider: "openai"`) in a group of their own, and the Amazon
+      Ergo ones (`provider: "amazon"`) in another after it. `rows` holds options ([value, label]) and groups of them
+      ({ heading, options }), and `value` is the option that is chosen. */
+  function modelSettingChoices() {
+    const models = MS.models, saved = MS.cur?.model_id || "";
+    const option = (m) => [m.id, `${m.name}${m.legacy ? " (legacy)" : ""}${m.scope === "global" ? " · global routing" : ""}`];
+    const group = (heading, list) => (list.length ? [{ heading, options: list.map(option) }] : []);
+    const rows = [
+      ...(models.some((m) => m.id === saved) || !saved ? [] : [[saved, saved]]),
+      ...models.filter((m) => m.provider !== "openai" && m.provider !== "amazon").map(option),
+      ...group("OpenAI GPT", models.filter((m) => m.provider === "openai")),
+      ...group("Amazon Ergo", models.filter((m) => m.provider === "amazon")),
+    ];
+    // With no model saved the first one listed is the one shown, as the first option of a <select> was.
+    return { rows, value: saved || (rows[0]?.options?.[0] ?? rows[0])?.[0] || "" };
+  }
+
+  /** Draw the picker's button: what it says (the chosen model's label, unless `text` says otherwise) and whether
+      it can be pressed. Disabled, it opens nothing. */
+  function showModelSetting({ text = null, disabled = false } = {}) {
+    const button = $("#set-model");
+    if (!button.querySelector("svg")) button.insertAdjacentHTML("beforeend", window.Assistant.pickList.chevron);
+    $("#set-model-value").textContent = text ?? modelSettingList().label();
+    button.disabled = disabled;
+  }
+
   async function renderModelSetting() {
-    const sel = $("#set-model"), note = $("#set-model-note");
-    sel.disabled = true;
-    sel.innerHTML = "<option>Loading…</option>";
+    const button = $("#set-model"), note = $("#set-model-note"), run = ++MS.run;
+    button.onclick = () => modelSettingList().toggle();
+    button.onkeydown = (e) => modelSettingList().buttonKey(e);
+    MS.list?.close();   // the dialog was opened again under an open list
+    MS.saving = false;
+    showModelSetting({ text: "Loading…", disabled: true });
     note.textContent = "";
     let cur, listed;
     try { [cur, listed] = await Promise.all([api().factory_default_model(), api().setup_models()]); } catch (e) {
-      sel.innerHTML = "<option>Unavailable</option>";
+      if (run !== MS.run) return;
+      showModelSetting({ text: "Unavailable", disabled: true });
       note.textContent = errMsg(e);
       return;
     }
-    const models = listed.models || [];
-    const option = (id, name) => `<option value="${esc(id)}" ${id === cur.model_id ? "selected" : ""}>${esc(name)}</option>`;
-    const options = (group) => group.map((m) => option(m.id, `${m.name}${m.legacy ? " (legacy)" : ""}${m.scope === "global" ? " · global routing" : ""}`)).join("");
-    const openai = models.filter((m) => m.provider === "openai"), amazon = models.filter((m) => m.provider === "amazon");
-    sel.innerHTML = (models.some((m) => m.id === cur.model_id) || !cur.model_id ? "" : option(cur.model_id, cur.model_id))
-      + options(models.filter((m) => m.provider !== "openai" && m.provider !== "amazon"))
-      + (openai.length ? `<optgroup label="OpenAI GPT">${options(openai)}</optgroup>` : "")
-      + (amazon.length ? `<optgroup label="Amazon Ergo">${options(amazon)}</optgroup>` : "");
-    sel.disabled = !cur.live;
+    if (run !== MS.run) return;   // Settings was opened again meanwhile: that one draws the picker
+    MS.cur = cur;
+    MS.models = listed.models || [];
+    showModelSetting({ disabled: !cur.live || !modelSettingChoices().rows.length });
     note.textContent = cur.live
       ? "Used by every project that doesn't set its own in its Configuration tab, and by Tasks. A change applies from the next run; nothing is redeployed."
       : "This deployment was made before the model could be changed here. Run setup and choose Update the deployment once; after that, a change here applies from the next run.";
-    sel.onchange = async () => {
-      const picked = sel.value, name = sel.selectedOptions[0].textContent;
-      sel.disabled = true;
-      try {
-        cur = await call("factory_set_default_model", picked);
-        toast(`Agents now use ${name}, from their next run`, "success");
-      } catch { /* shown */ }
-      sel.value = cur.model_id;
-      sel.disabled = false;
-    };
+  }
+
+  /** An option of the picker's list was chosen, and the list has closed with the keyboard on the button. A model
+      that is not the one already chosen is saved; one the Python side refuses leaves the saved one showing. */
+  async function chooseModelSetting(value) {
+    if (MS.saving || value === modelSettingChoices().value) return;
+    const run = MS.run, button = $("#set-model");
+    const name = modelSettingChoices().rows.flatMap((row) => row.options || [row]).find(([v]) => v === value)?.[1] ?? value;
+    MS.saving = true;
+    showModelSetting({ disabled: true });
+    let saved = null;
+    try {
+      saved = await call("factory_set_default_model", value);
+      toast(`Agents now use ${name}, from their next run`, "success");
+    } catch { /* shown */ }
+    if (run !== MS.run) return;   // Settings was opened again meanwhile, and reads what is saved itself
+    if (saved) MS.cur = saved;
+    MS.saving = false;
+    showModelSetting();
+    // A disabled button gives its focus up: hand it back, unless the person has moved on meanwhile.
+    if ([button, document.body].includes(document.activeElement)) button.focus();
   }
 
   /** The Settings dialog's "Chat history": after how many days without use a past conversation is deleted when the
@@ -1493,13 +1542,19 @@
     $("#more-menu").onclick = (e) => { const b = e.target.closest("[data-action]"); if (b) menuAction(b.dataset.action); };
     $$('#ended-banner [data-action="rerun"]').forEach((b) => (b.onclick = () => menuAction("rerun")));
     document.addEventListener("click", (e) => { if (!e.target.closest(".menu-wrap")) { $("#more-menu").hidden = true; $("#pv-menu").hidden = true; } });
-    $$(".modal").forEach((m) => m.addEventListener("mousedown", (e) => { if (e.target === m) closeModals(); }));
+    // A press on a dialog's backdrop closes the dialog, unless it is the press that closes the open list of
+    // Settings' model picker: that one closes the list only (pickList, on the way down), and the next the dialog.
+    // The list is asked on the window, which hears the press before the list's own listener closes it.
+    let listWasOpen = false;
+    window.addEventListener("mousedown", () => { listWasOpen = !!MS.list?.isOpen(); }, true);
+    $$(".modal").forEach((m) => m.addEventListener("mousedown", (e) => { if (e.target === m && !listWasOpen) closeModals(); }));
     $$("[data-close]").forEach((b) => b.addEventListener("click", closeModals));
 
     document.addEventListener("keydown", (e) => {
       const mod = e.metaKey || e.ctrlKey;
       if (window.Setup?.isOpen()) return;   // the wizard covers the app; its shortcuts stay off
       if (e.key === "Escape") {
+        if (MS.list?.isOpen()) return void MS.list.close(true);   // the open list of Settings' model picker: close only it
         const modalOpen = $$(".modal").some((m) => !m.hidden);
         if (!$("#f-checks-modal").hidden) { $("#f-checks-modal").hidden = true; return; }   // it sits over the review; close only it
         closeModals(); $("#more-menu").hidden = true; $("#pv-menu").hidden = true;
