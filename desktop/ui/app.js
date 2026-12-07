@@ -1549,6 +1549,16 @@
     window.addEventListener("mousedown", () => { listWasOpen = !!MS.list?.isOpen(); }, true);
     $$(".modal").forEach((m) => m.addEventListener("mousedown", (e) => { if (e.target === m && !listWasOpen) closeModals(); }));
     $$("[data-close]").forEach((b) => b.addEventListener("click", closeModals));
+    // Settings scrolls. The open list of its model picker follows the button while any of it shows (pickList
+    // does that), and closes once the dialog has scrolled the button out of its view.
+    const settingsCard = $("#settings-modal .modal-card");
+    const listByButton = () => {
+      if (!MS.list?.isOpen()) return;
+      const at = $("#set-model").getBoundingClientRect(), box = settingsCard.getBoundingClientRect();
+      if (at.bottom <= box.top || at.top >= box.bottom) MS.list.close();
+    };
+    settingsCard.addEventListener("scroll", listByButton);
+    window.addEventListener("resize", listByButton);
 
     document.addEventListener("keydown", (e) => {
       const mod = e.metaKey || e.ctrlKey;

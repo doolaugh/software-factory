@@ -1,10 +1,11 @@
 """The four model pickers (the setup wizard's, a project's, the chat's and Settings' default) group
 the models by provider: the Claude models, then the OpenAI ones in an "OpenAI GPT" group, then the
-Amazon Ergo ones in an "Amazon Ergo" group, then "Other model id…". A project's and Settings' are a
-<select>, with the Claude models as they always were. The chat's and the wizard's are a button and a
-list the page draws itself, the same list for both: the chat's has the Claude models under an
-"Anthropic Claude" heading like the other providers', the wizard's has a group for each Claude family.
-The second half of this file is about that list, in the chat and then in the wizard. The real
+Amazon Ergo ones in an "Amazon Ergo" group, then "Other model id…" (Settings has no such option). A
+project's is a <select>, with the Claude models as they always were. The chat's, the wizard's and
+Settings' are a button and a list the page draws itself, the same list for all three: the chat's has
+the Claude models under an "Anthropic Claude" heading like the other providers', the wizard's has a
+group for each Claude family, and Settings' has them as plain options, as its <select> had. The second
+half of this file is about that list, in the chat, then in the wizard, then in Settings. The real
 index.html, app.js, setup.js, factory.js and assistant.js in a headless Chromium with the Python side
 stubbed. Skipped where Playwright has no browser to run."""
 
@@ -95,7 +96,7 @@ window.pywebview = { api: new Proxy(backend, { get: (target, name) => target[nam
 # A <select>'s contents in order: an option is its text, a group is [its label, its options' texts].
 SHAPE = """(selector) => [...document.querySelector(selector).children].map((el) =>
   el.tagName === "OPTGROUP" ? [el.label, [...el.children].map((o) => o.textContent.trim())] : el.textContent.trim())"""
-# The same of an open list of the page's own (the chat's, or the wizard's), where a group is an element named by
+# The same of an open list of the page's own (the chat's, the wizard's or Settings'), where a group is an element named by
 # its heading. With it: the value of the option marked as chosen, the name of the group that one is in (null for
 # one in no group), and the list's markup.
 CHAT_LIST = """(selector) => {
@@ -109,7 +110,7 @@ CHAT_LIST = """(selector) => {
 
 WIZARD, PROJECT, CHAT, SETTINGS = "#su-model-pick", "#f-settings-form select[data-model-pick]", "#as-model", "#set-model"
 LIST = "#as-model-list"   # the chat's list, in the page while it is open
-LISTS = {CHAT: LIST, WIZARD: "#su-model-list"}   # the pickers that have such a list, and theirs
+LISTS = {CHAT: LIST, WIZARD: "#su-model-list", SETTINGS: "#set-model-list"}   # the pickers that have such a list, and theirs
 
 
 def open_app(browser, models=MIXED, default=SONNET, project="", chat="", hold=False, height=800, width=1300, **more):
@@ -157,7 +158,7 @@ OPEN = {WIZARD: to_wizard, PROJECT: to_project, CHAT: to_chat, SETTINGS: to_sett
 
 
 def chat_list(page, picker=CHAT):
-    """What the chat's list says (CHAT_LIST), or the wizard's. It is opened for the reading, and closed again,
+    """What the chat's list says (CHAT_LIST), or the wizard's, or Settings'. It is opened for the reading, and closed again,
     unless it is open already."""
     was_open = page.locator(LISTS[picker]).count() == 1
     if not was_open:
@@ -170,7 +171,7 @@ def chat_list(page, picker=CHAT):
 
 
 def pick(page, value, picker=CHAT):
-    """Choose an option of the chat's list, or of the wizard's, with the mouse."""
+    """Choose an option of the chat's list, or of the wizard's or of Settings', with the mouse."""
     if page.locator(LISTS[picker]).count() == 0:
         page.click(picker)
     page.click(f'{LISTS[picker]} [role="option"][data-value="{value}"]')
@@ -202,7 +203,7 @@ def saved(page):
 
 @pytest.mark.parametrize("picker", OPEN)
 def test_a_list_of_claude_models_has_no_openai_group(browser, picker):
-    """The <select>s and the wizard's list show such a list as they always did. The chat's list has its one heading."""
+    """The <select> and the wizard's and Settings' lists show such a list as they always did. The chat's list has its one heading."""
     page = open_app(browser, models=CLAUDE)
     OPEN[picker](page)
     expected = {WIZARD: [*WIZARD_CLAUDE, OTHER], PROJECT: [DEFAULT, *CLAUDE_LABELS, OTHER],
@@ -344,11 +345,11 @@ def test_the_chat_takes_a_gpt_model_and_shows_a_saved_one_in_its_group(browser):
 def test_settings_takes_a_gpt_model_as_the_default_and_shows_a_saved_one_in_its_group(browser):
     page = open_app(browser)
     to_settings(page)
-    page.select_option(SETTINGS, GPT)
+    pick(page, GPT, SETTINGS)
     page.wait_for_function("world.calls.length === 1")
     assert saved(page) == [["factory_set_default_model", GPT]]
     page.wait_for_selector(f"{SETTINGS}:not([disabled])")
-    assert chosen(page, SETTINGS) == GPT
+    assert page.inner_text(SETTINGS) == "GPT-6.2 Sol" and chosen(page, SETTINGS) == GPT   # the button says what is chosen
     assert not page.errors
     page.close()
 
@@ -356,7 +357,7 @@ def test_settings_takes_a_gpt_model_as_the_default_and_shows_a_saved_one_in_its_
     to_settings(page)
     assert chosen(page, SETTINGS) == GPT
     assert shape(page, SETTINGS) == [*CLAUDE_LABELS, ["OpenAI GPT", OPENAI_LABELS]]   # in the list, so not added on its own above it
-    assert page.eval_on_selector(SETTINGS, "(el) => el.selectedOptions[0].parentElement.label") == "OpenAI GPT"
+    assert page.inner_text(SETTINGS) == "GPT-6.2 Sol" and chat_list(page, SETTINGS)["group"] == "OpenAI GPT"
     page.close()
 
 
@@ -486,24 +487,24 @@ def test_the_chat_takes_an_ergo_model_and_shows_a_saved_one_in_its_group(browser
 def test_settings_takes_an_ergo_model_as_the_default_and_shows_a_saved_one_in_its_group(browser):
     page = open_app(browser, models=ALL)
     to_settings(page)
-    page.select_option(SETTINGS, ERGO)
+    pick(page, ERGO, SETTINGS)
     page.wait_for_function("world.calls.length === 1")
     assert saved(page) == [["factory_set_default_model", ERGO]]
     page.wait_for_selector(f"{SETTINGS}:not([disabled])")
-    assert chosen(page, SETTINGS) == ERGO
+    assert page.inner_text(SETTINGS) == "Amazon Ergo 1.0" and chosen(page, SETTINGS) == ERGO
     assert "Agents now use Amazon Ergo 1.0" in page.inner_text("#toasts")
     assert not page.errors
     page.close()
 
     page = open_app(browser, models=ALL, default=ERGO)
     to_settings(page)
-    assert chosen(page, SETTINGS) == ERGO and page.eval_on_selector(SETTINGS, GROUP) == "Amazon Ergo"
+    assert chosen(page, SETTINGS) == ERGO and chat_list(page, SETTINGS)["group"] == "Amazon Ergo"
     # In the list, so not added on its own above it.
     assert shape(page, SETTINGS) == [*CLAUDE_LABELS, ["OpenAI GPT", OPENAI_LABELS], ["Amazon Ergo", AMAZON_LABELS]]
     page.close()
 
 
-# ---- the chat's list: the page's own, where a project's picker and Settings' have the system's menu -------------
+# ---- the chat's list: the page's own, where a project's picker has the system's menu --------------------------
 # Thirty models, about as many as Bedrock lists: more than a short window has room for.
 MANY = ([model(f"us.anthropic.claude-sonnet-{n}", f"Claude Sonnet {n}", "sonnet") for n in range(19, 4, -1)]
         + [model(f"us.openai.gpt-{n}", f"GPT-{n}", "gpt", provider="openai") for n in range(19, 4, -1)])
@@ -1114,4 +1115,400 @@ def test_the_wizard_shows_an_id_the_list_does_not_have_and_takes_one_when_the_li
     page.press("#su-model", "Enter")
     page.wait_for_function("world.calls.length === 2")
     assert checked(page) == [SONNET, CUSTOM] and not page.errors
+    page.close()
+
+
+# ---- Settings' list: the same list again, by a button in a dialog that is in front of the page and scrolls ------
+SET_LIST = LISTS[SETTINGS]
+SET_VALUES = [m["id"] for m in MANY]   # the options' values, top to bottom: no "Default model" and no "Other model id…" here
+SET_SHAPE = [*(m["name"] for m in MANY[:15]), ["OpenAI GPT", [m["name"] for m in MANY[15:]]]]
+CARD = "#settings-modal .modal-card"
+NOTE_LIVE = ("Used by every project that doesn't set its own in its Configuration tab, and by Tasks. "
+             "A change applies from the next run; nothing is redeployed.")
+NOTE_OLD = ("This deployment was made before the model could be changed here. Run setup and choose Update the deployment once; "
+            "after that, a change here applies from the next run.")
+FRAME = "() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))"
+
+
+def settings_open(page):
+    return page.is_visible("#settings-modal")
+
+
+def set_calls(page):
+    """The models Settings has saved as the default, in order."""
+    calls = page.evaluate("world.calls")
+    assert all(name == "factory_set_default_model" for name, _ in calls), calls
+    return [model_id for _, model_id in calls]
+
+
+def test_settings_picker_is_a_button_and_a_list_of_the_pages_own_with_what_its_select_had(browser):
+    page = open_app(browser, models=ALL, default=ERGO)
+    to_settings(page)
+    # No <select> in the dialog: a button named "Default model", as wide as its field, that says what is chosen
+    # and that it opens a list.
+    assert page.locator("#settings-modal select").count() == 0 and page.eval_on_selector(SETTINGS, "(el) => el.tagName") == "BUTTON"
+    assert page.get_by_role("button", name="Default model", exact=True).count() == 1 and page.inner_text(SETTINGS) == "Amazon Ergo 1.0"
+    assert page.get_attribute(SETTINGS, "aria-haspopup") == "listbox" and closed(page, SETTINGS)
+    assert page.locator(f"{SETTINGS} svg").count() == 1   # the chevron
+    edges = "(el) => { const b = el.getBoundingClientRect(); return [b.left, b.right]; }"
+    assert page.eval_on_selector(SETTINGS, edges) == pytest.approx(page.eval_on_selector("#settings-form .field:has(#set-model)", edges), abs=0.5)
+    assert page.inner_text("#set-model-note") == NOTE_LIVE
+
+    page.click(SETTINGS)
+    assert page.get_attribute(SETTINGS, "aria-expanded") == "true" and page.get_attribute(SETTINGS, "aria-controls") == "set-model-list"
+    assert page.get_by_role("listbox", name="Default model").count() == 1
+    # Top to bottom, what the <select> had: the Claude models with no heading, then the two other providers' groups.
+    said = chat_list(page, SETTINGS)
+    assert said["shape"] == [*CLAUDE_LABELS, ["OpenAI GPT", OPENAI_LABELS], ["Amazon Ergo", AMAZON_LABELS]]
+    for heading, labels in said["shape"][len(CLAUDE_LABELS):]:   # each group is named by its heading
+        group = page.get_by_role("group", name=heading, exact=True)
+        assert group.count() == 1 and group.get_by_role("option").count() == len(labels)
+    # Every option says whether it is the chosen one, and one is.
+    assert page.locator(f'{SET_LIST} [role="option"]:not([aria-selected="true"]):not([aria-selected="false"])').count() == 0
+    assert said["chosen"] == ERGO and said["group"] == "Amazon Ergo"
+    assert page.get_by_role("option", selected=True).inner_text() == "Amazon Ergo 1.0"
+    # It is by the button, starting at the button's left edge and at least as wide, with the keyboard in it.
+    at = state(page, SETTINGS)
+    assert attached(at) and at["chosen_seen"] and at["focus"] == "set-model-list", at
+    assert at["left"] == pytest.approx(at["button"][0], abs=0.5) and at["right"] >= at["button"][1] - 0.5, at
+    # A heading is not a choice: a click on one does nothing.
+    page.click(f'{SET_LIST} [role="group"] > :not([role="option"]) >> nth=1')
+    assert page.locator(SET_LIST).count() == 1 and set_calls(page) == []
+    page.keyboard.press("Escape")
+    assert closed(page, SETTINGS) and settings_open(page)
+
+    # The field's name is the button's label: a click on it is a click on the button. The note under it is not.
+    page.click('label[for="set-model"]')
+    assert page.locator(SET_LIST).count() == 1
+    page.click('label[for="set-model"]')
+    assert closed(page, SETTINGS)
+    page.click("#set-model-note")
+    assert closed(page, SETTINGS) and settings_open(page) and set_calls(page) == [] and not page.errors
+    page.close()
+
+    # A saved id the list does not have is first, shown by its id, and is the one chosen.
+    page = open_app(browser, models=ALL, default=CUSTOM)
+    to_settings(page)
+    assert page.inner_text(SETTINGS) == CUSTOM
+    said = chat_list(page, SETTINGS)
+    assert said["shape"] == [CUSTOM, *CLAUDE_LABELS, ["OpenAI GPT", OPENAI_LABELS], ["Amazon Ergo", AMAZON_LABELS]]
+    assert said["chosen"] == CUSTOM and said["group"] is None and "Other model id" not in said["html"]
+    assert set_calls(page) == [] and not page.errors
+    page.close()
+
+
+def test_thirty_models_in_the_smallest_window_scroll_both_ways_in_front_of_settings_as_often_as_asked(browser):
+    page = open_app(browser, models=MANY, default=DEEP, **SMALLEST)
+    to_settings(page)
+    assert shape(page, SETTINGS) == SET_SHAPE
+    page.click(SETTINGS)
+    at = state(page, SETTINGS)
+    # The list is by the button, on the side with the room: all of it inside the window, and shorter than its
+    # thirty models, so it scrolls inside itself.
+    assert at["window"] == [900, 600] and attached(at), at
+    assert at["shown"] >= 4 and at["most"] > 500 and at["values"] == SET_VALUES, at
+    # It opens on the chosen option: marked, in view, and where the keyboard is. The keyboard is in the list.
+    assert at["chosen"] == [DEEP] and at["chosen_seen"] and at["active"] == DEEP and at["focus"] == "set-model-list", at
+    assert at["scroll"] > 0 and not at["first"], at
+    # It is in front of the dialog, and not cut by the dialog's card: its corners and its middle are the list's.
+    on = page.evaluate("""([s, at]) => [[at.left + 4, at.top + 4], [at.right - 4, at.top + 4], [at.left + 4, at.bottom - 4], [at.right - 4, at.bottom - 4],
+                                        [(at.left + at.right) / 2, (at.top + at.bottom) / 2]]
+                                       .map(([x, y]) => !!document.elementFromPoint(x, y)?.closest(s))""", [SET_LIST, at])
+    assert on == [True] * 5
+
+    middle = ((at["left"] + at["right"]) / 2, (at["top"] + at["bottom"]) / 2)
+    page.mouse.move(*middle)
+    top, bottom = f"document.querySelector('{SET_LIST}').scrollTop === 0", (
+        "(s) => { const l = document.querySelector(s); return l.scrollTop >= l.scrollHeight - l.clientHeight - 1; }")
+    page.mouse.wheel(0, -4000)   # up first, from where it opened
+    page.wait_for_function(top)
+    assert state(page, SETTINGS)["first"]
+    for _ in range(3):   # to the bottom and back to the top, more than once
+        page.mouse.wheel(0, 4000)
+        page.wait_for_function(bottom, arg=SET_LIST)
+        down = state(page, SETTINGS)
+        assert down["last"] and not down["first"], down
+        page.mouse.wheel(0, -4000)
+        page.wait_for_function(top)
+        up = state(page, SETTINGS)
+        assert up["first"] and not up["last"], up
+    # A little at a time, both ways, comes back to where it started.
+    for step in (120, 120, 120, -120, -120, -120):
+        before = state(page, SETTINGS)["scroll"]
+        page.mouse.wheel(0, step)
+        page.wait_for_function("([s, to]) => document.querySelector(s).scrollTop === to", arg=[SET_LIST, before + step])
+    # Scrolling chose nothing and moved nothing else: the list is where it was, open, and nothing was saved.
+    after = state(page, SETTINGS)
+    assert (after["scroll"], after["top"], after["bottom"]) == (0, at["top"], at["bottom"]) and after["chosen"] == [DEEP]
+    assert page.eval_on_selector(CARD, "(el) => el.scrollTop") == 0 and set_calls(page) == []
+
+    # A click in the middle of the list lands on an option, not on the dialog behind it: that model is saved.
+    under = page.evaluate("([s, [x, y]]) => document.elementFromPoint(x, y).closest(`${s} [role='option']`)?.dataset.value", [SET_LIST, middle])
+    assert under in SET_VALUES and under != DEEP
+    page.mouse.click(*middle)
+    page.wait_for_function("world.calls.length === 1")
+    assert set_calls(page) == [under] and closed(page, SETTINGS) and settings_open(page) and not page.errors
+    page.close()
+
+
+def test_settings_model_is_chosen_with_the_mouse_or_with_the_keyboard_alone_and_saved_once(browser):
+    page = open_app(browser, models=MANY, **SMALLEST)
+    to_settings(page)
+    label = lambda text: page.wait_for_function("([s, t]) => document.querySelector(s)?.textContent === t", arg=[f"{SETTINGS} span", text])
+    focused = lambda: page.evaluate("document.activeElement.id")
+    toasts = lambda: page.evaluate("window.toasted")
+    # The save answers when the test says so (`world.go()`), and refuses a model while `world.refuse` is set. Every
+    # toast is kept in `window.toasted`, as the page takes one away after a few seconds.
+    page.evaluate("""() => {
+      window.toasted = [];
+      new MutationObserver((changes) => changes.forEach((c) => c.addedNodes.forEach((n) => window.toasted.push(n.textContent.trim()))))
+        .observe(document.querySelector("#toasts"), { childList: true });
+      const set = window.pywebview.api.factory_set_default_model;
+      world.wait = () => { world.saving = new Promise((done) => { world.go = done; }); };
+      window.pywebview.api.factory_set_default_model = async (id) => {
+        await world.saving;
+        if (world.refuse) throw new Error("ValueError: Bedrock refused that model");
+        return set(id);
+      };
+    }""")
+    assert page.inner_text(SETTINGS) == "Claude Sonnet 5"
+
+    # The mouse: a click on an option closes the list and saves that model. While it is being saved the button is
+    # disabled; after it, the button says the model, is enabled again and has the keyboard.
+    page.evaluate("world.wait()")
+    pick(page, DEEP, SETTINGS)
+    assert page.is_disabled(SETTINGS) and closed(page, SETTINGS) and set_calls(page) == []
+    page.click(SETTINGS, force=True)   # a disabled button opens nothing
+    assert page.locator(SET_LIST).count() == 0
+    page.evaluate("world.go()")
+    page.wait_for_selector(f"{SETTINGS}:not([disabled])")
+    label("GPT-8")
+    assert set_calls(page) == [DEEP] and toasts() == ["Agents now use GPT-8, from their next run"]
+    assert focused() == "set-model" and chosen(page, SETTINGS) == DEEP and settings_open(page)
+
+    # The keyboard alone, from the button: Enter opens the list on the chosen option.
+    page.keyboard.press("Enter")
+    at = state(page, SETTINGS)
+    assert at["focus"] == "set-model-list" and at["active"] == DEEP and at["active_seen"] and at["chosen"] == [DEEP], at
+    # Home and End go to the first and the last option, and the list goes with them.
+    page.keyboard.press("Home")
+    at = state(page, SETTINGS)
+    assert at["active"] == SET_VALUES[0] and at["first"] and at["scroll"] == 0, at
+    page.keyboard.press("End")
+    at = state(page, SETTINGS)
+    assert at["active"] == SET_VALUES[-1] and at["last"] and at["scroll"] == at["most"], at
+    # Up and Down go through every option, one at a time, and stop at the ends. The option the keyboard is on is in view.
+    for key, values in (("ArrowUp", [*SET_VALUES[-2::-1], SET_VALUES[0]]), ("ArrowDown", [*SET_VALUES[1:], SET_VALUES[-1]])):
+        for value in values:
+            page.keyboard.press(key)
+            at = state(page, SETTINGS)
+            assert at["active"] == value and at["active_seen"] and attached(at), (key, value, at)
+    # Moving chose nothing.
+    assert at["chosen"] == [DEEP] and set_calls(page) == [DEEP]
+    # Enter chooses the option the keyboard is on: saved once, the list closed, the keyboard back on the button.
+    page.keyboard.press("Home")
+    page.keyboard.press("ArrowDown")
+    page.keyboard.press("Enter")
+    page.wait_for_function("world.calls.length === 2")
+    page.wait_for_selector(f"{SETTINGS}:not([disabled])")
+    label("Claude Sonnet 18")
+    assert set_calls(page) == [DEEP, SET_VALUES[1]] and closed(page, SETTINGS) and focused() == "set-model"
+    assert toasts()[-1] == "Agents now use Claude Sonnet 18, from their next run"
+
+    # Space opens the list and chooses, too.
+    page.keyboard.press("Space")
+    assert state(page, SETTINGS)["active"] == SET_VALUES[1]
+    page.keyboard.press("ArrowDown")
+    page.keyboard.press("Space")
+    page.wait_for_function("world.calls.length === 3")
+    page.wait_for_selector(f"{SETTINGS}:not([disabled])")
+    label("Claude Sonnet 17")
+    assert set_calls(page)[-1] == SET_VALUES[2] and closed(page, SETTINGS) and focused() == "set-model"
+    # An arrow on the button opens the list, as it does a <select>. Choosing what is chosen already saves nothing.
+    for arrow in ("ArrowDown", "ArrowUp"):
+        page.keyboard.press(arrow)
+        assert state(page, SETTINGS)["active"] == SET_VALUES[2] and state(page, SETTINGS)["chosen"] == [SET_VALUES[2]]
+        page.keyboard.press("Enter")
+        assert closed(page, SETTINGS) and focused() == "set-model" and page.is_enabled(SETTINGS)
+    pick(page, SET_VALUES[2], SETTINGS)   # and with the mouse
+    assert focused() == "set-model" and page.is_enabled(SETTINGS)
+    assert len(set_calls(page)) == 3 and len(toasts()) == 3
+
+    # A save the Python side refuses is said, and the button goes back to showing the model that is saved.
+    page.evaluate("() => { world.refuse = true; world.wait(); }")
+    pick(page, DEEP, SETTINGS)
+    assert page.is_disabled(SETTINGS)
+    page.evaluate("world.go()")
+    page.wait_for_selector(f"{SETTINGS}:not([disabled])")
+    assert toasts()[-1] == "Bedrock refused that model" and page.inner_text(SETTINGS) == "Claude Sonnet 17" and chosen(page, SETTINGS) == SET_VALUES[2]
+    assert focused() == "set-model" and len(set_calls(page)) == 3 and len(toasts()) == 4
+
+    # The keyboard is handed back to the button only if nobody took it elsewhere while the model was being saved.
+    page.evaluate("() => { world.refuse = false; world.wait(); }")
+    pick(page, DEEP, SETTINGS)
+    page.focus("#set-region")
+    page.evaluate("world.go()")
+    page.wait_for_selector(f"{SETTINGS}:not([disabled])")
+    label("GPT-8")
+    assert focused() == "set-region" and set_calls(page)[-1] == DEEP and len(set_calls(page)) == 4
+    assert settings_open(page) and not page.errors
+    page.close()
+
+
+def test_escape_and_a_click_outside_close_settings_list_save_nothing_and_leave_settings_open(browser):
+    page = open_app(browser, models=MANY, default=DEEP, **SMALLEST)
+    to_settings(page)
+    # What the rest of the app hears of the keys pressed in the list: its own Escape closes the dialog.
+    page.evaluate("() => { window.heard = []; document.addEventListener('keydown', (e) => window.heard.push(e.key)); }")
+    focused = lambda: page.evaluate("document.activeElement.id")
+    backdrop = (20, 300)   # left of the dialog's card
+    assert page.evaluate("([x, y]) => document.elementFromPoint(x, y).id", backdrop) == "settings-modal"
+
+    # Escape: the list closes, the keyboard is back on the button, and the option it was on is not chosen.
+    page.click(SETTINGS)
+    page.keyboard.press("ArrowUp")
+    page.keyboard.press("ArrowUp")
+    assert state(page, SETTINGS)["active"] == SET_VALUES[SET_VALUES.index(DEEP) - 2]
+    page.keyboard.press("Escape")
+    assert closed(page, SETTINGS) and focused() == "set-model" and page.inner_text(SETTINGS) == "GPT-8" and settings_open(page)
+    assert page.evaluate("window.heard") == []   # the arrows and the Escape were the list's alone
+    # Opened again, it is on the chosen option, not on where the keyboard was left.
+    page.click(SETTINGS)
+    assert state(page, SETTINGS)["active"] == DEEP and state(page, SETTINGS)["chosen"] == [DEEP]
+    # Escape with the keyboard on the button, not in the list, closes the list only as well.
+    page.focus(SETTINGS)
+    assert page.locator(SET_LIST).count() == 1
+    page.keyboard.press("Escape")
+    assert closed(page, SETTINGS) and focused() == "set-model" and settings_open(page)
+
+    # A click outside the list closes it. The click is its own: the keyboard is not pulled back to the button.
+    page.click(SETTINGS)
+    page.click("#settings-title")   # on the dialog
+    assert closed(page, SETTINGS) and focused() != "set-model" and settings_open(page)
+    # A press on the dialog's backdrop closes the list and not Settings. The next one closes Settings, as ever.
+    page.click(SETTINGS)
+    page.mouse.click(*backdrop)
+    assert closed(page, SETTINGS) and settings_open(page)
+    page.mouse.click(*backdrop)
+    assert not settings_open(page)
+    to_settings(page)
+    # So does a click on the button.
+    page.click(SETTINGS)
+    assert page.locator(SET_LIST).count() == 1
+    page.click(SETTINGS)
+    assert closed(page, SETTINGS) and settings_open(page)
+    # Tab closes it and goes on from the button, inside the dialog.
+    page.click(SETTINGS)
+    page.keyboard.press("Tab")
+    assert closed(page, SETTINGS) and focused() not in ("set-model", "set-model-list")
+    assert page.evaluate("document.activeElement.closest('#settings-modal') !== null") and settings_open(page)
+    # None of that chose a model.
+    assert set_calls(page) == [] and chosen(page, SETTINGS) == DEEP and page.inner_text(SETTINGS) == "GPT-8"
+    # With the list closed, Escape closes Settings, as ever.
+    page.keyboard.press("Escape")
+    assert not settings_open(page) and set_calls(page) == [] and not page.errors
+    page.close()
+
+
+def test_whatever_closes_settings_closes_its_open_list_too(browser):
+    page = open_app(browser, models=MANY, default=DEEP, **SMALLEST)
+    # Each way out of the dialog, taken by the page itself: a press of the mouse anywhere outside the list has
+    # closed the list already.
+    ways = {"Cancel": "document.querySelector('#settings-modal [data-close]').click()",
+            "Save": "document.querySelector('#settings-form').requestSubmit()",
+            "Setup": "document.querySelector('#open-setup').click()",
+            "closeModals()": "window.CA.closeModals()"}
+    for way, script in ways.items():
+        to_settings(page)
+        page.click(SETTINGS)
+        assert page.locator(SET_LIST).count() == 1 and state(page, SETTINGS)["chosen"] == [DEEP], way
+        page.evaluate(script)
+        page.wait_for_selector("#settings-modal", state="hidden")
+        assert page.locator(SET_LIST).count() == 0 and page.locator(".pick-list").count() == 0, way
+        assert page.get_attribute(SETTINGS, "aria-expanded") == "false", way
+        if way == "Setup":   # the wizard opened in the dialog's place
+            assert wizard_open(page)
+            page.click("#setup-close")
+            page.wait_for_selector("#setup", state="hidden")
+    # Opened again, the picker works as before.
+    to_settings(page)
+    page.click(SETTINGS)
+    assert attached(state(page, SETTINGS))
+    # Settings asked for again while its list is open is drawn again, without the list.
+    page.keyboard.press("Control+,")
+    page.wait_for_selector(SET_LIST, state="detached")
+    page.wait_for_selector(f"{SETTINGS}:not([disabled])")
+    assert closed(page, SETTINGS) and settings_open(page) and page.inner_text(SETTINGS) == "GPT-8"
+    assert set_calls(page) == [] and not page.errors
+    page.close()
+
+
+def test_settings_button_is_disabled_and_says_why_while_loading_when_unreadable_and_on_an_old_deployment(browser):
+    def opens_nothing(page):
+        """Neither the button nor its label opens a list, and the keyboard cannot be put on the button."""
+        page.click(SETTINGS, force=True)
+        page.click('label[for="set-model"]', force=True)
+        page.focus(SETTINGS)
+        page.keyboard.press("ArrowDown")
+        return page.locator(".pick-list").count() == 0 and page.get_attribute(SETTINGS, "aria-expanded") == "false"
+
+    # While the list is being read.
+    page = open_app(browser, hold=True)
+    page.click("#settings-btn")
+    page.wait_for_selector("#settings-modal")
+    assert page.is_disabled(SETTINGS) and page.inner_text(SETTINGS) == "Loading…" and page.inner_text("#set-model-note") == ""
+    assert opens_nothing(page)
+    page.evaluate("world.release()")
+    page.wait_for_selector(f"{SETTINGS}:not([disabled])")
+    assert page.inner_text(SETTINGS) == "Claude Sonnet 5" and page.inner_text("#set-model-note") == NOTE_LIVE
+    assert chosen(page, SETTINGS) == SONNET and not page.errors
+    page.close()
+
+    # When it cannot be read: the note says what went wrong.
+    page = open_app(browser)
+    page.evaluate("() => { window.pywebview.api.factory_default_model = async () => { throw new Error('RuntimeError: The factory is not deployed'); }; }")
+    page.click("#settings-btn")
+    page.wait_for_function("(s) => document.querySelector(s).textContent === 'Unavailable'", arg=SETTINGS)
+    assert page.is_disabled(SETTINGS) and page.inner_text("#set-model-note") == "The factory is not deployed"
+    assert opens_nothing(page) and not page.errors
+    page.close()
+
+    # When the deployment cannot take a change: the model in use, and the note on what to do.
+    page = open_app(browser)
+    page.evaluate("(id) => { window.pywebview.api.factory_default_model = async () => ({ model_id: id, live: false }); }", GPT)
+    page.click("#settings-btn")
+    page.wait_for_function("(s) => document.querySelector(s).textContent === 'GPT-6.2 Sol'", arg=SETTINGS)
+    assert page.is_disabled(SETTINGS) and page.inner_text("#set-model-note") == NOTE_OLD
+    assert opens_nothing(page) and saved(page) == [] and not page.errors
+    page.close()
+
+
+def test_settings_list_follows_its_button_when_the_dialog_scrolls_or_the_window_changes_and_closes_when_the_button_is_out_of_view(browser):
+    page = open_app(browser, models=MANY, default=DEEP, **SMALLEST)
+    to_settings(page)
+    scroll = lambda top: page.eval_on_selector(CARD, "(el, top) => { el.scrollTop = top; return el.scrollTop; }", top)
+    # The dialog is taller than the smallest window, so its card scrolls.
+    page.click(SETTINGS)
+    before = state(page, SETTINGS)
+    assert attached(before) and scroll(150) == 150
+    page.evaluate(FRAME)
+    moved = state(page, SETTINGS)
+    # The button went up the window with the dialog's contents, and the list with it: still open, with the keyboard.
+    assert moved["above"] == pytest.approx(before["above"] - 150, abs=1) and attached(moved), (before, moved)
+    assert moved["focus"] == "set-model-list" and moved["expanded"] == "true" and moved["chosen"] == [DEEP], moved
+    # Another window size: it stays by the button.
+    page.set_viewport_size({"width": 1000, "height": 700})
+    page.evaluate(FRAME)
+    resized = state(page, SETTINGS)
+    assert resized["window"] == [1000, 700] and attached(resized) and resized["button"] != moved["button"], (moved, resized)
+    # The dialog scrolled until the button is out of its view, above the card's top edge though still inside the
+    # window: with nothing to be seen by, the list closes. Nothing was chosen.
+    page.set_viewport_size(SMALLEST)
+    page.evaluate(FRAME)
+    assert scroll(0) == 0 and scroll(before["under"] - 6) > 350
+    page.wait_for_selector(SET_LIST, state="detached")
+    edges = "(el) => { const b = el.getBoundingClientRect(); return [b.top, b.bottom]; }"
+    assert 0 < page.eval_on_selector(SETTINGS, edges)[1] < page.eval_on_selector(CARD, edges)[0]
+    assert page.get_attribute(SETTINGS, "aria-expanded") == "false" and settings_open(page)
+    assert set_calls(page) == [] and not page.errors
     page.close()
