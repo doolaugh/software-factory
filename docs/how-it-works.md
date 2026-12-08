@@ -1555,8 +1555,8 @@ Things in it that aren't obvious:
 
   | Method | What it does |
   | --- | --- |
-  | `assistant_history(project_id, item_id="")` | `{"conversations": [...]}`: the store's `list`, newest first by `active_at`, each with `id`, `title`, `created_at`, `active_at`, `messages` (how many were said) and `item_id` |
-  | `assistant_history_search(project_id, query, item_id="")` | `{"conversations": [...]}`: the store's `search`, each result with its `excerpt` and its `item_id`. From the project's chat (`item_id == ""`) with a query that has a word in it, it is `search(project_id, query, "", items=True)`: the project's own conversations and those of every work item of the project, newest first. From an item's chat it is that item's alone. An empty query is the whole list of that chat (never an item's from the project's), each with the excerpt `""` |
+  | `assistant_history(project_id, item_id="")` | `{"conversations": [...]}`: the chat's current conversation first, with `"current": true` ("The current conversation", below), then the store's `list`, newest first by `active_at`. Each has `id`, `title`, `created_at`, `active_at`, `messages` (how many were said) and `item_id` |
+  | `assistant_history_search(project_id, query, item_id="")` | `{"conversations": [...]}`: the chat's current conversation first when the query finds it, then the store's `search`, each result with its `excerpt` and its `item_id`. From the project's chat (`item_id == ""`) with a query that has a word in it, it is `search(project_id, query, "", items=True)`: the project's own conversations and those of every work item of the project, newest first. From an item's chat it is that item's alone. An empty query is the whole list of that chat (never an item's from the project's), each with the excerpt `""` |
   | `assistant_history_rename(project_id, conversation_id, title, item_id="")` | Sets the title and returns the conversation's summary. Whitespace in the title is collapsed and trimmed, and it must then be 1 to 120 characters: `ValueError("Give the conversation a title.")` otherwise. The record is loaded, given the title and saved, without `images`, so the screenshots stay where they are, and `active_at` is not changed, so the conversation keeps its place in the list |
   | `assistant_history_delete(project_id, conversation_id, item_id="")` | Removes the conversation's file and its `.images` folder. Returns nothing |
   | `assistant_history_clear(project_id, item_id="")` | Deletes every archived conversation of that chat and returns `{"deleted": n}`. From the project's chat that is the project chat's history only; an item's history is cleared from that item's chat |
@@ -1566,10 +1566,32 @@ Things in it that aren't obvious:
   `_assistant_ids`) or a conversation id that is not `[0-9a-f]{32}` is a `ValueError` before any
   file is looked at. Renaming or deleting a conversation that is not in that chat's history (one
   already deleted, or one of another chat) is
-  `ValueError("That conversation is no longer in the history.")`. None of the first five touches the
+  `ValueError("That conversation is no longer in the history.")`. None of the first five changes the
   current conversation, makes a `Chat` or takes `Chat.lock` or `_assistant_lock`, so the history
   is listed and searched while the chat is answering ("What waits for what", below). They ask
   nothing: confirming a delete or a clear is the UI's job.
+
+  **The current conversation.** The conversation the person is in is not in the store, and the
+  list has it all the same, so that the History view does not look as if it did not exist:
+  `assistant_history` and `assistant_history_search` put it first, whenever it was last active,
+  as a summary of the same shape with `"current": true` (`_assistant_current`). Its title,
+  `active_at` and count are those of the conversation as it is now: the `Chat` in memory is
+  looked at as it is, without `Chat.lock`, so a message that is being answered counts; when the
+  chat has not been used since the app started there is no `Chat`, none is made, and the
+  conversation's file is read instead. It is listed once the person has said something in it (a
+  `user` event), the rule by which `_assistant_archive` keeps a conversation, so an empty new
+  chat adds no row; a side chat is not a chat's current conversation and has no file, so it is
+  never listed. A search matches it as it matches an archived one (`chat_history.excerpt_of`, the
+  rule of the store's `search`) and leaves it out when it does not match. From the project's
+  chat only the project's own current conversation is added, never a work item's. Should its id
+  also be in the store (it was put away while the store was read), it is listed once, as the
+  store has it. Renaming, deleting, clearing and the expiry rule work on the store alone: the
+  current conversation's id is not in it, so `assistant_history_rename`,
+  `assistant_history_delete` and `assistant_history_open` refuse it like any id that is not, and
+  `assistant_history_clear` neither counts nor removes it. In the History view
+  (`desktop/ui/assistant.js`) its row has a green "Current" chip and no Rename or Delete; a
+  click on it closes the view on the conversation (`closeHistory`) and calls nothing, and it
+  stays usable while the assistant is answering, when the other rows are off.
 
   **Item results.** Each work item has its own chat with its own history, and the project's list
   does not mix them in; search may offer them. A result of `assistant_history_search` from the
@@ -1591,8 +1613,8 @@ Things in it that aren't obvious:
   goes to the Board tab before it opens the panel. What `assistant_history_open` returned is not
   merged into the project's chat, whose current conversation and history are not touched. **Clear
   history** in the project's chat is still `assistant_history_clear(project)`, the project chat's
-  history only, and the number it asks about is the length of `assistant_history(project)`, so
-  item results are not counted.
+  history only, and the number it asks about is how many of `assistant_history(project)` are
+  not the current conversation, so neither that nor item results are counted.
 
   **Reopening.** `assistant_history_open(project_id, conversation_id, item_id="")` makes an
   archived conversation the chat's current one, so that it is shown in full and the next message
@@ -1835,7 +1857,9 @@ seconds while a button's action is still running. `FactoryApi` has two locks for
   `_assistant_lock`, held while the current chats are looked up and while "New chat" archives one.
   Listing and searching the history (`assistant_history`, `assistant_history_search`) take neither
   and make no `Chat`: they read the archived conversations' files, which no current conversation
-  writes, so they return while the chat is answering or being archived. Renaming, deleting and
+  writes, and for the current conversation's row they look at the `Chat` in memory without its
+  lock (an answer only adds to its events) or, with none in memory, read its file. So they return
+  while the chat is answering or being archived. Renaming, deleting and
   clearing (`assistant_history_rename`, `assistant_history_delete`, `assistant_history_clear`)
   take neither as well. The store (`LocalHistory`) has a short lock of its own for its cache of
   summaries and for the moment a file is written or removed, never held while a conversation is

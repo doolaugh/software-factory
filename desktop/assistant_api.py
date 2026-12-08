@@ -986,8 +986,8 @@ class AssistantApi:
             except (OSError, ValueError):
                 return None
             # A file from before conversations had an id is given one by the Chat made from it, not here.
-            if not isinstance(record, dict) or not isinstance(record.get("id"), str) \
-                    or not chat_history.CONVERSATION_ID.fullmatch(record["id"]):
+            conversation_id = record.get("id") if isinstance(record, dict) else None
+            if not isinstance(conversation_id, str) or not chat_history.CONVERSATION_ID.fullmatch(conversation_id):
                 return None
         events = record.get("events")
         if not isinstance(events, list) or not any(isinstance(e, dict) and e.get("type") == "user" for e in events):
