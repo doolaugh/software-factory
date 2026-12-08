@@ -26,6 +26,13 @@ LONG = "feature/" + "-".join(["a-branch-name-far-longer-than-a-card-or-the-panel
 #   9 queued, as the Python side answered before there were targets: neither field at all
 #   10 queued, targets AWKWARD                 11 a queued PRD, targets try-x
 #   12 queued to resolve a conflict, targets LONG, pull request #11
+# And the ones that wait for another item (`blocked_by`), some of them only because a finished blocker was merged into
+# another branch than theirs (`blocked_on`: blocker -> that branch). 14, 18, 20 and 22 are merged: into try-x, AWKWARD,
+# LONG and try-x.
+#   13 no target, waits for 14                 15 waits for 7, which is in review: blocked_on is {}
+#   16 as 15, as the Python side answered before there was a blocked_on: no such field at all
+#   17 targets release, waits for 2 (queued) and for 14, 22 and 18
+#   19 no target, waits for 20
 BRIDGE = """
 const item = (id, status, title, more = {}) => ({ item_id: id, title, status, kind: "task", blocked_by: [], plan_issues: [], labels: [],
                                                   priority: 3, attempts: 0, created_at: 1700000000, updated_at: 1700000000, events: [],
@@ -46,6 +53,23 @@ const items = [
 const bare = item("9", "READY", "From before there were targets");
 delete bare.target_branch; delete bare.target_error;
 items.push(bare);
+const merged = (id, title, branch) => item(id, "DONE", title, { target_branch: branch, merged: true });
+const dep = (id, landed) => {
+  const { title, status } = items.find((i) => i.item_id === id);
+  return { item_id: id, title, status, url: "", open: null, ...(landed ? { landed_on: landed } : {}) };
+};
+items.push(merged("14", "Parser core", "try-x"), merged("18", "Parser fix", AWKWARD), merged("20", "Parser on a long branch", LONG),
+           merged("22", "Parser tokens", "try-x"));
+items.push(
+  item("13", "READY", "Use the parser", { blocked_by: ["14"], blocked_on: { 14: "try-x" } }),
+  item("15", "READY", "Waits for a review", { blocked_by: ["7"], blocked_on: {} }),
+  item("16", "READY", "Waits for a review, as it was", { blocked_by: ["7"] }),
+  item("17", "READY", "Release the parser", { target_branch: "release", blocked_by: ["2", "14", "22", "18"],
+                                              blocked_on: { 14: "try-x", 22: "try-x", 18: AWKWARD } }),
+  item("19", "READY", "Use the long branch", { blocked_by: ["20"], blocked_on: { 20: LONG } }),
+);
+const DEPS = { 13: [dep("14", "try-x")], 15: [dep("7")], 16: [dep("7")], 19: [dep("20", LONG)],
+               17: [dep("2"), dep("14", "try-x"), dep("22", "try-x"), dep("18", AWKWARD)] };
 const project = { id: "demo", repo_url: "https://github.com/acme/demo", tracker_type: "github", trigger_label: "agent", max_agents: 2,
                   base_branch: BASE, resolve_conflicts: true, busy: 1, paused: false, has_backlog: false, can_depend: true,
                   counts: { READY: 8, IN_REVIEW: 2, FAILED: 0 } };
@@ -56,7 +80,8 @@ const backend = {
   factory_overview: async () => ({ connected: true, paused: false, projects: [project], working: [], needs: [] }),
   factory_board: async () => ({ items, hidden_done: 0 }),
   factory_backlog: async () => ({ supported: false, issues: [] }),
-  factory_item: async (pid, id) => ({ ...items.find((i) => i.item_id === id), deps: [], deps_detail: [], plan_detail: [], plan: [], artifacts: [] }),
+  factory_item: async (pid, id) => ({ ...items.find((i) => i.item_id === id), deps: (DEPS[id] || []).map((d) => d.item_id), deps_detail: DEPS[id] || [],
+                                      plan_detail: [], plan: [], artifacts: [] }),
   factory_review: async () => REVIEW,
 };
 window.pywebview = { api: new Proxy(backend, { get: (target, name) => target[name] || (async () => ({})) }) };
@@ -252,4 +277,132 @@ def test_a_pull_request_that_merges_cleanly_has_a_merge_button_that_says_nothing
     page.wait_for_selector(merge)
     assert page.is_enabled(merge) and page.get_attribute(merge, "title") is None
     assert "pull request #9 into try-x" in page.inner_text("#f-review-meta")
+    done(page)
+
+
+# ---- waiting for a blocker that is finished, but merged into another branch -------------------------------------------
+
+FINISHED = "merged if the factory is working on them, closed otherwise"
+TIP = f"Starts when these are finished: {FINISHED}"
+INSIDE = """([outer, inner]) => {
+  const [a, b] = [document.querySelector(outer), document.querySelector(inner)].map((el) => el.getBoundingClientRect());
+  return b.width > 0 && a.left <= b.left && b.right <= a.right + 0.5;
+}"""
+
+
+def dep_rows(page):
+    """The panel's dependency rows: each one's words, and the branch it says the dependency was merged into."""
+    return page.locator("#f-drawer .dr-links .dr-link").evaluate_all(
+        "rows => rows.map((r) => [r.innerText.split(/\\s+/).join(' ').trim(), r.querySelector('.landed .branch')?.innerText ?? null])")
+
+
+def test_an_item_waiting_for_a_blocker_merged_into_another_branch_says_which_on_its_card_and_in_its_panel(browser):
+    page = open_board(browser)
+    why = "#14 was merged into try-x: this starts only once try-x has been merged into main."
+    assert chips(page, "13") == [["waiting on #14 (merged into try-x)", f"{TIP}. {why}"]]
+    assert page.inner_text('.board .c-done .f-card[data-item="14"] .f-id') == "#14"   # the blocker is there to see, Done
+
+    open_panel(page, "13")
+    assert notes(page) == [f"Waiting on #14 (merged into try-x) to be finished before an agent starts: {FINISHED}. {why}"]
+    assert page.locator("#f-drawer .dr-note .branch").all_inner_texts() == ["try-x", "try-x", "try-x", "main"]
+    assert dep_rows(page) == [["#14 Parser core merged into try-x Done", "try-x"]]
+    assert page.get_attribute("#f-drawer .dr-link .landed", "title") == "Finished for this item once try-x has been merged into main"
+    assert page.locator("#f-drawer .dr-facts").count() == 0   # the item itself has no target to show
+    done(page)
+
+
+def test_each_branch_a_blocker_was_merged_into_is_named_with_the_items_own_target_as_where_it_has_to_arrive(browser):
+    page = open_board(browser)
+    waits = f"#2, #14 (merged into try-x), #22 (merged into try-x), #18 (merged into {AWKWARD})"
+    why = (f"#14, #22 were merged into try-x: this starts only once try-x has been merged into release. "
+           f"#18 was merged into {AWKWARD}: this starts only once {AWKWARD} has been merged into release.")
+    assert chips(page, "17", ".warn") == [[f"waiting on {waits}", f"{TIP}. {why}"]]
+    assert page.locator(f"{CARD.format('17')} .f-chip b").count() == 0     # a branch name that is markup is text
+    assert page.evaluate(INSIDE, [CARD.format("17"), f"{CARD.format('17')} .f-chip.warn"])
+
+    open_panel(page, "17")
+    assert notes(page) == [f"Waiting on {waits} to be finished before an agent starts: {FINISHED}. {why}"]
+    assert page.locator("#f-drawer .dr-note b").count() == 0
+    assert dep_rows(page) == [["#2 Plain task Queued", None], ["#14 Parser core merged into try-x Done", "try-x"],
+                              ["#22 Parser tokens merged into try-x Done", "try-x"], [f"#18 Parser fix merged into {AWKWARD} Done", AWKWARD]]
+    assert page.locator("#f-drawer .dr-link b").count() == 0
+    done(page)
+
+
+def test_without_a_base_branch_to_name_the_blockers_branch_is_still_named(browser):
+    page = open_board(browser, base=None)
+    why = "#14 was merged into try-x: this starts only once try-x has been merged into the base branch."
+    assert chips(page, "13") == [["waiting on #14 (merged into try-x)", f"{TIP}. {why}"]]
+    open_panel(page, "13")
+    assert notes(page)[0].endswith(f"{FINISHED}. {why}")
+    assert page.get_attribute("#f-drawer .dr-link .landed", "title") == "Finished for this item once try-x has been merged into the base branch"
+    done(page)
+
+
+def test_an_item_waiting_for_a_blocker_that_is_not_finished_reads_as_it_always_did(browser):
+    page = open_board(browser)
+    bare = """(card) => {
+      const copy = card.cloneNode(true);
+      copy.removeAttribute("data-item");
+      for (const own of copy.querySelectorAll(".f-id, .f-card-title")) own.textContent = "";
+      return copy.outerHTML;
+    }"""
+    for item in ("15", "16"):                                 # blocked_on is {}, and there is no blocked_on at all
+        assert chips(page, item) == [["waiting on #7", TIP]]
+    assert page.locator(CARD.format("16")).evaluate(bare) == page.locator(CARD.format("15")).evaluate(bare)
+    # The chip is, to the letter, what the card had before there was a blocked_on.
+    lock = page.locator(f"{CARD.format('16')} .f-chip svg").evaluate("svg => svg.outerHTML")
+    assert page.locator(f"{CARD.format('16')} .f-chip").evaluate("chip => chip.outerHTML") == (
+        f'<span class="f-chip warn" title="{TIP}">{lock}<span class="f-chip-text">waiting on #7</span></span>')
+
+    for item in ("15", "16"):
+        open_panel(page, item)
+        assert notes(page) == [f"Waiting on #7 to be finished before an agent starts: {FINISHED}."]
+        assert page.locator("#f-drawer .dr-note .branch").count() == 0
+        assert dep_rows(page) == [["#7 Parser in review In review", None]]
+        assert page.locator("#f-drawer .dr-link .landed").count() == 0
+    done(page)
+
+
+def test_the_see_all_list_names_the_branch_a_finished_blocker_was_merged_into(browser):
+    page = open_board(browser)
+    page.click('.c-queued [data-see-all="queued"]')
+    page.wait_for_selector('.f-all-row[data-item="13"]')
+    state = lambda item: page.locator(f'.f-all-row[data-item="{item}"] .st .f-chip').evaluate(   # noqa: E731
+        "c => [c.innerText.trim(), c.getAttribute('title')]")
+    assert state("13") == ["waiting on #14 (merged into try-x)",
+                           f"{TIP}. #14 was merged into try-x: this starts only once try-x has been merged into main."]
+    assert state("15") == ["waiting on #7", TIP] and state("16") == ["waiting on #7", TIP]
+    for item in ("13", "17", "19"):
+        chip, cell = (page.locator(f'.f-all-row[data-item="{item}"] .st{inner}').bounding_box() for inner in (" .f-chip", ""))
+        assert chip["x"] + chip["width"] <= cell["x"] + cell["width"] + 0.5   # however long, the chip fits the list's state column
+    done(page)
+
+
+def test_a_blockers_branch_name_too_long_for_its_place_stays_inside_the_card_and_the_panel(browser):
+    page = open_board(browser)
+    card = CARD.format("19")
+    why = f"#20 was merged into {LONG}: this starts only once {LONG} has been merged into main."
+    assert chips(page, "19") == [[f"waiting on #20 (merged into {LONG})", f"{TIP}. {why}"]]   # all of it is in the title
+    assert page.evaluate(INSIDE, [card, f"{card} .f-chip.warn"])
+    assert page.locator(f"{card} .f-chip.warn .f-chip-text").evaluate("el => el.scrollWidth > el.clientWidth")   # it ends in an ellipsis
+
+    open_panel(page, "19")
+    assert notes(page) == [f"Waiting on #20 (merged into {LONG}) to be finished before an agent starts: {FINISHED}. {why}"]   # whole, wrapped
+    assert page.evaluate(INSIDE, ["#f-drawer .dr-body", "#f-drawer .dr-note"])
+    assert page.evaluate(INSIDE, ["#f-drawer .dr-note", "#f-drawer .dr-note .branch"])
+    # What follows a name stays at its end, inside the note: no line starts with a bracket, a colon or a full stop.
+    after = page.locator("#f-drawer .dr-note .kept").evaluate_all("""kept => kept.map((k) => {
+      const range = document.createRange();
+      range.selectNodeContents(k.lastChild);
+      const [mark, name, note] = [range, k.querySelector(".branch"), k.closest(".dr-note")].map((x) => x.getBoundingClientRect());
+      return [k.lastChild.textContent, mark.left >= name.right - 0.5 && mark.top < name.bottom && mark.right <= note.right];
+    })""")
+    assert after == [[")", True], [":", True], [".", True]]
+    row = "#f-drawer .dr-links .dr-link"
+    assert page.evaluate(INSIDE, ["#f-drawer .dr-body", row])
+    for part in (".f-id", ".t", ".landed", ".status-pill"):   # the row still shows its number, some of its title, and its state
+        assert page.evaluate(INSIDE, [row, f"{row} {part}"])
+    assert page.get_attribute(f"{row} .landed", "title") == f"Finished for this item once {LONG} has been merged into main"
+    assert page.evaluate("document.querySelector('#f-drawer .dr-body').scrollWidth <= document.querySelector('#f-drawer .dr-body').clientWidth")
     done(page)

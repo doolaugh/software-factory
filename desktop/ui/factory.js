@@ -103,6 +103,39 @@
   // handed (one in another repository, say), and the two finish differently.
   const WAITS_UNTIL = "merged if the factory is working on them, closed otherwise";
   const WAITS_TIP = `Starts when these are finished: ${WAITS_UNTIL}`;
+  // Merged is not always enough: a blocker merged into another branch than the item targets is waited for until that
+  // work has reached the item's branch. `blocked_on` names the branch for each such blocker ({blocker id: branch}).
+  // It is empty for most items and missing from a Python side that never sends it, and what follows then adds nothing
+  // to the two texts above.
+  const heldOn = (i, id) => {
+    const on = i.blocked_on;
+    return on && Object.prototype.hasOwnProperty.call(on, id) && on[id] ? String(on[id]) : "";
+  };
+  /** A branch name as text, followed by `then`: the punctuation after it. The two are handed over together because the
+   *  panel's note draws the name as a box, and has to keep a line from breaking between that box and its full stop. */
+  const branchText = (name, then = "") => `${esc(name)}${then}`;
+  /** What a waiting item waits for, as HTML: "#2, #12 (merged into try-x)". `branch` is how a branch name is written. */
+  const waitsOn = (i, branch = branchText) => i.blocked_by.map((id) => {
+    const on = heldOn(i, id);
+    return `${esc(ref(id))}${on ? ` (merged into ${branch(on, ")")}` : ""}`;
+  }).join(", ");
+  /** For an item with blockers merged into other branches, a sentence for each such branch saying what it takes, as
+   *  HTML; "" for any other item. `p` is the item's project: an item without a target of its own is for its base branch. */
+  function waitsWhy(i, p, branch = branchText) {
+    const held = new Map();   // branch -> the blockers merged into it
+    for (const id of i.blocked_by) {
+      const on = heldOn(i, id);
+      if (on) held.set(on, [...(held.get(on) || []), esc(ref(id))]);
+    }
+    const into = i.target_branch || p?.base_branch;
+    return [...held].map(([on, ids]) => `${ids.join(", ")} ${ids.length > 1 ? "were" : "was"} merged into ${branch(on, ":")} `
+      + `this starts only once ${branch(on)} has been merged into ${into ? branch(into, ".") : "the base branch."}`).join(" ");
+  }
+  /** What the "waiting on" chip says when pointed at. */
+  const waitsTip = (i, p) => {
+    const why = waitsWhy(i, p);
+    return why ? `${WAITS_TIP}. ${why}` : WAITS_TIP;
+  };
   const project = (id = F.project) => F.overview?.projects?.find((p) => p.id === id) || null;
   const firstLine = (t) => (t || "").split("\n").find((l) => l.trim())?.trim() || "";
   const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
@@ -638,7 +671,7 @@
     }
     if (i.status === "READY") {
       if (i.target_error) chips.push(`<span class="f-chip warn" title="${esc(i.target_error)}">${text("bad target label")}</span>`);
-      if (i.blocked_by.length) chips.push(`<span class="f-chip warn" title="${WAITS_TIP}">${IC.lock}${text(`waiting on ${i.blocked_by.map(ref).map(esc).join(", ")}`)}</span>`);
+      if (i.blocked_by.length) chips.push(`<span class="f-chip warn" title="${waitsTip(i, project())}">${IC.lock}${text(`waiting on ${waitsOn(i)}`)}</span>`);
       else if (i.rework_count && !i.conflicted) chips.push(`<span class="f-chip">${text(`rework ${i.rework_count}`)}</span>`);
       else if (i.attempts) chips.push(`<span class="f-chip warn">${text("retrying")}</span>`);
     }
@@ -855,7 +888,7 @@
     if (i.status === "PLANNED") return `<span class="f-chip">${plural(i.plan_issues.length, "sub-task")}</span>`;
     if (i.status === "CLAIMED" || i.status === "RUNNING") return `<span class="f-chip live"><span class="dot running"></span>${esc(PHASE_LABEL[i.phase] || "Starting sandbox")}</span>`;
     if (i.status === "READY" && i.target_error) return `<span class="f-chip warn" title="${esc(i.target_error)}">bad target label</span>`;
-    if (i.status === "READY" && i.blocked_by.length) return `<span class="f-chip warn" title="${WAITS_TIP}">${IC.lock}waiting on ${i.blocked_by.map(ref).map(esc).join(", ")}</span>`;
+    if (i.status === "READY" && i.blocked_by.length) return `<span class="f-chip warn" title="${waitsTip(i, project())}">${IC.lock}waiting on ${waitsOn(i)}</span>`;
     if (i.awaiting_approval) return `<span class="f-chip todo" title="Read the diff, then open the pull request">${IC.eye}review the diff</span>`;
     if (i.conflicted) return `<span class="f-chip warn" title="Its pull request no longer merges cleanly">${i.status === "READY" ? "resolving conflict" : "merge conflict"}</span>`;
     return `<span class="f-chip">${esc((STATUS_LABEL[i.status] || i.status).toLowerCase())}</span>`;
@@ -1721,13 +1754,14 @@
     if (i.labels?.length) facts.push(["Labels", i.labels.map((l) => `<span class="tag-chip">${esc(l)}</span>`).join(" ")]);
 
     // A sub-task that isn't an item yet has no panel to open: `expands` lets it show its issue under its row instead.
+    // A dependency that is finished but was merged into another branch than this item targets says which (`landed_on`).
     const linkRow = (s, expands = false) => {
       const task = { issue_id: s.item_id, title: s.title || "" };
       const open = expands && !s.status && F.openPlan.has(planRowKey(task));
       return `
       <button class="dr-link" ${expands && !s.status ? planToggleAttrs(task, open) : `data-goto="${esc(s.item_id)}" ${s.status ? "" : "disabled"}`}>
         ${expands && !s.status ? ICONS.chev : ""}<span class="f-id">${esc(ref(s.item_id))}</span><span class="t">${esc(s.title || (s.status ? "" : "waiting for approval"))}</span>
-        ${s.status ? `<span class="status-pill s-${s.status}">${STATUS_LABEL[s.status]}</span>` : '<span class="tag-chip">proposed</span>'}
+        ${s.landed_on ? `<span class="landed" title="Finished for this item once ${esc(s.landed_on)} has been merged into ${esc(i.target_branch || project(pid)?.base_branch || "the base branch")}">merged into <span class="branch">${esc(s.landed_on)}</span></span>` : ""}${s.status ? `<span class="status-pill s-${s.status}">${STATUS_LABEL[s.status]}</span>` : '<span class="tag-chip">proposed</span>'}
       </button>${open ? planMoreHtml(task) : ""}`;
     };
 
@@ -1777,11 +1811,16 @@
     // Why a bad `base:` label keeps the item in the queue. It shares a line of the template below, so a panel without one is the HTML it always was.
     const badTarget = i.status === "READY" && i.target_error
       ? `<div class="dr-note warn"><b>Bad target label.</b> ${esc(i.target_error)} An agent will not start on this until the label is fixed.</div>\n        ` : "";
+    const branchHtml = (name, then = "") => {
+      const mark = `<span class="branch wraps">${esc(name)}</span>`;
+      return then ? `<span class="kept">${mark}${then}</span>` : mark;
+    };
+    const heldWhy = waitsWhy(i, project(pid), branchHtml);   // "" unless a finished blocker was merged into another branch
     const html = `
       <div class="dr-body">
         ${i.status !== "CANCELLED" ? stepperHtml(i) : ""}
         ${i.status === "FAILED" && i.error ? `<div class="dr-note bad">${esc(i.error)}</div>` : ""}
-        ${badTarget}${i.status === "READY" && i.blocked_by.length ? `<div class="dr-note warn">Waiting on ${i.blocked_by.map(ref).map(esc).join(", ")} to be finished before an agent starts: ${WAITS_UNTIL}.</div>` : ""}
+        ${badTarget}${i.status === "READY" && i.blocked_by.length ? `<div class="dr-note warn">Waiting on ${waitsOn(i, branchHtml)} to be finished before an agent starts: ${WAITS_UNTIL}.${heldWhy ? ` ${heldWhy}` : ""}</div>` : ""}
         ${i.status === "READY" && i.rework?.feedback ? `<div class="dr-note"><b>Queued for rework</b> (${esc(i.rework.source || "")}):<br>${esc(i.rework.feedback).slice(0, 600)}</div>` : ""}
         ${i.awaiting_approval ? `<div class="dr-note todo"><b>Ready for your review.</b> The agent finished and its checks passed. The changes are on the <span class="branch">${esc(i.branch || "")}</span> branch; no pull request exists yet. View the diff, then open the pull request or request changes.</div>` : ""}
         ${i.conflicted ? `<div class="dr-note warn">${conflictNote(i, project(pid))}</div>` : ""}

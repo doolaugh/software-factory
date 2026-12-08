@@ -1233,6 +1233,7 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 .dr-note.warn { background: var(--amber-soft); }
 /* A branch a person named (a `base:` label), which can be far longer than the panel is wide: kept whole on a line where it fits, wrapped where it cannot. */
 .branch.wraps { display: inline-block; max-width: 100%; overflow: visible; white-space: normal; overflow-wrap: anywhere; }
+.dr-note .kept { white-space: nowrap; }   /* a branch name and the punctuation after it: no line begins with a bracket or a full stop */
 .dr-facts { display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 6px 12px; margin: 0; font-size: 12.5px; }
 .dr-facts dt { color: var(--muted); }
 .dr-facts dd { margin: 0; overflow-wrap: anywhere; }
@@ -1240,6 +1241,8 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 .dr-link { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border: 0; border-radius: 8px; background: none; text-align: left; font-size: 12.5px; }
 .dr-link:hover { background: var(--bg-hover); }
 .dr-link .t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* The branch a finished dependency was merged into, when that is what the item waits for. A long name is cut short before it takes the title's room. */
+.dr-link .landed { flex: 0 1 auto; min-width: 0; max-width: 55%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; color: var(--muted); }
 .dr-link.out svg { width: 12px; height: 12px; opacity: .6; flex: none; }   /* a dependency that opens in the tracker: the link mark of .dr-ref */
 .dr-link.out:hover svg { opacity: 1; }
 .dr-desc { max-height: 220px; overflow-y: auto; padding: 10px 12px; border: 1.5px solid var(--line); border-radius: 12px; }
