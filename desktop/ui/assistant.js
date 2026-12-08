@@ -92,6 +92,8 @@
   const HISTORY_TITLE = 120;   // the longest title assistant_history_rename takes
   const HISTORY_PAUSE = 200;   // ms without a keystroke before the History view searches for what was typed
   const HISTORY_ICON = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 5.7A5.5 5.5 0 1 1 2.8 9.9M2.9 2.6v3.2h3.2M8 5.2V8l1.9 1.3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  // The arrow that leaves the History view for the chat: the one that leads back to the board from a column's "See all" list (IC.back in factory.js).
+  const BACK_ICON = '<svg viewBox="0 0 16 16"><path d="M9.5 3.5 5 8l4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   const SIDE_ICON = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.6 2.75h6.3a1.1 1.1 0 0 1 1.1 1.1v3.8a1.1 1.1 0 0 1-1.1 1.1H5.6L3.4 10.6V8.75h-.8a1.1 1.1 0 0 1-1.1-1.1v-3.8a1.1 1.1 0 0 1 1.1-1.1Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M12.4 6.25h1a1.1 1.1 0 0 1 1.1 1.1v3.4a1.1 1.1 0 0 1-1.1 1.1h-.8v1.75l-2-1.75H8.2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   const SIDE_EMPTY = "This side chat has read the main chat up to now, and answers from it and from the code. It only reads, and nothing said here is added to the main chat or interrupts it. Closing it brings you back to the main chat; what was said here is not kept.";
   // The same, for a side chat that was opened about a passage highlighted in the main chat (A.side.quote).
@@ -575,9 +577,9 @@
         <button type="button" class="btn btn-secondary btn-sm as-pick" id="as-pick" title="Side chat about the highlighted text: ask about it in a chat of its own. This conversation is not interrupted and gets none of it." aria-label="Side chat about the highlighted text" aria-controls="as-side-view" hidden>${SIDE_ICON}Side chat</button>
         <section class="as-history" id="as-history-view" aria-label="History" hidden>
           <div class="as-history-head">
+            <button type="button" class="btn btn-icon as-history-back" id="as-history-back" title="Back to chat" aria-label="Back to chat">${BACK_ICON}</button>
             <h3>History</h3>
             <button type="button" class="btn btn-ghost btn-sm" id="as-history-clear" title="Delete every past conversation of this ${A.item ? "item" : "project"} from this Mac" disabled>Clear history</button>
-            <button type="button" class="btn btn-secondary btn-sm" id="as-history-back">Back to chat</button>
           </div>
           <div class="as-history-search">
             <input type="search" id="as-history-search" placeholder="Search past conversations" aria-label="Search past conversations" aria-controls="as-history-list" spellcheck="false" autocomplete="off">
@@ -901,15 +903,19 @@
     window.Factory?.refresh?.();
   }
 
+  /** New chat: put the conversation away and show the new, empty one. From the History view that closes the
+      view, with the caret in the composer: the new chat is what was asked for, not the list. A conversation in
+      which nothing was said is the new chat already, so nothing is asked or put away; the view closes on it
+      all the same. Cancelled or refused, everything stays as it is, the view too. */
   async function reset() {
-    if (!A.events.length) return;
+    if (!A.events.length) return closeHistory(true);
     if (!(await window.CA.confirmDialog({ title: "Start a new chat?", body: "The conversation is saved to History on this Mac, and anything the assistant left running is stopped. The local checkout stays.", ok: "New chat" }))) return;
     try { await call("assistant_reset", A.project, A.item); } catch { return; }
     closeSide();   // it was about the conversation that has just been put away
     dropPick();    // and so was the text that is highlighted in it
     A.events = []; A.v = 0; A.running = false; A.open.clear(); A.answered.clear();
+    closeHistory(true);   // the conversation just put away is in the list the next time the view is opened
     renderConvo(true);
-    if (A.history.open) loadHistory();   // the conversation just put away is in the list now
   }
 
   // ---------------------------------------------------------------- history

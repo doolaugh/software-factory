@@ -776,9 +776,11 @@ panel and a clock icon in a narrow one and in an item's chat. The list takes
 the place of the conversation and the box you type in, and shows for each past
 conversation its title (the start of your first message), the date it was last
 active (with the time when that is today) and how many messages it has, the one
-that was active most recently first. **Back to chat**, the History button again
-or Escape returns to the current conversation, with whatever you had typed
-still in the box. An item's chat has its own history: History there lists that
+that was active most recently first. The back arrow before the view's title
+(the one a column's **See all** list has), the History button again or Escape
+returns to the current conversation, with whatever you had typed still in the
+box. **New chat** from the list starts the new conversation and shows it, in
+place of the list. An item's chat has its own history: History there lists that
 item's past conversations only, and the project's chat lists the project's.
 Past conversations are kept on this Mac only and are never uploaded.
 
@@ -831,7 +833,7 @@ else, saves what you typed, and Escape puts the old title back. A title can be
 up to 120 characters; an empty one, or the one it already had, changes nothing.
 A renamed conversation keeps its place in the list. **Delete** (the ×) asks
 first, naming the conversation, and then takes it out of the list. **Clear
-history**, at the top of the view next to **Back to chat**, deletes every past
+history**, at the top of the view across from the back arrow, deletes every past
 conversation of that chat at once: the project's from the project's chat, that
 item's from an item's chat. It tells you how many that is and asks before it
 does anything; with no past conversations it is greyed out. A search does not
