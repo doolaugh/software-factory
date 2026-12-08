@@ -1224,7 +1224,7 @@ async def run(payload: dict) -> None:
             f"factory/{_slug(task.item_id, 20)}-{_slug(task.item.get('title') or '')}-a{task.fence}",
             rework.get("branch") or task.item.get("branch") if rework else None, False,
             # An item's own target that the remote doesn't have yet is created from the project's base branch.
-            create_from=project_base if base != project_base else None)
+            **({"create_from": project_base} if base != project_base else {}))
         repo_ready = True
         if workspace.base_created:
             task.note("branch", f"created branch `{base}` from `{project_base}`: it did not exist")
