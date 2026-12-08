@@ -622,15 +622,22 @@
   }
 
   // ---------------------------------------------------------------- board
+  /** The branch an item is worked against when that is not its project's base branch (a `base:<branch>` label), else "". */
+  const targetOf = (i, p) => (i.target_branch && i.target_branch !== p?.base_branch ? i.target_branch : "");
+  /** What the chip naming an item's target branch says when pointed at. */
+  const targetTip = (i, branch) => `${i.kind === "prd" ? "Its sub-tasks’ pull requests go" : "Its pull request goes"} into ${esc(branch)}`;
+
   function cardHtml(i, fresh) {
     const working = i.status === "CLAIMED" || i.status === "RUNNING";
     const chips = [];
     const text = (label) => `<span class="f-chip-text">${label}</span>`;   // the part of a chip that is cut short, with an ellipsis, in a narrow column
+    const target = targetOf(i, project());
     if (working) {
       chips.push(`<span class="f-chip live"><span class="dot running"></span>${text(esc(PHASE_LABEL[i.phase] || "Starting sandbox"))}</span>`);
       if (i.attempts > 1) chips.push(`<span class="f-chip warn">${text(`attempt ${i.attempts}`)}</span>`);
     }
     if (i.status === "READY") {
+      if (i.target_error) chips.push(`<span class="f-chip warn" title="${esc(i.target_error)}">${text("bad target label")}</span>`);
       if (i.blocked_by.length) chips.push(`<span class="f-chip warn" title="${WAITS_TIP}">${IC.lock}${text(`waiting on ${i.blocked_by.map(ref).map(esc).join(", ")}`)}</span>`);
       else if (i.rework_count && !i.conflicted) chips.push(`<span class="f-chip">${text(`rework ${i.rework_count}`)}</span>`);
       else if (i.attempts) chips.push(`<span class="f-chip warn">${text("retrying")}</span>`);
@@ -643,6 +650,7 @@
     if (i.status === "PLANNED") chips.push(`<span class="f-chip">${text(plural(i.plan_issues.length, "sub-task"))}</span>`);
     if (i.status === "CANCELLED") chips.push(`<span class="f-chip">${text("cancelled")}</span>`);
     if (i.status === "DONE") chips.push(`<span class="f-chip ok">${ICONS.check}${text(i.kind === "prd" ? "sub-tasks finished" : "merged")}</span>`);
+    if (target) chips.push(`<span class="f-chip target" title="${targetTip(i, target)}">${text(`→ ${esc(target)}`)}</span>`);
     let pipe = "";
     if (working) {
       const steps = i.kind === "prd" ? PRD_STEPS : TASK_STEPS;
@@ -846,6 +854,7 @@
     if (i.status === "FAILED") return '<span class="f-chip bad">failed</span>';
     if (i.status === "PLANNED") return `<span class="f-chip">${plural(i.plan_issues.length, "sub-task")}</span>`;
     if (i.status === "CLAIMED" || i.status === "RUNNING") return `<span class="f-chip live"><span class="dot running"></span>${esc(PHASE_LABEL[i.phase] || "Starting sandbox")}</span>`;
+    if (i.status === "READY" && i.target_error) return `<span class="f-chip warn" title="${esc(i.target_error)}">bad target label</span>`;
     if (i.status === "READY" && i.blocked_by.length) return `<span class="f-chip warn" title="${WAITS_TIP}">${IC.lock}waiting on ${i.blocked_by.map(ref).map(esc).join(", ")}</span>`;
     if (i.awaiting_approval) return `<span class="f-chip todo" title="Read the diff, then open the pull request">${IC.eye}review the diff</span>`;
     if (i.conflicted) return `<span class="f-chip warn" title="Its pull request no longer merges cleanly">${i.status === "READY" ? "resolving conflict" : "merge conflict"}</span>`;
@@ -1699,6 +1708,8 @@
     if (working) facts.push(["Phase", esc(PHASE_LABEL[i.phase] || "Starting sandbox")]);
     if (i.attempts) facts.push(["Attempt", `${i.attempts}${working && i.claimed_at ? ` · started ${timeAgo(i.claimed_at)} ago`.replace("now ago", "just now") : ""}`]);
     if (i.branch) facts.push(["Branch", `<span class="branch">${esc(i.branch)}</span>`]);
+    const target = targetOf(i, project(pid));
+    if (target) facts.push(["Target branch", `<span class="branch wraps" title="${targetTip(i, target)}">${esc(target)}</span>`]);
     if (i.rework_count) facts.push(["Reworked", `${plural(i.rework_count, "time")}${i.rework_exhausted ? " (limit reached)" : ""}`]);
     const tokens = tokenCount(i.tokens);
     const cost = costOf(i.tokens, project(pid));
@@ -1763,11 +1774,14 @@
         <div class="dr-tabs" role="tablist">${dtab("details", "Details")}${dtab("chat", "Chat")}<span class="spacer"></span>${quiet.join("")}</div>
         ${F.drawerTab === "chat" ? liveBarHtml(i) : ""}
       </div>`;
+    // Why a bad `base:` label keeps the item in the queue. It shares a line of the template below, so a panel without one is the HTML it always was.
+    const badTarget = i.status === "READY" && i.target_error
+      ? `<div class="dr-note warn"><b>Bad target label.</b> ${esc(i.target_error)} An agent will not start on this until the label is fixed.</div>\n        ` : "";
     const html = `
       <div class="dr-body">
         ${i.status !== "CANCELLED" ? stepperHtml(i) : ""}
         ${i.status === "FAILED" && i.error ? `<div class="dr-note bad">${esc(i.error)}</div>` : ""}
-        ${i.status === "READY" && i.blocked_by.length ? `<div class="dr-note warn">Waiting on ${i.blocked_by.map(ref).map(esc).join(", ")} to be finished before an agent starts: ${WAITS_UNTIL}.</div>` : ""}
+        ${badTarget}${i.status === "READY" && i.blocked_by.length ? `<div class="dr-note warn">Waiting on ${i.blocked_by.map(ref).map(esc).join(", ")} to be finished before an agent starts: ${WAITS_UNTIL}.</div>` : ""}
         ${i.status === "READY" && i.rework?.feedback ? `<div class="dr-note"><b>Queued for rework</b> (${esc(i.rework.source || "")}):<br>${esc(i.rework.feedback).slice(0, 600)}</div>` : ""}
         ${i.awaiting_approval ? `<div class="dr-note todo"><b>Ready for your review.</b> The agent finished and its checks passed. The changes are on the <span class="branch">${esc(i.branch || "")}</span> branch; no pull request exists yet. View the diff, then open the pull request or request changes.</div>` : ""}
         ${i.conflicted ? `<div class="dr-note warn">${conflictNote(i, project(pid))}</div>` : ""}
@@ -1832,8 +1846,10 @@
 
   function conflictNote(i, p) {
     const pr = i.pr_number ? `Pull request #${i.pr_number}` : "This pull request";
-    if (i.status === "READY") return `<b>Merge conflict.</b> ${pr} no longer merges cleanly. It is queued for an agent to merge the base branch in and re-run the checks.`;
-    if (i.status === "CLAIMED" || i.status === "RUNNING") return `<b>Merge conflict.</b> An agent is merging the base branch into this branch and resolving the conflicts.`;
+    const into = i.target_branch || p?.base_branch;   // the branch the pull request goes into: the item's own target, else the project's base
+    const base = into ? `<span class="branch wraps">${esc(into)}</span>` : "the base branch";
+    if (i.status === "READY") return `<b>Merge conflict.</b> ${pr} no longer merges cleanly. It is queued for an agent to merge ${base} in and re-run the checks.`;
+    if (i.status === "CLAIMED" || i.status === "RUNNING") return `<b>Merge conflict.</b> An agent is merging ${base} into this branch and resolving the conflicts.`;
     const why = i.rework_exhausted ? "The factory has reworked it as many times as the project allows."
       : p && !p.resolve_conflicts ? "Automatic conflict resolution is off for this project."
       : "An agent already tried and it still conflicts.";
@@ -2386,7 +2402,7 @@
     else if (i.status === "IN_REVIEW" && d.pr_number && d.state === "open") {
       const opt = (v, label) => `<option value="${v}" ${R.method === v ? "selected" : ""}>${label}</option>`;
       primary = `<select id="f-review-method" aria-label="How to merge">${opt("squash", "Squash and merge")}${opt("merge", "Merge commit")}${opt("rebase", "Rebase and merge")}</select>
-        <button class="btn btn-primary" data-rv="merge" ${d.mergeable === false ? 'disabled title="It conflicts with the base branch"' : ""}>Merge pull request</button>`;
+        <button class="btn btn-primary" data-rv="merge" ${d.mergeable === false ? `disabled title="It conflicts with ${d.base ? esc(d.base) : "the base branch"}"` : ""}>Merge pull request</button>`;
     }
     // Merging is a two-step: the footer turns into a question, then shows the merge under way.
     if (R.confirmMerge && primary) {

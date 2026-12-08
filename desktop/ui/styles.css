@@ -1035,6 +1035,7 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 .f-chip.warn { background: var(--amber-soft); color: var(--amber); }
 .f-chip.bad { background: var(--red-soft); color: var(--red); }
 .f-chip.ok { background: var(--green-soft); color: var(--green); }
+.f-chip.target { font-family: var(--mono); font-weight: 600; }   /* the branch a `base:` label points the item at, set like the panel's branch names */
 .live-state { display: flex; align-items: baseline; gap: 8px; margin-bottom: 8px; font-size: 12.5px; line-height: 1.45; }
 .live-state .dot { flex: none; position: relative; top: -1px; }
 .live-state em { font-style: normal; color: var(--text-faint); }
@@ -1230,6 +1231,8 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 .dr-note { padding: 10px 12px; border-radius: 12px; background: var(--bg-subtle); font-size: 12.5px; line-height: 1.5; }
 .dr-note.bad { background: var(--red-soft); color: var(--red); white-space: pre-wrap; overflow-wrap: anywhere; }
 .dr-note.warn { background: var(--amber-soft); }
+/* A branch a person named (a `base:` label), which can be far longer than the panel is wide: kept whole on a line where it fits, wrapped where it cannot. */
+.branch.wraps { display: inline-block; max-width: 100%; overflow: visible; white-space: normal; overflow-wrap: anywhere; }
 .dr-facts { display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 6px 12px; margin: 0; font-size: 12.5px; }
 .dr-facts dt { color: var(--muted); }
 .dr-facts dd { margin: 0; overflow-wrap: anywhere; }
