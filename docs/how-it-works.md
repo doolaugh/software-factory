@@ -1479,8 +1479,8 @@ Things in it that aren't obvious:
   **New chat** and for reopening a past conversation, and `assistant_forget_project`), with the
   parent's lock held, after which `assistant_side_open` no longer attaches one to that `Chat`.
   A side chat is not archived and is not part of the History. In the app (`assistant.js`) the
-  **Side chat** button is in the composer, and the side chat is shown in place of the
-  conversation and the composer, as the History view is, with a composer of its own; the main
+  side chat is shown in place of the conversation and the composer, as the History view is, with
+  a composer of its own; the main
   chat keeps being polled and drawn underneath, the header says what it is doing, and **Back to
   main chat** closes the side chat and shows the main conversation where it was.
   A side chat can be opened about a passage: `assistant_side_open(project, item, selection)` takes
@@ -1493,9 +1493,11 @@ Things in it that aren't obvious:
   not look for it in the parent. In the app, `assistant.js` reads the page's selection as it
   changes (`selectionchange`) and keeps the text in `A.pick` when it begins and ends inside
   `#as-convo` and is more than whitespace. While there is one, the `#as-pick` button is placed by
-  the selection, and it and the composer's button open the side chat with it; the quote is shown
-  in `#as-side-quote`. The passage is kept from the moment it is highlighted because two things
-  take a selection away: a repaint of the conversation (`renderConvo` notes where the selection is
+  the selection, and pressing it opens the side chat with it (`openSide`); the quote is shown
+  in `#as-side-quote`. That button is the only thing in the app that opens a side chat: the
+  composer has none, and with no passage `openSide` opens nothing and calls nothing, so the app
+  always passes a `selection`. The passage is kept from the moment it is highlighted because two
+  things take a selection away: a repaint of the conversation (`renderConvo` notes where the selection is
   in the conversation's text and selects the same place again afterwards, or holds the passage if
   the text there has changed) and, in some webviews, the press of a button.
 - **The Assistant's past conversations** have a store of their own, `desktop/chat_history.py`.

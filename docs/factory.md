@@ -846,10 +846,14 @@ this Mac for good: there is no undo, and nothing they can be brought back
 from. The conversation you are in is never one of them, and renaming, deleting
 and clearing all work while the assistant is answering.
 
-**Side chat**, in the message box beside the screenshot button, opens a second
-chat from the conversation you are in, for a follow-up you don't want to put
-into it: "what does that word mean?" while the assistant is in the middle of a
-long answer, or a question about something it said earlier. The side chat is
+A **side chat** is a second chat opened from the conversation you are in, for
+a follow-up you don't want to put into it: "what does that word mean?" while
+the assistant is in the middle of a long answer, or a question about something
+it said earlier. You open one by highlighting text in the conversation (part
+of an answer, of your own message, or of a step's output once its row is
+open): a small **Side chat** button appears by the selection, and pressing it
+opens the side chat with that text quoted under its header. That button is
+the only way to open one; there is none in the message box. The side chat is
 given the conversation as it stands when you ask (what you and the assistant
 said, the steps it took and, if it is still answering, the answer so far), so
 "this" and "that" mean what they mean there. It has a transcript of its own:
@@ -870,11 +874,7 @@ chat. A conversation has one side chat at a time, the project's chat and each
 item's chat have their own, and a conversation in which nothing has been said
 yet has nothing to open one on.
 
-A side chat can also be about one passage. Highlight text in the
-conversation (part of an answer, of your own message, or of a step's output
-once its row is open) and a small **Side chat** button appears by the
-selection; press it, or the **Side chat** button in the message box, and the
-side chat opens with that text quoted under its header. "This" and "it" then
+A side chat is always about the passage you highlighted. "This" and "it"
 mean the quoted text first, and the assistant still has the whole
 conversation to place it in. A long passage is shown a few lines tall and
 scrolls; one over 8,000 characters is cut there and ends with a line that
@@ -882,9 +882,9 @@ says so, and that is what the assistant is given too. The passage is taken as
 you highlight it, so it is not lost if the conversation is redrawn while an
 answer is arriving. The quote stays for as long as that side chat is open,
 and goes with it: back in the main chat nothing is highlighted, and the next
-side chat has no quote unless you highlight something again. With nothing
-highlighted, or only spaces, **Side chat** opens about the whole conversation
-as before. Text selected in the message box, in a side chat or in the History
+side chat is opened by highlighting something again. With nothing
+highlighted, or only spaces, there is no button and nothing in the chat opens
+a side chat. Text selected in the message box, in a side chat or in the History
 view offers nothing.
 
 **Turn into issues**, at the top of the chat, reads the conversation and drafts
