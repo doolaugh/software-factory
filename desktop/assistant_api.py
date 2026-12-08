@@ -460,6 +460,11 @@ def _shell() -> str:
     return "/bin/sh"
 
 
+def _chat_file(project_id: str, item_id: str = "") -> Path:
+    """Where the current conversation of the project's chat is kept, or with `item_id` that work item's."""
+    return CHATS / project_id / "items" / f"{item_id}.json" if item_id else CHATS / f"{project_id}.json"
+
+
 class Chat:
     """One project's conversation: the Bedrock message list, the events the UI
     shows, and anything the assistant left running.
@@ -477,7 +482,7 @@ class Chat:
         self.project_id, self.item_id = project_id, item_id
         self.parent = parent      # a side chat: the conversation it was opened from
         self.side: Chat | None = None      # the side chat that is open on this conversation, if one is
-        self.path = CHATS / project_id / "items" / f"{item_id}.json" if item_id else CHATS / f"{project_id}.json"
+        self.path = _chat_file(project_id, item_id)
         self.images = self.path.with_suffix(".images")     # attached screenshots, one file each
         try:
             saved = {} if parent is not None else json.loads(self.path.read_text())
@@ -941,11 +946,14 @@ class AssistantApi:
         return SIDE_CONTEXT.format(state=state, transcript=transcript)
 
     # ---- history -----------------------------------------------------------
-    # The archived conversations of a chat, for the History view. Listing, searching, renaming, deleting
-    # and clearing make no Chat and take neither Chat.lock nor _assistant_lock: they read and write the
-    # history's files (desktop/chat_history.py) and nothing of the current conversation, so they do not
-    # wait for a chat that is answering. assistant_history_open is the one that changes the current
-    # conversation, and assistant_forget_project, last, deletes all of a removed project's conversations.
+    # The conversations of a chat, for the History view: the archived ones, and first of all the current one,
+    # marked as such. Listing, searching, renaming, deleting and clearing make no Chat and take neither
+    # Chat.lock nor _assistant_lock, so they do not wait for a chat that is answering. They read and write
+    # the history's files (desktop/chat_history.py); of the current conversation the first two only read a
+    # summary (_assistant_current), and the other three act on archived conversations alone: the current
+    # one's id is not in the history, so it is refused like any that is not. assistant_history_open is the
+    # one that changes the current conversation, and assistant_forget_project, last, deletes all of a removed
+    # project's conversations.
 
     @staticmethod
     def _assistant_conversation_id(conversation_id: str) -> str:
@@ -954,22 +962,72 @@ class AssistantApi:
             raise ValueError("Unknown conversation.")
         return conversation_id
 
+    def _assistant_current(self, project_id: str, item_id: str = "", query: str | None = None) -> dict | None:
+        """The chat's current conversation as the History view lists it: the summary an archived one has, of
+        the conversation as it is now, plus "current": True. None while the person has said nothing in it:
+        such a one is not kept either (_assistant_archive). With `query` it also has the `excerpt` a search
+        gives, and is None when the query does not find it.
+
+        Nothing is waited for: no lock is taken and no Chat is made. The Chat in memory is looked at as it
+        is, with what an answer in progress has added so far (it only ever adds to `events`); when the chat
+        has not been used since the app started, its file is read instead. A side chat is neither of these,
+        so it is never listed."""
+        key = f"{project_id}#{item_id}" if item_id else project_id
+        chat = AssistantApi._assistant_chats.get(key)
+        if chat is not None:
+            if chat.archived:       # put away a moment ago: it is in the history, or it was empty
+                return None
+            record, written = {"id": chat.id, "title": chat.title, "created_at": chat.created_at,
+                               "active_at": chat.active_at, "events": list(chat.events)}, time.time()
+        else:
+            path = _chat_file(project_id, item_id)
+            try:
+                record, written = json.loads(path.read_text()), path.stat().st_mtime
+            except (OSError, ValueError):
+                return None
+            # A file from before conversations had an id is given one by the Chat made from it, not here.
+            if not isinstance(record, dict) or not isinstance(record.get("id"), str) \
+                    or not chat_history.CONVERSATION_ID.fullmatch(record["id"]):
+                return None
+        events = record.get("events")
+        if not isinstance(events, list) or not any(isinstance(e, dict) and e.get("type") == "user" for e in events):
+            return None
+        current = {**chat_history.summary_of(record["id"], record, item_id, written), "current": True}
+        if query is None:
+            return current
+        excerpt = chat_history.excerpt_of(record, query)
+        return None if excerpt is None else {**current, "excerpt": excerpt}
+
+    @staticmethod
+    def _assistant_listed(current: dict | None, archived: list[dict]) -> list[dict]:
+        """The rows of the History view: the current conversation first, whenever it was last active, then
+        the archived ones. One that is already among those (it was put away while they were read) is listed
+        once, as the history has it."""
+        if current is None or any(summary["id"] == current["id"] for summary in archived):
+            return archived
+        return [current, *archived]
+
     def assistant_history(self, project_id: str, item_id: str = "") -> dict:
-        """The archived conversations of the project's chat, or with `item_id` of that item's, newest first by
-        last activity: [{"id", "title", "created_at", "active_at", "messages": how many, "item_id"}, ...]."""
+        """The conversations of the project's chat, or with `item_id` of that item's:
+        [{"id", "title", "created_at", "active_at", "messages": how many, "item_id"}, ...]. The first is the
+        current conversation, with "current": True, once the person has said something in it; after it come
+        the archived ones, newest first by last activity."""
         project_id, item_id = self._assistant_ids(project_id, item_id)
-        return {"conversations": self._assistant_history().list(project_id, item_id)}
+        current = self._assistant_current(project_id, item_id)      # before the history: "New chat" moves it there
+        return {"conversations": self._assistant_listed(current, self._assistant_history().list(project_id, item_id))}
 
     def assistant_history_search(self, project_id: str, query: str, item_id: str = "") -> dict:
         """Those of that list that have every word of `query` in their title or in what was said, each with an
         `excerpt` of where. An empty query is the whole list, each with the excerpt "". From the project's chat a
         query also finds the archived conversations of the project's work items, each with the `item_id` it
         belongs to ("" for the project's own): such a one is opened in that item's chat, never in the project's.
-        From an item's chat only that item's are searched."""
+        From an item's chat only that item's are searched. The chat's own current conversation is matched the
+        same way and stays first, with "current": True; the current conversation of a work item's chat is not
+        looked at from the project's."""
         project_id, item_id = self._assistant_ids(project_id, item_id)
-        if not item_id and isinstance(query, str) and query.split():
-            return {"conversations": self._assistant_history().search(project_id, query, "", items=True)}
-        return {"conversations": self._assistant_history().search(project_id, query, item_id)}
+        current = self._assistant_current(project_id, item_id, query if isinstance(query, str) else "")
+        items = not item_id and isinstance(query, str) and bool(query.split())
+        return {"conversations": self._assistant_listed(current, self._assistant_history().search(project_id, query, item_id, items=items))}
 
     def assistant_history_rename(self, project_id: str, conversation_id: str, title: str, item_id: str = "") -> dict:
         """Give an archived conversation another title, and return its summary. Its `active_at` stays, so it keeps

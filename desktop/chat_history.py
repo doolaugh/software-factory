@@ -142,6 +142,34 @@ def _found(record: dict, words: list[str]) -> str | None:
     return _excerpt(hit, words) if hit is not None else _excerpt(first or "")
 
 
+def summary_of(conversation_id: str, record: dict, item_id: str, written: float) -> dict:
+    """What a list shows of a conversation's record (History.list). `written` is when the record was
+    written, for one that does not say when it was started or last active. It is the rule for an
+    archived conversation and for a chat's current one (AssistantApi._assistant_current) alike."""
+    title, events = record.get("title"), record.get("events")
+    return {
+        "id": conversation_id,
+        "title": title.strip() if isinstance(title, str) and title.strip() else UNTITLED,
+        "created_at": _number(record.get("created_at"), written),
+        "active_at": _number(record.get("active_at"), written),
+        "messages": sum(1 for e in events if isinstance(e, dict) and e.get("type") in SPOKEN) if isinstance(events, list) else 0,
+        "item_id": item_id,
+    }
+
+
+def _words(query) -> list[str]:
+    """The words a search looks for: those of `query`, casefolded, each once."""
+    return list(dict.fromkeys(query.casefold().split())) if isinstance(query, str) else []
+
+
+def excerpt_of(record: dict, query) -> str | None:
+    """The `excerpt` History.search gives a conversation's record for `query`: "" for a query without a
+    word, which finds everything, and None when the record does not have every word. For a record
+    that is not in a store: a chat's current conversation."""
+    words = _words(query)
+    return _found(record, words) if words else ""
+
+
 class LocalHistory:
     """`History` on local files under `root`, the chat's state directory."""
 
@@ -195,17 +223,7 @@ class LocalHistory:
         is let go of here, so a listing holds one conversation at a time. search() has read the file
         already and passes its `record`."""
         record = cls._record(path) if record is None else record
-        if record is None:
-            return None
-        title, events = record.get("title"), record.get("events")
-        return {
-            "id": path.stem,
-            "title": title.strip() if isinstance(title, str) and title.strip() else UNTITLED,
-            "created_at": _number(record.get("created_at"), mtime),
-            "active_at": _number(record.get("active_at"), mtime),
-            "messages": sum(1 for e in events if isinstance(e, dict) and e.get("type") in SPOKEN) if isinstance(events, list) else 0,
-            "item_id": item_id,
-        }
+        return None if record is None else summary_of(path.stem, record, item_id, mtime)
 
     def list(self, project_id: str, item_id: str = "") -> list[dict]:
         folder, item_id = self._folder(project_id, item_id)
@@ -238,7 +256,7 @@ class LocalHistory:
         message when they are all in the title; an empty query finds everything, with no excerpt.
         `items` with an `item_id` is that item alone."""
         folder, item_id = self._folder(project_id, item_id)
-        words = list(dict.fromkeys(query.casefold().split())) if isinstance(query, str) else []
+        words = _words(query)
         chats = [(folder, item_id)]
         if items and not item_id:
             chats += [self._folder(project_id, item) for _, item in self.scopes(project_id) if item]
