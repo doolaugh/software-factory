@@ -1865,6 +1865,19 @@ seconds while a button's action is still running. `FactoryApi` has two locks for
   stack and the backlogs and resets the store in one step under the state lock. From then on every
   thread makes its next request to the table with a new handle, a call that was already running
   included. The switch does not wait for a running action.
+- **The connection check gives up early.** The stack lookup in `_factory()` and every table handle of
+  the app's process are made with `AWS_LIMITS` (`desktop/factory_api.py`): 3 seconds to connect, 5 to
+  read, two attempts. boto's own limits are 60 seconds each and more attempts, minutes before
+  `factory_overview` could say `connected: False`. With these it is 7 seconds at most when nothing can
+  be connected to, and 11 when a connection is made and nothing answers. The table handle gets the
+  limits through `store.CLIENT_CONFIG`, which `_factory()` sets and only the desktop app does: the
+  Lambdas, the sandbox and the CLI build theirs as before. The other clients of the app (S3, the
+  tick's Lambda, AgentCore, Bedrock, setup) keep their own settings.
+- **The board's timer waits for its own refresh.** A tick of the 5-second poll (`poll` in
+  `desktop/ui/factory.js`) is skipped while the refresh the previous tick started has not settled, so
+  calls that wait for AWS do not pile up, one more thread each tick. A refresh still out after 30
+  seconds (`POLL_STUCK_MS`) is no longer waited for. Only the timer holds back: Try again on the
+  "factory isn't reachable" screen and the refresh after an action run at once.
 - The order is always action lock, then state lock. Nothing takes the action lock while holding the
   state lock.
 - **The chat's history takes no lock of the chat.** `AssistantApi` has locks of its own:
