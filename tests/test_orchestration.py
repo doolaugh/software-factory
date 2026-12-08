@@ -563,6 +563,42 @@ def test_plan_validation_and_issue_creation(project, tracker):
     assert [p["item"]["item_id"] for p in sandboxes.started] == [final["db"]]
 
 
+@pytest.mark.parametrize("auto", [False, True])
+def test_sub_tasks_are_filed_with_the_labels_the_planner_is_given_beside_the_one_that_hands_them_over(project, tracker, auto):
+    store.update_project("demo", auto_approve_plans=auto)
+    project = store.get_project("demo")
+    hand_over = "factory" if auto else board.PROPOSED
+    plan = [
+        {"key": "api", "title": "Add endpoint", "description": "d", "acceptance_criteria": ["returns 200"], "depends_on": ["db"]},
+        {"key": "db", "title": "Add table", "description": "d", "acceptance_criteria": ["migration runs"]},
+    ]
+    tracker.add(50, "PRD", labels=["factory", "prd", "base:try-x"])
+    calls, create = [], tracker.create_issue
+
+    def create_issue(title, body, labels, parent_id=None):
+        calls.append((title, list(labels)))
+        return create(title, body, labels, parent_id=parent_id)
+
+    tracker.create_issue = create_issue
+    created = {}
+    assert planner.create_issues(project, "50", plan[1:], tracker, created, lambda done: None, labels=["base:try-x"]) == []
+    db = created["db"]
+    # A retry files what is left with the label, and leaves the issue an earlier attempt filed as it is.
+    tracker.issues[db].labels.remove("base:try-x")
+    assert planner.create_issues(project, "50", plan, tracker, created, lambda done: None, labels=["base:try-x"]) == []
+    api = created["api"]
+    # The one with no dependency is created with both labels; the one with a dependency with the ordinary label, the other after its link.
+    assert calls == [("Add table", [hand_over, "base:try-x"]), ("Add endpoint", ["base:try-x"])]
+    assert tracker.log == [("create", db), ("create", api), ("link", api, db), ("label", api, hand_over)]
+    assert tracker.issues[db].labels == [hand_over] and tracker.issues[api].labels == ["base:try-x", hand_over]
+
+    # Without the argument a sub-task carries the hand-over label and nothing else, as it always did.
+    plain = {}
+    assert planner.create_issues(project, "50", plan, tracker, plain, lambda done: None) == []
+    assert [tracker.issues[plain[key]].labels for key in ("db", "api")] == [[hand_over], [hand_over]]
+    assert calls[2:] == [("Add table", [hand_over]), ("Add endpoint", [])]
+
+
 PLAN = [
     {"key": "api", "title": "Add endpoint", "description": "d", "acceptance_criteria": ["returns 200"], "depends_on": ["db"]},
     {"key": "db", "title": "Add table", "description": "d", "acceptance_criteria": ["migration runs"]},

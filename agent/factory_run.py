@@ -46,7 +46,7 @@ import urllib.request
 import boto3
 from strands.types.exceptions import MaxTokensReachedException
 
-from factory import board, config, filing, metrics, planner, secrets, store, sync, trackers
+from factory import board, config, filing, metrics, planner, secrets, store, sync, target, trackers
 from factory.config import project_setting
 from factory.trackers.github import GitHub, repo_from_url
 
@@ -1145,7 +1145,10 @@ async def _plan(run: Run) -> None:
     def checkpoint(done: dict) -> None:
         run.save(plan_issues=dict(done), **({"plan_unlinked": dict(unlinked)} if unlinked else {}))
 
-    planner.create_issues(project, run.item_id, tasks, tracker, created, checkpoint, on_held=not_handed_over)
+    # The sub-tasks carry the PRD's own `base:<branch>` label, so their work lands on the branch the PRD's does.
+    branch, _ = target.read(item.get("labels") or [])
+    planner.create_issues(project, run.item_id, tasks, tracker, created, checkpoint, on_held=not_handed_over,
+                          labels=[target.label(branch)] if branch else ())
     run.note("planned", f"created {len(created)} sub-tasks: {', '.join(tracker.ref(i) for i in created.values())}"
              + (f"; {len(held)} not handed over ({', '.join(tracker.ref(i) for i in held)})" if held else ""))
     run.save(status=store.PLANNED, release=True, phase="planned", tokens=run.tokens,

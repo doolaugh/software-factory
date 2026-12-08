@@ -105,11 +105,14 @@ def task_body(task: dict, prd_ref: str) -> str:
     return "\n".join(parts)
 
 
-def create_issues(project: dict, prd_id: str, tasks: list[dict], tracker, created: dict, checkpoint, on_held=None) -> list:
+def create_issues(project: dict, prd_id: str, tasks: list[dict], tracker, created: dict, checkpoint, on_held=None,
+                  labels=()) -> list:
     """File an issue per task, linked in the tracker to the issues it waits for and only then
     labelled. `created` maps task key -> issue id for tasks already filed by an earlier attempt;
     `checkpoint(created)` is called after each new issue, once it has been linked and labelled, so
     a crash here never duplicates issues on retry and a retry never skips one left half-linked.
+    `labels` are ordinary labels every issue filed here is created with, such as the PRD's own
+    `base:<branch>` label; an issue an earlier attempt filed is left as it is.
 
     Returns the sub-tasks that were filed and not handed over, as `filing.Filed`: `issue.id` is
     the sub-task, `failed` maps each blocking id it could not be linked to onto the reason, and
@@ -123,8 +126,8 @@ def create_issues(project: dict, prd_id: str, tasks: list[dict], tracker, create
         if task["key"] in created:
             continue
         deps = [created[d] for d in task.get("depends_on") or []]
-        filed = filing.file_issue(tracker, task["title"].strip(), task_body(task, tracker.ref(prd_id)), [], hand_over=hand_over,
-                                  deps=deps, parent_id=prd_id)
+        filed = filing.file_issue(tracker, task["title"].strip(), task_body(task, tracker.ref(prd_id)), list(labels),
+                                  hand_over=hand_over, deps=deps, parent_id=prd_id)
         created[task["key"]] = filed.issue.id
         if not filed.handed_over:
             held.append(filed)

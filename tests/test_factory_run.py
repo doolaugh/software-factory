@@ -280,6 +280,44 @@ def test_a_prd_is_planned_into_dependent_sub_issues(sandbox):
     assert "Not handed over" not in sandbox.tracker.comments[-1][1]
 
 
+@pytest.mark.parametrize("auto", [False, True])
+def test_the_sub_tasks_of_a_prd_with_a_target_label_are_filed_with_the_same_label(sandbox, auto):
+    store.update_project("demo", auto_approve_plans=auto)
+    hand_over = "factory" if auto else board.PROPOSED
+    labels = ["factory", "prd", "base:try-x"]
+    sandbox.tracker.add(9, "PRD: subtraction support", "Users need subtract() and docs.", labels=labels)
+
+    def submit():
+        factory_tools.submitted_plan = SUBTRACTION[:2]
+        return "Two tasks."
+
+    # The label on the issue decides, not a branch stored on the item: the sub-tasks get the label the PRD has.
+    item = sandbox.start([submit], item_id="9", kind="prd", labels=labels, target_branch="another")
+    assert item["status"] == store.PLANNED
+    impl, docs = (sandbox.tracker.issues[item["plan_issues"][key]] for key in ("impl", "docs"))
+    assert sorted(impl.labels) == sorted(docs.labels) == sorted(["base:try-x", hand_over])
+    # The target label is on the one that waits from the moment it exists; the label that hands it over still follows its link.
+    assert [entry for entry in sandbox.tracker.log if entry[1] == docs.id] == [
+        ("create", docs.id), ("link", docs.id, impl.id), ("label", docs.id, hand_over)]
+
+    if not auto:        # approving the plan adds the trigger label to what is already there
+        result = sync.release_plan(store.get_project("demo"), item)
+        assert result["released"] == [impl.id, docs.id] and not result["failed"]
+        assert all("base:try-x" in issue.labels and "factory" in issue.labels for issue in (impl, docs))
+
+
+def test_the_sub_tasks_of_a_prd_without_a_target_label_get_no_label_of_their_own(sandbox):
+    sandbox.tracker.add(9, "PRD: subtraction support", "Users need subtract() and docs.", labels=["factory", "prd"])
+
+    def submit():
+        factory_tools.submitted_plan = SUBTRACTION[:2]
+        return "Two tasks."
+
+    # Neither a stored branch nor labels that name no one branch put a label on the sub-tasks.
+    item = sandbox.start([submit], item_id="9", kind="prd", labels=["factory", "prd", "base:a", "base:b"], target_branch="another")
+    assert [sandbox.tracker.issues[item["plan_issues"][key]].labels for key in ("impl", "docs")] == [[board.PROPOSED], [board.PROPOSED]]
+
+
 SUBTRACTION = [
     {"key": "impl", "title": "Add subtract()", "description": "In calc.py.", "acceptance_criteria": ["subtract(5, 3) == 2"]},
     {"key": "docs", "title": "Document subtract()", "description": "README.", "acceptance_criteria": ["README mentions it"],
