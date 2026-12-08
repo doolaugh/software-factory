@@ -353,6 +353,124 @@ def test_an_item_without_a_target_branch_uses_the_projects_base_branch(sandbox, 
                             "lock": {"owner": "s", "fence": 1}}).target == "develop"
 
 
+# ---- a target branch the remote doesn't have yet is created from the project's base branch (issue 241) ----
+
+def _git_calls(monkeypatch):
+    """Every git command `workspace` runs from here on, as a list that fills while the run goes."""
+    ran, real = [], workspace._run
+    monkeypatch.setattr(workspace, "_run", lambda cmd, *args, **kwargs: ran.append(cmd) or real(cmd, *args, **kwargs))
+    for name in ("base_branch", "base_created"):          # the run sets them: put back for the tests that follow
+        monkeypatch.setattr(workspace, name, getattr(workspace, name))
+    return ran
+
+
+def _created(item_id="1"):
+    return [e["message"] for e in store.list_events("demo", item_id) if "created branch" in e["message"]]
+
+
+def test_a_target_branch_the_remote_lacks_is_created_from_the_base_branch_and_the_history_says_so(sandbox, monkeypatch):
+    ran, kept, seen = _git_calls(monkeypatch), {}, {}
+    monkeypatch.setattr(factory_run.Run, "upload_artifacts", lambda self: kept.update(self.artifacts))
+    main = _git(sandbox.remote, "rev-parse", "main")
+
+    def fix():
+        # The checkout is what a clone of try-x would be: on a branch forked from origin/try-x, which can be fetched.
+        seen["refs"] = _git(sandbox.work, "for-each-ref", "--format=%(refname:short)", "refs/heads", "refs/remotes").split()
+        seen["fetch"] = _git(sandbox.work, "config", "--get-all", "remote.origin.fetch").split()
+        seen["fork"] = _git(sandbox.work, "merge-base", "origin/try-x", "HEAD")
+        _git(sandbox.work, "fetch", "-q", "origin")
+        seen["base"] = workspace.branch_diff()["base"]
+        sandbox.write(RIGHT)
+
+    item = sandbox.start([fix, lambda: "Fixed add() to return the sum."], target_branch="try-x")
+    assert item["status"] == store.IN_REVIEW and item["pr_number"] == 7
+    branch = item["branch"]
+    assert seen == {"refs": [branch, "try-x", "origin", "origin/try-x"], "fetch": ["+refs/heads/try-x:refs/remotes/origin/try-x"],
+                    "fork": main, "base": "try-x"}
+    assert sandbox.branches() == [branch, "main", "try-x"]
+    assert sandbox.opened[0]["base"] == "try-x" and sandbox.opened[0]["head"] == branch
+
+    # The new branch is where main was when the run started, main is where it was, and the agent's commit is on its own branch.
+    assert _git(sandbox.remote, "rev-parse", "try-x") == _git(sandbox.remote, "rev-parse", "main") == main
+    assert _git(sandbox.remote, "log", "--format=%s", f"try-x..{branch}") == "fix add\n"
+    assert "+    return a + b" in kept["diff.patch"]
+
+    assert _created() == ["created branch `try-x` from `main`: it did not exist"]
+    assert workspace.base_created is True
+    assert [cmd[1:4] for cmd in ran if cmd[1] in ("ls-remote", "clone")] == [
+        ["ls-remote", "--exit-code", "--heads"], ["clone", "--branch", "main"]]
+
+
+def test_a_target_branch_the_remote_has_is_cloned_as_before_and_nothing_is_pushed_to_it(sandbox, tmp_path, monkeypatch):
+    _try_x(sandbox, tmp_path, monkeypatch)
+    ran, tip = _git_calls(monkeypatch), _git(sandbox.remote, "rev-parse", "try-x")
+    item = sandbox.start([lambda: sandbox.write(RIGHT), lambda: "Fixed add()."], target_branch="try-x")
+
+    assert item["status"] == store.IN_REVIEW and sandbox.opened[0]["base"] == "try-x"
+    assert _git(sandbox.remote, "rev-parse", "try-x") == tip and _created() == [] and workspace.base_created is False
+    assert ["git", "clone", "--branch", "try-x", "--single-branch", str(sandbox.remote), str(sandbox.work)] in ran
+    # Asked once whether it exists; the one push is the working branch's.
+    assert len([cmd for cmd in ran if cmd[:2] == ["git", "ls-remote"]]) == 1
+    assert [cmd[-1] for cmd in ran if cmd[:2] == ["git", "push"]] == [f"HEAD:refs/heads/{item['branch']}"]
+
+
+def test_a_run_without_a_target_branch_never_asks_the_remote_whether_its_branch_exists(sandbox, monkeypatch):
+    ran = _git_calls(monkeypatch)
+    item = sandbox.start([lambda: sandbox.write(RIGHT), lambda: "Fixed add()."])
+    assert item["status"] == store.IN_REVIEW and sandbox.opened[0]["base"] == "main"
+    assert ran and not any("ls-remote" in cmd for cmd in ran) and _created() == [] and workspace.base_created is False
+    assert [cmd[-1] for cmd in ran if cmd[:2] == ["git", "push"]] == [f"HEAD:refs/heads/{item['branch']}"]
+
+    # A target that names the project's own base branch is no other branch: nothing to look up either.
+    del ran[:]
+    monkeypatch.setattr(workspace, "WORKSPACE_ROOT", sandbox.work.parent / "direct")
+    workspace.ensure_repo(str(sandbox.remote), "main", "a task", create_from="main")
+    assert ran and not any("ls-remote" in cmd for cmd in ran) and workspace.base_created is False
+
+
+def test_a_target_branch_that_another_sandbox_creates_first_is_started_from_as_the_remote_has_it(sandbox, tmp_path, monkeypatch):
+    ran, real, seen = _git_calls(monkeypatch), workspace._run, {}
+
+    def race(cmd, *args, **kwargs):
+        # Between this sandbox's look and its push, another one creates try-x, and its branch has moved on already.
+        if cmd[:2] == ["git", "push"] and cmd[-1] == "HEAD:refs/heads/try-x" and "theirs" not in seen:
+            _try_x(sandbox, tmp_path, monkeypatch)
+            seen["theirs"] = _git(sandbox.remote, "rev-parse", "try-x")
+        return real(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(workspace, "_run", race)
+    main = _git(sandbox.remote, "rev-parse", "main")
+
+    def fix():
+        seen["extra"] = (sandbox.work / "extra.py").exists()
+        seen["fork"] = _git(sandbox.work, "merge-base", "origin/try-x", "HEAD")
+        sandbox.write(RIGHT)
+
+    item = sandbox.start([fix, lambda: "Fixed add()."], target_branch="try-x")
+    assert item["status"] == store.IN_REVIEW and sandbox.opened[0]["base"] == "try-x"
+    assert seen["theirs"] != main and seen == {"theirs": seen["theirs"], "extra": True, "fork": seen["theirs"]}
+    # Their branch is untouched, and the history doesn't claim a branch this run did not create.
+    assert _git(sandbox.remote, "rev-parse", "try-x") == seen["theirs"] and _git(sandbox.remote, "rev-parse", "main") == main
+    assert _git(sandbox.remote, "log", "--format=%s", f"try-x..{item['branch']}") == "fix add\n"
+    assert _created() == [] and workspace.base_created is False
+    assert len([cmd for cmd in ran if cmd[:2] == ["git", "push"] and cmd[-1] == "HEAD:refs/heads/try-x"]) == 1
+
+
+def test_a_target_branch_that_cannot_be_created_fails_the_clone_and_leaves_no_checkout(sandbox, monkeypatch):
+    _git_calls(monkeypatch)
+    real = workspace._run
+
+    def refuse(cmd, *args, **kwargs):
+        if cmd[:2] == ["git", "push"]:
+            return subprocess.CompletedProcess(cmd, 1, "", "remote: Permission to acme/demo.git denied")
+        return real(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(workspace, "_run", refuse)
+    with pytest.raises(RuntimeError, match="couldn't create branch try-x from main: remote: Permission to acme/demo.git denied"):
+        workspace.ensure_repo(str(sandbox.remote), "try-x", "a task", create_from="main")
+    assert not (sandbox.work / ".git").exists() and sandbox.branches() == ["main"] and workspace.base_created is False
+
+
 def test_nothing_is_pushed_when_the_checks_never_pass(sandbox):
     store.update_project("demo", max_fix_iterations=2)
     item = sandbox.start([lambda: sandbox.write(WRONG)] + [lambda: "I think it's fine"] * 5)

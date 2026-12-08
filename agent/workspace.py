@@ -28,6 +28,8 @@ MAX_DIFF_CHARS = 200_000
 
 # Set once per session by ensure_repo(); the branch the working branch forked from.
 base_branch = "main"
+# Whether that ensure_repo() call had to create base_branch on the remote, because it did not exist there.
+base_created = False
 
 
 def _run(cmd: list[str], cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess:
@@ -62,8 +64,35 @@ def configure_git_identity() -> None:
     _run(["git", "config", "--global", "init.defaultBranch", "main"], check=False)
 
 
+def _clone_creating(authed_url: str, base: str, create_from: str) -> bool:
+    """Clone a repo whose remote has no `base` branch yet: clone `create_from`, push its tip to the remote as
+    `base`, and leave the checkout as a clone of `base` would be (on a local `base` that tracks `origin/base`,
+    the only branch the remote fetches). True when this call created the branch. False when another sandbox
+    created it in the meantime: the checkout then starts from the remote's tip, not from `create_from`'s."""
+    _run(["git", "clone", "--branch", create_from, "--single-branch", authed_url, str(WORKSPACE_ROOT)])
+    # The empty lease says "only if the remote has no such branch": a branch that appeared since the look is never
+    # moved, not even fast-forwarded. --porcelain, to tell a new branch ("*") from one already at this commit ("=").
+    pushed = _run(["git", "push", "--porcelain", f"--force-with-lease=refs/heads/{base}:", authed_url,
+                   f"HEAD:refs/heads/{base}"], cwd=WORKSPACE_ROOT, check=False)
+    _run(["git", "remote", "set-branches", "origin", base], cwd=WORKSPACE_ROOT)
+    if _run(["git", "fetch", "origin", base], cwd=WORKSPACE_ROOT, check=False).returncode != 0:
+        # Not there after all: the push was refused for another reason (no permission, a protected name).
+        # No half-made checkout is left behind for a later call to take for a finished one.
+        shutil.rmtree(WORKSPACE_ROOT, ignore_errors=True)
+        token = get_github_token()
+        message = (pushed.stderr or pushed.stdout).strip()
+        raise RuntimeError(f"couldn't create branch {base} from {create_from}: "
+                           + (message.replace(token, "***") if token else message))
+    _run(["git", "checkout", "-q", "-b", base, f"origin/{base}"], cwd=WORKSPACE_ROOT)
+    _run(["git", "branch", "-q", "-D", create_from], cwd=WORKSPACE_ROOT, check=False)
+    _run(["git", "update-ref", "-d", f"refs/remotes/origin/{create_from}"], cwd=WORKSPACE_ROOT, check=False)
+    _run(["git", "remote", "set-head", "origin", base], cwd=WORKSPACE_ROOT, check=False)
+    return pushed.returncode == 0 and any(line.startswith("*") for line in pushed.stdout.splitlines())
+
+
 def ensure_repo(repo_url: str, base: str, task: str, branch: str | None = None,
-                resume_branch: str | None = None, keep_credentials: bool = True) -> Path:
+                resume_branch: str | None = None, keep_credentials: bool = True, *,
+                create_from: str | None = None) -> Path:
     """Clone repo_url into WORKSPACE_ROOT and create a working branch.
 
     Safe to call more than once per session: if the workspace already has a
@@ -74,16 +103,26 @@ def ensure_repo(repo_url: str, base: str, task: str, branch: str | None = None,
     earlier attempt's pushed branch to continue from, for rework), and
     keep_credentials=False, which leaves the token out of the checkout's
     remote so only the harness - via push() - can publish.
+
+    With `create_from` (a branch other than `base`), a `base` the remote does
+    not have is created there from `create_from`'s tip instead of failing the
+    clone; `base_created` says whether that happened.
     """
-    global base_branch
-    base_branch = base
+    global base_branch, base_created
+    base_branch, base_created = base, False
     WORKSPACE_ROOT.mkdir(parents=True, exist_ok=True)
     if (WORKSPACE_ROOT / ".git").exists():
         return WORKSPACE_ROOT
 
     configure_git_identity()
     authed_url = _with_token(repo_url, get_github_token())
-    _run(["git", "clone", "--branch", base, "--single-branch", authed_url, str(WORKSPACE_ROOT)])
+    # Exit code 2 is "no such branch". Anything else (the branch is there, or the remote can't be reached) goes
+    # to the clone, which fails as it always did.
+    if create_from and create_from != base and _run(
+            ["git", "ls-remote", "--exit-code", "--heads", authed_url, f"refs/heads/{base}"], check=False).returncode == 2:
+        base_created = _clone_creating(authed_url, base, create_from)
+    else:
+        _run(["git", "clone", "--branch", base, "--single-branch", authed_url, str(WORKSPACE_ROOT)])
 
     resumed = False
     if resume_branch:

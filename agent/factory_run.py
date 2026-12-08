@@ -1217,12 +1217,17 @@ async def run(payload: dict) -> None:
             await asyncio.to_thread(task.fetch_earlier)
         os.environ["REPO_URL"] = task.project["repo_url"]
         rework = task.item.get("rework") or {}
+        project_base = task.setting("base_branch")
         await asyncio.to_thread(
             workspace.ensure_repo, task.project["repo_url"], base, task.item.get("title") or "",
             # Unique per attempt, so a retry never collides with a branch an earlier attempt pushed.
             f"factory/{_slug(task.item_id, 20)}-{_slug(task.item.get('title') or '')}-a{task.fence}",
-            rework.get("branch") or task.item.get("branch") if rework else None, False)
+            rework.get("branch") or task.item.get("branch") if rework else None, False,
+            # An item's own target that the remote doesn't have yet is created from the project's base branch.
+            create_from=project_base if base != project_base else None)
         repo_ready = True
+        if workspace.base_created:
+            task.note("branch", f"created branch `{base}` from `{project_base}`: it did not exist")
         related = await asyncio.to_thread(workspace.clone_related, task.project.get("related_repos"), workspace.current_branch())
         task.linked = [r for r in related if r["ok"] and r.get("writable")]
         task.related = await asyncio.to_thread(workspace.related_overview, related)
