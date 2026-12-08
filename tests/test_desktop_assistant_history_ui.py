@@ -162,7 +162,9 @@ SEEN = """() => {
   return {
     view: shown("#as-history-view"), convo: shown("#as-convo"), form: shown("#as-form"), input: shown("#as-input"),
     expanded: button.getAttribute("aria-expanded"),
-    heading: text(view, "h3"), back: text(view, "#as-history-back"),
+    heading: text(view, "h3"),
+    // The way back: an arrow with no words on it, so what it is called and what, if anything, it reads.
+    back: view.querySelector("#as-history-back")?.getAttribute("aria-label") ?? null, backText: text(view, "#as-history-back"),
     rows: [...view.querySelectorAll("[data-history-open]")].map((row) => ({
       id: row.dataset.historyOpen, tag: row.tagName, focusable: row.tabIndex >= 0 && !row.disabled,
       off: row.disabled && row.getAttribute("aria-disabled") === "true",
@@ -218,7 +220,10 @@ def test_the_button_lists_the_past_conversations_in_the_order_returned(browser, 
     seen = open_history(page, rows=3)
     # In place of the conversation and the composer, under a header with the title and the way back.
     assert seen["view"] and not seen["convo"] and not seen["form"] and seen["expanded"] == "true"
-    assert seen["heading"] == "History" and seen["back"] == "Back to chat"
+    # The way back is an arrow: it is named for where it leads and has no words on it, and nothing else there says it.
+    assert seen["heading"] == "History" and seen["back"] == "Back to chat" and seen["backText"] == ""
+    assert page.get_by_role("button", name="Back to chat", exact=True).count() == 1
+    assert "Back to chat" not in page.inner_text("#as-history-view")
     assert page.evaluate("window.asked") == [["demo", ""]]
     # One row each, as returned: the title, when it was last active, how many messages.
     assert [row["id"] for row in seen["rows"]] == [c["id"] for c in PAST]
@@ -765,10 +770,10 @@ def test_clear_history_says_how_many_and_clears_this_chats_on_ok(browser, item, 
     page = open_chat(browser, item=item)
     page.evaluate("(past) => { window.past = () => past; }", past)
     seen = open_history(page, rows=len(past))
-    # In the view's header, between the title and the way back.
+    # In the view's header, after the arrow that leads back and the title.
     head = page.evaluate("() => [...document.querySelector('.as-history-head').children].map((el) => [el.tagName, el.id, el.className, el.textContent.trim()])")
-    assert head == [["H3", "", "", "History"], ["BUTTON", "as-history-clear", "btn btn-ghost btn-sm", "Clear history"],
-                    ["BUTTON", "as-history-back", "btn btn-secondary btn-sm", "Back to chat"]]
+    assert head == [["BUTTON", "as-history-back", "btn btn-icon as-history-back", ""], ["H3", "", "", "History"],
+                    ["BUTTON", "as-history-clear", "btn btn-ghost btn-sm", "Clear history"]]
     assert not page.is_disabled(CLEAR)
 
     # Cancel changes nothing.
@@ -1872,5 +1877,84 @@ def test_in_the_app_an_items_result_opens_that_items_panel_on_its_chat_tab(brows
     page.wait_for_selector("#f-drawer #dr-main #as-input")
     seen = page.evaluate(APP_SEEN)
     assert (seen["tab"], seen["panel"], seen["heading"], seen["panelTab"], seen["picked"], seen["chats"]) == ("board", True, "Item 1", "chat", ["1"], 1)
+    assert errors == []
+    page.close()
+
+
+# ---- the way back is the arrow that a column's "See all" list has
+
+# An arrow as it is drawn, and where it is: `under` is what the header it is in has below it.
+ARROW = """([arrow, under]) => {
+  const el = document.querySelector(arrow), c = getComputedStyle(el), b = el.getBoundingClientRect();
+  const icon = el.querySelector("svg"), i = icon.getBoundingClientRect();
+  const title = el.nextElementSibling, t = title.getBoundingClientRect(), below = document.querySelector(under).getBoundingClientRect();
+  return {
+    name: [el.title, el.getAttribute("aria-label")],
+    look: { tag: el.tagName, text: el.textContent, icon: icon.outerHTML, iconSize: [i.width, i.height], width: b.width, height: b.height,
+            radius: c.borderRadius, margin: [c.marginLeft, c.marginRight], padding: c.padding, color: c.color, background: c.backgroundColor,
+            border: ["Top", "Right", "Bottom", "Left"].map((side) => c[`border${side}Color`]), shadow: c.boxShadow, cursor: c.cursor },
+    // First in its header with the title after it, level with the title, and its arrow on the left edge of what is below.
+    place: { first: el === el.parentElement.firstElementChild, title: title.tagName, gap: t.left - b.right,
+             level: (b.top + b.bottom) / 2 - (t.top + t.bottom) / 2, edge: i.left - below.left, above: b.bottom <= below.top },
+  };
+}"""
+NOTHING = "rgba(0, 0, 0, 0)"
+
+
+def arrow_seen(page, arrow, under):
+    """The arrow as it is with the pointer elsewhere, and then with the pointer on it."""
+    page.mouse.move(2, 2)
+    rest = page.evaluate(ARROW, [arrow, under])
+    page.hover(arrow)
+    return rest, page.evaluate(ARROW, [arrow, under])
+
+
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+def test_in_the_app_the_way_back_is_the_arrow_of_a_columns_see_all_list(browser, scheme):
+    page = browser.new_page(viewport={"width": 1500, "height": 700}, color_scheme=scheme)
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.add_init_script(APP_BRIDGE)
+    page.goto((UI / "index.html").as_uri())
+    page.add_style_tag(content="* { animation: none !important; transition: none !important; }")
+    page.wait_for_selector('.board .f-card[data-item="1"]')
+
+    # A column's "See all" list: the arrow before its title, as it has been, and it still leads back to the board.
+    page.click(".c-queued > .col-more")
+    page.wait_for_selector(".f-all-rows .f-all-row")
+    board, board_hovered = arrow_seen(page, ".f-all-back", ".f-all-rows")
+    assert board["name"] == ["Back to board"] * 2
+    assert (board["look"]["tag"], board["look"]["text"], board["look"]["iconSize"]) == ("BUTTON", "", [16, 16]), board
+    assert (board["look"]["width"], board["look"]["height"], board["look"]["radius"]) == (28, 28, "8px"), board
+    assert board["look"]["margin"] == ["-6px", "-4px"] and board["look"]["cursor"] == "pointer", board
+    assert board["look"]["background"] == NOTHING and board["look"]["border"] == [NOTHING] * 4 and board["look"]["shadow"] == "none", board
+    assert board_hovered["look"]["background"] != NOTHING and board_hovered["look"]["color"] != board["look"]["color"], board_hovered
+    assert board["place"]["first"] and board["place"]["title"] == "H3" and board["place"]["above"], board
+    assert board["place"]["gap"] == 8 and abs(board["place"]["level"]) <= 0.5 and abs(board["place"]["edge"]) <= 0.5, board
+    page.click(".f-all-back")
+    page.wait_for_selector('.board .f-card[data-item="1"]')
+    assert page.locator(".f-all-head").count() == 0
+
+    # The chat's History view: the same arrow in the same place, drawn the same with the pointer on it and off it.
+    page.click('#f-tabs > [role="tab"][data-ftab="assistant"]')
+    page.wait_for_selector("#f-body #as-convo .msg-user")
+    page.fill("#as-input", "a half-written question")
+    page.click("#as-history")
+    page.wait_for_function("document.querySelector('#as-history-view').getClientRects().length > 0")
+    chat, chat_hovered = arrow_seen(page, "#as-history-back", "#as-history-search")
+    assert chat["name"] == ["Back to chat"] * 2
+    assert chat["look"] == board["look"] and chat_hovered["look"] == board_hovered["look"], (chat, board)
+    assert chat["place"] == {**board["place"], "level": chat["place"]["level"], "edge": chat["place"]["edge"]}, (chat, board)
+    assert abs(chat["place"]["level"]) <= 0.5 and abs(chat["place"]["edge"]) <= 0.5, chat
+    # It is the only way back that the view has: no button there has words about it.
+    assert page.locator("#as-history-view button", has_text="Back").count() == 0
+
+    # A click on it leaves the view for the conversation, with what was typed still in the box and the caret in it.
+    page.click("#as-history-back")
+    page.wait_for_function("document.querySelector('#as-history-view').hidden")
+    assert page.is_visible("#f-body #as-convo") and page.is_visible("#as-form")
+    assert page.text_content("#f-body #as-convo .msg-user") == "the project's own conversation"
+    assert page.input_value("#as-input") == "a half-written question" and page.evaluate("document.activeElement.id") == "as-input"
+    assert page.get_attribute("#as-history", "aria-expanded") == "false"
     assert errors == []
     page.close()
