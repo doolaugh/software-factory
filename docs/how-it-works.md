@@ -260,10 +260,10 @@ In order:
    tracker refuses is made again on the next tick and never holds up the items behind it. Items of
    a paused project are not looked at, so their labels stay as they were.
 
-   **Dependencies across branches** (`_deps_done`). An item targets one branch, `target.of(project,
-   item)`: its `target_branch`, or the project's `base_branch`. A `DONE` blocker is finished for
-   it only when the blocker's work is where the item will start from. `store.merged_elsewhere`
-   is the rule, and it makes no call:
+   **Dependencies across branches** (`_deps_done`). An item targets one branch,
+   `target.of(project, item)`: its `target_branch`, or the project's `base_branch`. A `DONE`
+   blocker is finished for it only when the blocker's work is where the item will start from.
+   `store.merged_elsewhere` is the rule, and it makes no call:
    - the blocker was not merged (its issue was closed by hand, or it is a finished PRD): finished,
      whatever the branches;
    - the blocker targets the same branch as the item: finished. A started item's target does not
@@ -314,11 +314,11 @@ Two details:
   brought in line even when the issue's dependency links can't be read.
 - **A started item keeps its target.** `_retarget` writes nothing once `_started(item)` is true:
   an agent holds the item (`CLAIMED` or `RUNNING`), or it has a `branch`, a `pr_number` or a
-  `pending_pr`. A label changed after that does not move work that already has a branch and a
-  pull request with a base. Before that the item follows its labels on every sync, a `FAILED`
-  one with nothing pushed included. The write is a `store.update_unlocked` on `READY`, `FAILED`
-  or `CANCELLED`, so it can't touch an item an agent took in the meantime, and nothing is
-  written when nothing changed.
+  `pending_pr`. A label changed after that does not move the work: an agent has cloned the old
+  target, or a branch and a pull request already have it as their base. Before that the item
+  follows its labels on every sync, a `FAILED` one with nothing pushed included. The write is a
+  `store.update_unlocked` on `READY`, `FAILED` or `CANCELLED`, so it can't touch an item an agent
+  took in the meantime, and nothing is written when nothing changed.
 - An item whose issue was closed becomes `DONE`. One whose issue lost the label becomes `CANCELLED`.
   A cancelled item whose label came back is queued again, unless the label is only still there
   because the factory's own removal hasn't gone through (`unlabelling`, section 3).
@@ -455,8 +455,7 @@ Notes on each:
   `run()` passes it to `workspace.ensure_repo` as `base`, and from there on it is
   `workspace.base_branch`: what the working branch forks from, what the agent is told to diff
   against, what the run's own diff is taken against, and the base of the pull request
-  (section 11). A rework and
-  a planning run get it the same way.
+  (section 11). A rework and a planning run get it the same way.
 - **A target branch the remote doesn't have is created.** When the target is not the project's
   base branch, `run()` also passes `create_from`, the project's `base_branch`. `ensure_repo` then
   asks the remote first (`git ls-remote --exit-code --heads`; exit code 2 is "no such branch")
@@ -518,9 +517,8 @@ Notes on each:
   (section 10 has the guard). Nothing is saved either when a setup command failed, when the
   setup is not covered, or when the dependencies were restored from the cache (outcome `hit`):
   what the project records is then what this run unpacked. Every other outcome saves, including
-  `error`,
-  so a record whose archive has expired from the bucket or fails its checksum is replaced by
-  the run that had to install. The `setup` history entry's `deps_cache.saving` says whether a
+  `error`, so a record whose archive has expired from the bucket or fails its checksum is replaced
+  by the run that had to install. The `setup` history entry's `deps_cache.saving` says whether a
   save was started. A failure anywhere on this path is printed
   (`[factory] dependency cache not saved: ...`) and changes nothing about the run.
 - **The context pack** is lexical (BM25 over identifiers, boosted by paths and symbols the issue
@@ -1323,13 +1321,12 @@ An issue with the PRD label is planned, not coded.
      item's `labels` with `target.read` and, when they name a branch, passes
      `[target.label(branch)]` to `create_issues` as `labels`: ordinary labels every sub-task is
      created with, so it is on the issue from the start and never added after the label that
-     hands the sub-task over. The sync
-     then stores each sub-task's own `target_branch` from it (section 6), and their pull requests
-     go into the branch the PRD names. Nothing is copied from item to item: a sub-task's target
-     is what its own issue's labels say, and a person can change it there until work on it
-     starts. A PRD without the label passes none. A sub-task an earlier attempt already filed is
-     left as it is. The planning run itself clones the PRD's target (section 8), so the plan is
-     written against the code the sub-tasks will start from.
+     hands the sub-task over. The sync then stores each sub-task's own `target_branch` from it
+     (section 6), and their pull requests go into the branch the PRD names. Nothing is copied
+     from item to item: a sub-task's target is what its own issue's labels say, and a person can
+     change it there until work on it starts. A PRD without the label passes none. A sub-task an
+     earlier attempt already filed is left as it is. The planning run itself clones the PRD's
+     target (section 8), so the plan is written against the code the sub-tasks will start from.
    - **The description** (`planner.task_body`) is the task's text, its acceptance criteria and
      likely files, and ends with `Part of #N` and the size. The links are what hold a sub-task
      until the ones before it merge; the PRD is also its parent in the tracker (`parent_id`).
@@ -1502,13 +1499,13 @@ Things in it that aren't obvious:
   `cloudagent factory items` lists the same blockers as waited on, through the same
   `store.unfinished_deps`.
 - **Filing an issue for a branch.** The new-issue form's "Target branch" field (`#f-issue-target`
-  in `index.html`) starts empty every time the form opens. `submitIssue` sends what was typed as
-  the last argument of `factory_create_issue`, `target_branch`, and sends no such argument for an
-  empty field. `factory_create_issue` refuses a name `target.valid` does not accept before
-  anything is filed, and otherwise adds `target.label(branch)` to the labels the issue is created
-  with, so the label is on the issue before the trigger label whatever the order of linking. It
-  adds the label even when the branch is the project's base branch; the sync stores no target
-  for that (section 6).
+  in `desktop/ui/index.html`) starts empty every time the form opens. `submitIssue` sends what was
+  typed as the last argument of `factory_create_issue`, `target_branch`, and sends no such
+  argument for an empty field. `factory_create_issue` refuses a name `target.valid` does not
+  accept before anything is filed, and otherwise adds `target.label(branch)` to the labels the
+  issue is created with, so the label is on the issue before the trigger label whatever the order
+  of linking. It adds the label even when the branch is the project's base branch; the sync stores
+  no target for that (section 6).
 - **The Assistant** (`assistant_api.py`) is a Bedrock model with tools that run on your Mac: read
   the board, check the repo out, read and search code, run commands (each waits for approval), load
   a local page in a headless browser (`browser.py`), read a project's stored settings with secrets
