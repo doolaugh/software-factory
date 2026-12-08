@@ -868,6 +868,23 @@ chat. A conversation has one side chat at a time, the project's chat and each
 item's chat have their own, and a conversation in which nothing has been said
 yet has nothing to open one on.
 
+A side chat can also be about one passage. Highlight text in the
+conversation (part of an answer, of your own message, or of a step's output
+once its row is open) and a small **Side chat** button appears by the
+selection; press it, or the **Side chat** button in the message box, and the
+side chat opens with that text quoted under its header. "This" and "it" then
+mean the quoted text first, and the assistant still has the whole
+conversation to place it in. A long passage is shown a few lines tall and
+scrolls; one over 8,000 characters is cut there and ends with a line that
+says so, and that is what the assistant is given too. The passage is taken as
+you highlight it, so it is not lost if the conversation is redrawn while an
+answer is arriving. The quote stays for as long as that side chat is open,
+and goes with it: back in the main chat nothing is highlighted, and the next
+side chat has no quote unless you highlight something again. With nothing
+highlighted, or only spaces, **Side chat** opens about the whole conversation
+as before. Text selected in the message box, in a side chat or in the History
+view offers nothing.
+
 **Turn into issues**, at the top of the chat, reads the conversation and drafts
 the issues it adds up to: one per change that can ship as its own pull request,
 leaving out ideas you rejected and work already on the board. Nothing is filed

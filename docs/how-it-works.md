@@ -1483,6 +1483,21 @@ Things in it that aren't obvious:
   conversation and the composer, as the History view is, with a composer of its own; the main
   chat keeps being polled and drawn underneath, the header says what it is doing, and **Back to
   main chat** closes the side chat and shows the main conversation where it was.
+  A side chat can be opened about a passage: `assistant_side_open(project, item, selection)` takes
+  the text the person highlighted in the conversation as an optional third argument and keeps it on
+  the side `Chat` as `quote`, trimmed, cut to `MAX_SIDE_QUOTE_CHARS` with `SIDE_QUOTE_CUT` after it,
+  and returned as `quote`. It is not a message or an event of either conversation. With a quote,
+  the instructions end with one more block after the transcript, `SIDE_QUOTE`, which holds the
+  passage between `<highlighted_passage>` tags, and `SIDE_SYSTEM` says that the question is then
+  about that passage; without one nothing is added. The text is taken as given: the backend does
+  not look for it in the parent. In the app, `assistant.js` reads the page's selection as it
+  changes (`selectionchange`) and keeps the text in `A.pick` when it begins and ends inside
+  `#as-convo` and is more than whitespace. While there is one, the `#as-pick` button is placed by
+  the selection, and it and the composer's button open the side chat with it; the quote is shown
+  in `#as-side-quote`. The passage is kept from the moment it is highlighted because two things
+  take a selection away: a repaint of the conversation (`renderConvo` notes where the selection is
+  in the conversation's text and selects the same place again afterwards, or holds the passage if
+  the text there has changed) and, in some webviews, the press of a button.
 - **The Assistant's past conversations** have a store of their own, `desktop/chat_history.py`.
   The chat keeps one current conversation per project and one per work item, and **New chat**
   saves it here (`_assistant_archive`, above; `_assistant_history()` is the store, a
