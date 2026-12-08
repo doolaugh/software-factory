@@ -2500,6 +2500,9 @@
     $("#f-issue-deps").hidden = !p.can_depend;
     $("#f-issue-deps-input").value = "";
     renderDeps();
+    // The target branch always starts empty: the issue is worked against the project's base branch unless one is typed.
+    $("#f-issue-target").value = "";
+    $("#f-issue-target").placeholder = `${p.base_branch || "main"} (the project's base branch)`;
     const where = `${TRACKER_LABEL[p.tracker_type] || p.tracker_type} for ${p.id} (${repoShort(p.repo_url)})`;
     $("#f-issue-title").textContent = draft?.model_id ? "Check the draft" : "New issue";
     setTimeout(() => $("#f-issue-name").focus(), 0);
@@ -2642,7 +2645,10 @@
       const queue = $("#f-issue-queue").checked;
       const p = project();
       const deps = p?.can_depend ? F.issueDeps.map((d) => d.id) : [];
-      const made = await call("factory_create_issue", F.project, $("#f-issue-name").value, $("#f-issue-body").value, F.issueKind === "prd", queue, deps);
+      // A target branch is sent only when one is typed: without it the call is the six arguments it always was.
+      const branch = $("#f-issue-target").value.trim();
+      const made = await call("factory_create_issue", F.project, $("#f-issue-name").value, $("#f-issue-body").value, F.issueKind === "prd", queue, deps,
+        ...(branch ? [branch] : []));
       closeModals();
       if (F.issueFromDescribe) { F.describe[F.project] = ""; const box = $("#f-describe-input"); if (box) { box.value = ""; window.CA.autosize(box); } }
       // An issue missing one of its links is filed but not handed over: say which link, and why. So is one
