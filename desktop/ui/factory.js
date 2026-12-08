@@ -8,6 +8,10 @@
   const { $, $$, esc, api, call, toast, errMsg, copyText, timeAgo, repoShort, ICONS, world, confirmDialog, openModal, closeModals } = window.CA;
 
   const POLL_MS = 5000;
+  // "Try again" on the screen that says the factory isn't reachable: how long it shows that it is checking
+  // at the least (a retry that fails at once is still seen to have happened), and how long it waits at the most.
+  const RETRY_MIN_MS = 500;
+  const RETRY_TIMEOUT_MS = 15000;
 
   const F = {
     active: false,
@@ -158,6 +162,7 @@
   // Where action buttons are drawn, and what paints each again. A project form is never painted again for its
   // button, only the button is: renderColumns() leaves the Configuration tab alone, and redrawSubmit() does the rest.
   const ACTION_VIEWS = [
+    ["#f-offline", () => renderOffline()],
     ["#f-tabs", () => renderHeader()],
     ["#f-body", () => renderColumns()],
     ["#f-drawer", () => (F.backlogItem ? renderBacklogDrawer() : renderDrawer())],
@@ -416,10 +421,36 @@
     $("#f-offline").hidden = !offline;
     $("#f-onboard").hidden = !empty;
     $("#f-main").hidden = offline || empty;
-    if (offline) { $("#f-offline-msg").textContent = o?.error || "Checking…"; return; }
+    if (offline) return void renderOffline();
     if (empty) return;
     renderHeader();
     if (!F.project) renderOverview();
+  }
+
+  /** The screen that says the factory isn't reachable: why, and its "Try again". Both are read from F each
+   *  time, so the periodic refresh painting the screen again while a retry is under way leaves it checking. */
+  function renderOffline() {
+    $("#f-offline-msg").textContent = F.busy.has("reload") ? "Checking…" : F.overview?.error || "Checking…";
+    paint($("#f-offline-retry"), actionBtn("reload", { cls: "btn btn-secondary", attrs: 'data-f="reload"', html: "Try again", busy: "Checking…" }), "offline");
+  }
+
+  /** "Try again": ask the factory once more, and say so on the button from the click until the answer is in,
+   *  for RETRY_MIN_MS at the least. An answer that hasn't come after RETRY_TIMEOUT_MS is no longer waited
+   *  for: the button can be pressed again and the screen says why. loadOverview() still applies that answer
+   *  if it comes. */
+  function retryConnection() {
+    return act("reload", async () => {
+      const shown = new Promise((resolve) => setTimeout(resolve, RETRY_MIN_MS));
+      let timer;
+      const gaveUp = new Promise((resolve) => { timer = setTimeout(resolve, RETRY_TIMEOUT_MS, true); });
+      const late = await Promise.race([refresh().catch(() => false), gaveUp]);
+      clearTimeout(timer);
+      if (late === true && !F.overview?.connected) {
+        F.overview = { projects: [], working: [], ...F.overview, connected: false,
+                       error: `The factory still couldn’t be reached after ${RETRY_TIMEOUT_MS / 1000} seconds. Check your internet connection, then try again.` };
+      }
+      await shown;
+    });
   }
 
   /** This month's spend for the header: tokens, dollars when prices are set, and the cap. */
@@ -2646,7 +2677,7 @@
   async function shellAction(action, el) {
     const p = project();
     const o = F.overview;
-    if (action === "reload") { $("#f-offline-msg").textContent = "Checking…"; return void refresh(); }
+    if (action === "reload") return void retryConnection();
     if (action === "connect") return void openConnect();
     if (action === "setup") return void window.Setup?.open();
     if (action === "new-issue") return void openIssue();
