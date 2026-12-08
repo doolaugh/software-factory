@@ -9,7 +9,7 @@ expected status and carries no live lock.
 import json
 import time
 
-from . import board, convert, http, metrics, secrets, store, trackers
+from . import board, convert, http, metrics, secrets, store, target, trackers
 from .config import project_setting
 from .trackers.github import GitHub, repo_from_url
 
@@ -252,7 +252,7 @@ def open_pending_pr(project: dict, item: dict, who: str) -> dict:
     opened = open_linked(project, pending.get("linked"))
     pr = code_host(project).open_pull_request(
         pending["title"], pending["body"] + linked_note(opened), item["branch"],
-        pending.get("base") or project_setting(project, "base_branch"))
+        pending.get("base") or target.of(project, item))
     if not store.update_unlocked(pid, item_id, (store.IN_REVIEW,), pr_url=pr["html_url"], pr_number=pr["number"],
                                  phase="in review", removes=("pending_pr",), **({"linked_prs": opened} if opened else {})):
         raise RuntimeError("The item changed while the pull request was being opened. Refresh and look again.")
@@ -316,7 +316,7 @@ def check_conflicts(project: dict) -> int:
         key = f"{(pr.get('head') or {}).get('sha')}:{(pr.get('base') or {}).get('sha')}"
         if item.get("conflict_key") == key:
             continue
-        base = (pr.get("base") or {}).get("ref") or project_setting(project, "base_branch")
+        base = (pr.get("base") or {}).get("ref") or target.of(project, item)
         if not store.update_unlocked(pid, item_id, (store.IN_REVIEW,), conflicted=True, conflict_key=key):
             continue
         store.add_event(pid, item_id, "conflict", f"pull request #{item['pr_number']} conflicts with {base}")
@@ -514,7 +514,7 @@ def merge_queue(project: dict) -> dict:
             continue
         # It conflicts with the base branch. Ask an agent once per (branch tip, base tip).
         key = f"{(pr.get('head') or {}).get('sha')}:{(pr.get('base') or {}).get('sha')}"
-        base = (pr.get("base") or {}).get("ref") or project_setting(project, "base_branch")
+        base = (pr.get("base") or {}).get("ref") or target.of(project, item)
         if item.get("conflict_sent") == key:
             stop(item, f"an agent couldn't resolve its conflict with {base}")
             continue
