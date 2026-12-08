@@ -176,8 +176,8 @@ def test_the_open_list_is_under_the_picker_and_neither_the_bar_nor_the_panel_cli
 # An item's compact bar: the path, any buttons after it, History, "New chat". No model picker.
 ITEM_WIDTHS = [640, 520, 468, 400, 340, 300]   # the item panel; 300px is the narrowest it gets (--drawer-min)
 HIDE_AT = 72   # with this much room or less the path says nothing worth showing
-# Stands in for a second button in the bar, such as "Turn into issues": 122px wide whatever the fonts here are.
-SECOND_BUTTON = '<button class="btn btn-secondary btn-sm" id="as-issues" style="width:122px;padding:0;justify-content:center">Turn into issues</button>'
+# Stands in for a second button in the bar, should it get one: 122px wide whatever the fonts here are.
+SECOND_BUTTON = '<button class="btn btn-secondary btn-sm" id="as-second" style="width:122px;padding:0;justify-content:center">A second button</button>'
 # `inner` is the bar inside its padding, `room` what the buttons leave for the path.
 ITEM_MEASURE = """() => {
   const history = """ + HISTORY + """;
@@ -189,7 +189,7 @@ ITEM_MEASURE = """() => {
   const ws = document.querySelector("#as-ws");
   return { height: bar.height, inner: { left: bar.left + parseFloat(style.paddingLeft), right: bar.right - parseFloat(style.paddingRight) },
            room: document.querySelector(".as-ws-slot").getBoundingClientRect().width, cut: ws.scrollWidth > ws.clientWidth,
-           path: box("#as-ws"), second: box("#as-issues"), history: history(box), reset: box("#as-reset") };
+           path: box("#as-ws"), second: box("#as-second"), history: history(box), reset: box("#as-reset") };
 }"""
 
 
@@ -203,9 +203,9 @@ def measure_item(page, width):
 def test_an_items_compact_bar_cuts_the_path_at_its_end_and_never_at_the_left(browser, scheme, second_button):
     page = open_chat(browser, item="7", scheme=scheme)
     assert page.locator("#as-model-box, #as-model, #as-model-list").count() == 0   # an item's chat has no model picker
-    # The bar has a real "Turn into issues" button. It is swapped for the stand-in, or taken out, so the bar is
-    # measured both ways with a second button whose width doesn't depend on the fonts here.
-    page.evaluate("() => document.querySelector('#as-issues')?.remove()")
+    # The bar's own buttons are History and "New chat". It is measured as it is, and with a stand-in for a
+    # second button before them, whose width doesn't depend on the fonts here.
+    assert page.locator(".as-bar #as-issues").count() == 0   # "Turn conversation into issues" is above the message box
     if second_button:
         page.evaluate("(html) => document.querySelector('#as-history').insertAdjacentHTML('beforebegin', html)", SECOND_BUTTON)
     bars = {w: measure_item(page, w) for w in ITEM_WIDTHS}

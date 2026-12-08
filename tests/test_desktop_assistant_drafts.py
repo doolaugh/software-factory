@@ -1,6 +1,6 @@
-"""The chat's "Turn into issues" dialog: what each draft waits for, shown as chips that can be removed, and what
-filing sends. The real index.html, styles.css, app.js, factory.js and assistant.js in a headless Chromium with the
-Python side stubbed. Skipped where Playwright has no browser to run."""
+"""The dialog of the chat's "Turn conversation into issues": what each draft waits for, shown as chips that can be
+removed, and what filing sends. The real index.html, styles.css, app.js, factory.js and assistant.js in a headless
+Chromium with the Python side stubbed. Skipped where Playwright has no browser to run."""
 
 import json
 from pathlib import Path
@@ -59,7 +59,7 @@ window.pywebview = { api: new Proxy(backend, { get: (target, name) => target[nam
 
 
 def open_drafts(browser, drafts=DRAFTS):
-    """The app on its one project's Assistant tab, with "Turn into issues" clicked and the drafts on screen."""
+    """The app on its one project's Assistant tab, with "Turn conversation into issues" clicked and the drafts on screen."""
     page = browser.new_page(viewport={"width": 1300, "height": 800})
     page.errors = []
     page.on("pageerror", lambda e: page.errors.append(str(e)))

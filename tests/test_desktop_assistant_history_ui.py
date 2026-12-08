@@ -202,11 +202,11 @@ def open_history(page, rows=None):
     return page.evaluate(SEEN)
 
 
-def test_the_bar_has_history_between_turn_into_issues_and_new_chat(browser):
+def test_the_bars_buttons_are_history_and_new_chat(browser):
     for item in ("", "7"):
         page = open_chat(browser, item=item)
         buttons = page.evaluate("() => [...document.querySelectorAll('.as-bar > button')].map((b) => [b.id, b.getAttribute('aria-label') || b.textContent.trim()])")
-        assert buttons == [["as-issues", "Turn into issues"], ["as-history", "History"], ["as-reset", "New chat"]], item
+        assert buttons == [["as-history", "History"], ["as-reset", "New chat"]], item
         assert page.get_by_role("button", name="History", exact=True).count() == 1
         seen = page.evaluate(SEEN)   # closed, and nothing asked for, until the button is pressed
         assert not seen["view"] and seen["convo"] and seen["form"] and seen["rows"] == [] and seen["expanded"] == "false"

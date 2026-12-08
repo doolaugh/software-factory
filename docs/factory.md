@@ -883,8 +883,8 @@ that was put away. All of a project's
 chats share one checkout, so let one finish before starting another that
 switches branches.
 
-**History**, at the top of the chat between **Turn into issues** and **New
-chat**, lists the conversations that were put away. It is the word in a wide
+**History**, at the top of the chat beside **New chat**, lists the
+conversations that were put away. It is the word in a wide
 panel and a clock icon in a narrow one and in an item's chat. The list takes
 the place of the conversation and the box you type in, and shows for each past
 conversation its title (the start of your first message), the date it was last
@@ -1000,9 +1000,9 @@ highlighted, or only spaces, there is no button and nothing in the chat opens
 a side chat. Text selected in the message box, in a side chat or in the History
 view offers nothing.
 
-**Turn into issues**, at the top of the chat, reads the conversation and drafts
-the issues it adds up to: one per change that can ship as its own pull request,
-leaving out ideas you rejected and work already on the board. Nothing is filed
+**Turn conversation into issues**, above the message box on the right, reads
+the conversation and drafts the issues it adds up to: one per change that can
+ship as its own pull request, leaving out ideas you rejected and work already on the board. Nothing is filed
 until you have checked them: untick the ones you don't want, edit the rest, and
 either hand them to the agents together or, with **Hand to agents now** off,
 only add them to the backlog. The chat notes what was filed, so the
