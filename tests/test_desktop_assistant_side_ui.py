@@ -342,6 +342,9 @@ def test_the_header_says_when_the_main_chat_waits_for_an_ok(browser):
     waiting = [*STREAMING, {"id": "e3", "type": "tool", "v": 3, "at": 1748964070, "name": "run_command", "summary": "npm test", "state": "pending",
                             "output": "", "ask": {"title": "Run this command?", "code": "npm test", "ok": "Run", "no": "Don't", "always": True}}]
     page = open_chat(browser, main=waiting, running=True)
+    # The question is at the foot of this short panel, with the person's message scrolled out above it: they
+    # scroll up to the words they highlight.
+    page.evaluate("() => { document.querySelector('#as-convo').scrollTop = 0; }")
     seen = open_side(page)
     assert seen["status"] == "The main chat is waiting for your OK. Go back to answer it." and not seen["spinner"]
     # Back in the main chat, the question is where it was, to be answered there.
