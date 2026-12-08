@@ -448,3 +448,152 @@ def test_a_side_chat_ends_with_the_conversation_it_was_opened_from(bedrock, ende
     assert api._assistant_chat("demo").side is None
     fresh = api.assistant_side_open("demo")
     assert fresh["id"] != side["id"] and fresh["parent"] == api._assistant_chat("demo").id and fresh["events"] == []
+
+
+# ---- a side chat about highlighted text ------------------------------------------------------------------------
+
+def passage(quote):
+    """The block a side chat's instructions end with when it was opened about highlighted text."""
+    return f"\n\n<highlighted_passage>\n{quote}\n</highlighted_passage>"
+
+
+@pytest.mark.parametrize("parent", ["idle", "streaming"])
+def test_a_side_chat_opened_on_highlighted_text_is_told_that_the_question_is_about_that_passage(bedrock, parent):
+    api = Api()
+    streaming = parent == "streaming"
+    if streaming:
+        bedrock.hold["main"] = threading.Event()
+    bedrock.answers["main"] = [[{"text": "Item 1 adds Tetris, in pull request 7. It is in review."}]]
+    api.assistant_send("demo", "what are the agents working on?")
+    if streaming:      # the parent has said its first word and is in the middle of its answer
+        assert bedrock.streaming["main"].wait(20)
+        wait_for(lambda: said(api.assistant_poll("demo")["events"])[-1] == ("text", "Item"), "the first word arrived")
+    else:
+        finish(api)
+    before = parent_state(api)
+    assert before[0]["running"] is streaming
+
+    # The text the person highlighted comes with the call that opens the side chat. It is kept, trimmed, on the
+    # side chat alone, which starts empty: the passage is not a message in it, and the parent has none of it.
+    side = api.assistant_side_open("demo", "", "  pull request 7. It is\nin review.\n ")
+    quote = "pull request 7. It is\nin review."
+    assert side["quote"] == quote and side["parent"] == before[0]["id"]
+    assert (side["events"], side["v"], side["running"]) == ([], 0, False)
+    held = api._assistant_chat("demo").side
+    assert held.quote == quote and held.messages == [] and parent_state(api) == before
+
+    bedrock.answers["side"] = [[{"text": "It waits for you to review it."}], [{"text": "Open the item and press Approve."}]]
+    api.assistant_side_send("demo", side["id"], "what does this mean?")
+    assert said(finish_side(api, side)) == [("user", "what does this mean?"), ("text", "It waits for you to review it.")]
+
+    # What the model was sent: the side chat's instructions, the whole main conversation as before, and after
+    # that the passage, marked as what the question is about. The question itself is the only message.
+    request, = bedrock.requests["side"]
+    fixed, _, now = request["system"]
+    assert fixed == {"text": assistant_api.SIDE_SYSTEM} and "cachePoint" in _
+    told = now["text"]
+    transcript = "Person: what are the agents working on?\n\nAssistant: " + ("Item" if streaming else "Item 1 adds Tetris, in pull request 7. It is in review.")
+    state = "the assistant there is still working on its answer" if streaming else "the assistant there is not answering now"
+    assert "Project: demo" in told and f"The main conversation so far ({state}):\n\n{transcript}\n\n" in told
+    assert told.endswith("The passage the person highlighted in the main conversation. This side chat is about it:" + passage(quote))
+    assert told.count("<highlighted_passage>") == 1 and told.index(transcript) < told.index("<highlighted_passage>")
+    assert [(m["role"], [b for b in m["content"] if "cachePoint" not in b]) for m in request["messages"]] == [
+        ("user", [{"text": "what does this mean?"}])]
+    # The instructions say what the block is: when there is a passage, "this" means it first.
+    rules = " ".join(assistant_api.SIDE_SYSTEM.split())
+    assert "between <highlighted_passage> and </highlighted_passage>" in rules
+    assert 'Their question is then about that passage: "this", "that" and "it" mean the passage first' in rules
+
+    # It stays the subject for the life of the side chat: the next question is sent with it too.
+    api.assistant_side_send("demo", side["id"], "and what do I do about it?")
+    assert said(finish_side(api, side))[-1] == ("text", "Open the item and press Approve.")
+    assert bedrock.requests["side"][-1]["system"][-1]["text"].endswith(passage(quote))
+    assert [m["role"] for m in bedrock.requests["side"][-1]["messages"]] == ["user", "assistant", "user"]
+
+    # The parent is what it was: no turn, no event, no token counted, nothing stopped, no file written or changed.
+    assert parent_state(api) == before
+    assert api.assistant_poll("demo", before[0]["v"]) == {"events": [], "v": before[0]["v"], "running": streaming, "usage": before[0]["usage"]}
+    assert len(bedrock.requests["main"]) == 1 and "highlighted_passage" not in json.dumps(bedrock.requests["main"])
+    api.assistant_side_close("demo", side["id"])
+    assert parent_state(api) == before
+
+    # Its answer goes on arriving, or is whole as it was, and nothing of the side chat was written to disk.
+    if streaming:
+        bedrock.hold["main"].set()
+    assert said(finish(api)) == [("user", "what are the agents working on?"), ("text", "Item 1 adds Tetris, in pull request 7. It is in review.")]
+    assert [m["role"] for m in api._assistant_chat("demo").messages] == ["user", "assistant"]
+    kept = b"".join(f.read_bytes() for f in assistant_api.CHATS.rglob("*") if f.is_file())
+    assert b"what does this mean" not in kept and b"highlighted_passage" not in kept and b"press Approve" not in kept
+    assert api.assistant_history("demo")["conversations"] == []
+
+    # The side chat that is opened next knows nothing of the passage.
+    again = api.assistant_side_open("demo")
+    assert again["quote"] == "" and api._assistant_chat("demo").side.quote == ""
+    bedrock.answers["side"] = [[{"text": "Tetris."}]]
+    api.assistant_side_send("demo", again["id"], "which game?")
+    finish_side(api, again)
+    assert "highlighted_passage" not in bedrock.requests["side"][-1]["system"][-1]["text"]
+
+
+@pytest.mark.parametrize("selection", [None, "", "  \n\t ", 7])
+def test_with_nothing_highlighted_a_side_chat_is_given_what_it_was_given_before(bedrock, selection):
+    api = Api()
+    bedrock.answers["main"] = [[{"text": "Item 1 adds Tetris."}]]
+    api.assistant_send("demo", "what are the agents working on?")
+    finish(api)
+
+    # No selection, one of whitespace alone, or something that is not text at all: a side chat about the conversation.
+    side = api.assistant_side_open("demo") if selection is None else api.assistant_side_open("demo", "", selection)
+    assert side["quote"] == "" and api._assistant_chat("demo").side.quote == ""
+    bedrock.answers["side"] = [[{"text": "Tetris."}]]
+    api.assistant_side_send("demo", side["id"], "which game?")
+    finish_side(api, side)
+    fixed, _, now = bedrock.requests["side"][0]["system"]
+    # Its instructions end with the main conversation, and no passage is named after it.
+    assert fixed == {"text": assistant_api.SIDE_SYSTEM}
+    assert now["text"].endswith("\n\n" + AssistantApi._assistant_side_context(api._assistant_chat("demo")))
+    assert now["text"].endswith("Person: what are the agents working on?\n\nAssistant: Item 1 adds Tetris.")
+    assert "highlighted_passage" not in now["text"] and "The passage the person highlighted" not in now["text"]
+
+
+def test_an_over_long_highlighted_passage_is_cut_and_marked_as_cut(bedrock):
+    api = Api()
+    bedrock.answers["main"] = [[{"text": "Here is the log."}]]
+    api.assistant_send("demo", "show me the log")
+    finish(api)
+    limit = assistant_api.MAX_SIDE_QUOTE_CHARS
+    assert limit >= assistant_api.MAX_SIDE_TOOL_CHARS      # room for a whole step's output, which is the longest thing to highlight
+
+    # One that is exactly as long as is taken is kept whole.
+    whole = api.assistant_side_open("demo", "", "y" * limit)
+    assert whole["quote"] == "y" * limit
+
+    side = api.assistant_side_open("demo", "", "\n" + "x" * (limit + 500) + " the end\n")
+    cut = "x" * limit + "\n[cut: the highlighted text was longer]"
+    assert side["quote"] == cut and api._assistant_chat("demo").side.quote == cut
+    bedrock.answers["side"] = [[{"text": "A long line of x."}]]
+    api.assistant_side_send("demo", side["id"], "what is this?")
+    finish_side(api, side)
+    told = bedrock.requests["side"][0]["system"][-1]["text"]
+    # The model is given the start of it and told that there was more, and the transcript is still there before it.
+    assert told.endswith(passage(cut)) and "the end" not in told and told.count("x" * limit) == 1 and "x" * (limit + 1) not in told
+    assert "Person: show me the log\n\nAssistant: Here is the log." in told
+
+
+def test_an_items_side_chat_takes_highlighted_text_as_the_projects_does(bedrock):
+    api = Api()
+    bedrock.answers["main"] = [[{"text": "It adds the game in `src/game.js`."}]]
+    api.assistant_send("demo", "what does this item change?", "7")
+    finish(api, "7")
+    before = parent_state(api, "7")
+
+    side = api.assistant_side_open("demo", "7", "src/game.js")
+    assert side["quote"] == "src/game.js" and side["parent"] == before[0]["id"]
+    bedrock.answers["side"] = [[{"text": "The file the game is in."}]]
+    api.assistant_side_send("demo", side["id"], "what is that?", "7")
+    assert said(finish_side(api, side, "7"))[-1] == ("text", "The file the game is in.")
+    told = bedrock.requests["side"][0]["system"][-1]["text"]
+    assert "Item: 7" in told and "Assistant: It adds the game in `src/game.js`." in told and told.endswith(passage("src/game.js"))
+    assert parent_state(api, "7") == before
+    # The project's own chat has no side chat from this, and so no passage.
+    assert api._assistant_chat("demo").side is None

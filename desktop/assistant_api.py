@@ -21,8 +21,9 @@ read into `Chat.messages`, so the model is not sent it. Removing a project from 
 this in place; `assistant_forget_project` deletes the project's conversations, if the person asks for that.
 
 A side chat (`assistant_side_open`) is a second conversation opened from the current one, to ask a follow-up
-about it. It is answered from that conversation and never written to it, it only reads, and it is kept in
-memory until it is closed: it has no file here and is not put into the history.
+about it, or about a passage the person highlighted in it. It is answered from that conversation and never
+written to it, it only reads, and it is kept in memory until it is closed: it has no file here and is not put
+into the history.
 """
 
 import atexit
@@ -73,6 +74,8 @@ OPEN_WHILE_WAITING = "A command is waiting for your approval. Answer it first, t
 SIDE_CLOSED = "That side chat is closed. Open a new one from the main chat."
 SIDE_WHILE_ANSWERING = "The side chat is still answering. Stop it first, or wait."
 MAX_SIDE_TOOL_CHARS = 2_000    # what one step of the main conversation's work adds to what a side chat is given of it
+MAX_SIDE_QUOTE_CHARS = 8_000   # the most of a passage highlighted in the main conversation that a side chat is opened about
+SIDE_QUOTE_CUT = "[cut: the highlighted text was longer]"      # ends a passage that was cut to that
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", ".next", "target"}
 OPENABLE = re.compile(r"^(http://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(/\S*)?|https://github\.com/\S*)$")
 
@@ -223,8 +226,9 @@ TOOLS = [
 SIDE_TOOL_NAMES = ("factory_items", "factory_item", "list_files", "read_file", "search", "project_settings")
 SIDE_TOOLS = [tool for tool in TOOLS if tool["toolSpec"]["name"] in SIDE_TOOL_NAMES]
 
-# The fixed part of a side chat's instructions. After it come the facts of SYSTEM_NOW and then SIDE_CONTEXT, the main
-# conversation as it stood when the person asked (AssistantApi._assistant_side_context).
+# The fixed part of a side chat's instructions. After it come the facts of SYSTEM_NOW, then SIDE_CONTEXT, the main
+# conversation as it stood when the person asked (AssistantApi._assistant_side_context), and last, for a side chat
+# that was opened about a passage highlighted in that conversation, SIDE_QUOTE with the passage (Chat.quote).
 SIDE_SYSTEM = """You are the assistant inside AWS Software Factory, a desktop app where AI agents work a \
 project's issues in cloud sandboxes and open pull requests. The person talking to you owns this project.
 
@@ -233,6 +237,12 @@ interrupting that conversation, which may still be at work. The main conversatio
 given to you below as a transcript: it is the context of their question, and "this", "that" and "it" most likely \
 mean something in it. Nothing said here is added to the main conversation, and the assistant there does not see \
 this side chat.
+
+The person may have opened this side chat about a passage they highlighted in the main conversation. When they did, \
+the passage is given after the transcript, between <highlighted_passage> and </highlighted_passage>. Their question \
+is then about that passage: "this", "that" and "it" mean the passage first, and something else in the transcript \
+only when the passage cannot be what they mean. Use the transcript to see where the passage comes from and what \
+was said around it.
 
 How to work:
 - Answer the follow-up that was asked, from the main conversation and, where that is not enough, from the code and \
@@ -251,6 +261,12 @@ what was cut, read the file again or say what you could not see.
 SIDE_CONTEXT = """The main conversation so far ({state}):
 
 {transcript}"""
+
+SIDE_QUOTE = """The passage the person highlighted in the main conversation. This side chat is about it:
+
+<highlighted_passage>
+{quote}
+</highlighted_passage>"""
 
 # What every drafted issue has. A single draft adds depends_on, ids of open issues; each of the drafts made from
 # a conversation adds a key and a depends_on that takes those ids and the keys of the other drafts (DRAFTS_TOOL).
@@ -471,12 +487,15 @@ class Chat:
 
     With `parent` it is a side chat of that conversation (AssistantApi.assistant_side_open): a transcript of its
     own for the same project and item, which lasts until it is closed. It is kept in memory only: it reads no file
-    and save() writes none, so the parent's file and its screenshots are never touched through it."""
+    and save() writes none, so the parent's file and its screenshots are never touched through it. `quote` is the
+    passage of the parent that it was opened about, if the person highlighted one: the model is given it with
+    the parent's transcript (SIDE_QUOTE), and it is not part of `messages` or `events`."""
 
     def __init__(self, project_id: str, item_id: str = "", parent: "Chat | None" = None):
         self.project_id, self.item_id = project_id, item_id
         self.parent = parent      # a side chat: the conversation it was opened from
         self.side: Chat | None = None      # the side chat that is open on this conversation, if one is
+        self.quote = ""           # a side chat: the passage of the parent it is about, "" when it is about the whole of it
         self.path = CHATS / project_id / "items" / f"{item_id}.json" if item_id else CHATS / f"{project_id}.json"
         self.images = self.path.with_suffix(".images")     # attached screenshots, one file each
         try:
@@ -844,21 +863,32 @@ class AssistantApi:
     # the history. Every call after assistant_side_open names the side chat by its id, so that one made for a
     # side chat that has been closed since does nothing to the one that was opened after it.
 
-    def assistant_side_open(self, project_id: str, item_id: str = "") -> dict:
+    def assistant_side_open(self, project_id: str, item_id: str = "", selection: str = "") -> dict:
         """Open a side chat of this chat's current conversation and return it: {"id", "parent": the
-        conversation's id, and what assistant_poll returns}. It is a new, empty one each time: a side chat
-        that was still open on the conversation is closed first, as assistant_side_close closes it."""
+        conversation's id, "quote", and what assistant_poll returns}. It is a new, empty one each time: a side
+        chat that was still open on the conversation is closed first, as assistant_side_close closes it.
+
+        `selection` is the text the person highlighted in the conversation, when the side chat is about that
+        passage and not the whole conversation. It is kept on the side chat as its `quote`, trimmed, and cut to
+        MAX_SIDE_QUOTE_CHARS with SIDE_QUOTE_CUT after it; the model is given it with every question
+        (_assistant_run). Whitespace alone is no selection. It is taken as it is given: nothing checks that the
+        conversation has that text, which may have been repainted since, and nothing of the conversation is
+        changed by it."""
+        quote = selection.strip() if isinstance(selection, str) else ""
+        if len(quote) > MAX_SIDE_QUOTE_CHARS:
+            quote = quote[:MAX_SIDE_QUOTE_CHARS].rstrip() + "\n" + SIDE_QUOTE_CUT
         while True:
             parent = self._assistant_chat(project_id, item_id)
             with parent.lock:
                 if parent.archived:      # put away between the two lines above: the chat has a new conversation now
                     continue
                 closed, side = parent.side, Chat(parent.project_id, parent.item_id, parent=parent)
+                side.quote = quote
                 parent.side = side
             break
         if closed is not None:
             closed.stop = True
-        return {"id": side.id, "parent": parent.id, **side.since(0)}
+        return {"id": side.id, "parent": parent.id, "quote": side.quote, **side.since(0)}
 
     def _assistant_side(self, project_id: str, side_id: str, item_id: str = "") -> Chat:
         """The side chat with this id, if it is the one open on the chat's current conversation."""
@@ -1467,8 +1497,9 @@ class AssistantApi:
     def _assistant_run(self, chat: Chat) -> None:
         """Answer the newest message of `chat`, on a thread of its own. A side chat (`chat.parent`) is answered
         the same way with three differences: its instructions are SIDE_SYSTEM, they end with the main
-        conversation as it stood when the question was asked, and the model is offered SIDE_TOOLS alone. The
-        main conversation is read once, here, and nothing of it is written."""
+        conversation as it stood when the question was asked, and after that the passage the side chat was
+        opened about if there is one (SIDE_QUOTE), and the model is offered SIDE_TOOLS alone. The main
+        conversation is read once, here, and nothing of it is written."""
         try:
             project = self._assistant_project(chat.project_id)
             workspace = self._assistant_workspace(chat.project_id)
@@ -1476,6 +1507,8 @@ class AssistantApi:
             failed_rounds = 0
             side = chat.parent is not None
             context = "\n\n" + self._assistant_side_context(chat.parent) if side else ""
+            if side and chat.quote:
+                context += "\n\n" + SIDE_QUOTE.format(quote=chat.quote)
             # Given only for a side chat, so that the main chat's call is the one it has always been.
             offered = {"tools": SIDE_TOOLS} if side else {}
             for _ in range(MAX_STEPS):
