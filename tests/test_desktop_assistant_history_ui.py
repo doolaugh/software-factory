@@ -1760,30 +1760,95 @@ def test_with_the_current_conversation_alone_there_is_one_row_and_nothing_to_cle
     page.close()
 
 
-def test_new_chat_under_an_open_view_makes_the_current_row_an_ordinary_one(browser):
-    page = open_chat(browser)
+# "New chat" as the Python side does it: the conversation of INFO is put away, so it is in the history as a past
+# one. `window.resets` is the arguments of every assistant_reset call; it fails with `window.refuse` when that is set.
+RESETS = """() => { window.resets = [];
+  backend.assistant_reset = async (project, item) => {
+    window.resets.push([project, item]);
+    if (window.refuse) throw new Error(window.refuse);
+    const { current, ...was } = CURRENT;
+    window.past = (project, item) => [{ ...was, item_id: item }, ...(item ? ITEM_PAST : PAST)];
+  }; }"""
+# The chat as a new one is: nothing said in it, and the words that say what to ask.
+NEW_CHAT = "() => [document.querySelectorAll('#as-convo .msg-user, #as-convo .msg-agent').length, !!document.querySelector('#as-convo .as-empty')]"
+
+
+@pytest.mark.parametrize("item", ["", "7"])
+def test_new_chat_from_the_view_closes_it_and_shows_the_new_chat(browser, item):
+    past = ITEM_PAST if item else PAST
+    page = open_chat(browser, item=item)
     page.evaluate(WITH_CURRENT)
-    open_history(page, rows=4)
-    # "New chat" puts the conversation away: it is then in the history, and the new one has nothing said in it.
-    page.evaluate("""() => { window.resets = [];
-      backend.assistant_reset = async (project, item) => {
-        window.resets.push([project, item]);
-        const { current, ...was } = CURRENT;
-        window.past = () => [was, ...PAST];
-      }; }""")
+    page.evaluate(RESETS)
+    page.fill("#as-input", "a half-written question")
+    open_history(page, rows=len(past) + 1)
     page.click("#as-reset")
-    page.wait_for_function("window.asked.length === 2 && !document.querySelector('#as-history-view .loading')")
-    assert page.evaluate("window.resets") == [["demo", ""]] and page.evaluate("window.confirms.length") == 1
+    page.wait_for_function("document.querySelector('#as-history-view').hidden")
+    assert page.evaluate("window.resets") == [["demo", item]] and page.evaluate("window.confirms.length") == 1
+    # The chat window, on the new conversation: nothing said in it, and the composer ready with what was typed.
     seen = page.evaluate(SEEN)
-    assert seen["view"] and [row["id"] for row in seen["rows"]] == [CURRENT["id"]] + [c["id"] for c in PAST]
-    assert [row["current"] for row in seen["rows"]] == [None] * 4 and not any(row["off"] for row in seen["rows"])
+    assert not seen["view"] and seen["convo"] and seen["form"] and seen["input"] and seen["expanded"] == "false"
+    assert seen["rows"] == [] and page.evaluate(NEW_CHAT) == [0, True]
+    assert not page.evaluate("document.querySelector('#as-history').classList.contains('on')")
+    assert page.input_value("#as-input") == "a half-written question" and page.evaluate("document.activeElement.id") == "as-input"
+    # The list was not read again for a view that is closed, and nothing was reopened or said about it.
+    assert page.evaluate("[window.asked.length, window.opened, window.toasts]") == [1, [], []]
+
+    # The conversation that was put away is in the history the next time it is opened: a past one like the others.
+    seen = open_history(page, rows=len(past) + 1)
+    assert seen["view"] and [row["id"] for row in seen["rows"]] == [CURRENT["id"]] + [c["id"] for c in past]
+    assert [row["current"] for row in seen["rows"]] == [None] * (len(past) + 1) and not any(row["off"] for row in seen["rows"])
     rows = page.evaluate(LAID_OUT)
     assert all(row["rename"] and row["delete"] and row["buttons"] == 3 for row in rows)
     assert [row["rename"] for row in page.evaluate(LISTED)][0] == "Rename how does a piece drop?"
     # It is opened like any past one now: with the call that makes it current again.
     page.click(row_of(CURRENT))
     page.wait_for_function("document.querySelector('#as-history-view').hidden")
-    assert page.evaluate("window.opened") == [["demo", CURRENT["id"], ""]]
+    assert page.evaluate("window.opened") == [["demo", CURRENT["id"], item]]
+    page.close()
+
+
+def test_new_chat_from_the_view_of_a_chat_in_which_nothing_was_said_shows_that_chat_and_asks_nothing(browser):
+    page = open_chat(browser)
+    page.evaluate(RESETS)
+    page.click("#as-reset")   # with the view closed, as before: the conversation is put away
+    page.wait_for_function("document.querySelector('#as-convo .as-empty')")
+    assert page.evaluate("[window.resets.length, window.confirms.length]") == [1, 1]
+    # With the view closed and nothing said, the button still does nothing.
+    page.evaluate("() => document.activeElement.blur()")
+    page.click("#as-reset")
+    assert page.evaluate("[window.resets.length, window.confirms.length, document.activeElement.id]") == [1, 1, "as-reset"]
+
+    # From the view, the chat is the new one already: the view closes on it, and nothing is put away or asked.
+    open_history(page, rows=4)
+    page.click("#as-reset")
+    seen = page.evaluate(SEEN)
+    assert not seen["view"] and seen["convo"] and seen["form"] and seen["input"] and seen["expanded"] == "false"
+    assert page.evaluate(NEW_CHAT) == [0, True] and page.evaluate("document.activeElement.id") == "as-input"
+    assert page.evaluate("[window.resets.length, window.confirms.length, window.asked.length]") == [1, 1, 1]
+    page.close()
+
+
+@pytest.mark.parametrize("why", ["cancelled", "refused"])
+def test_a_new_chat_that_is_cancelled_or_refused_leaves_the_view_open_on_the_same_conversation(browser, why):
+    page = open_chat(browser)
+    page.evaluate(WITH_CURRENT)
+    page.evaluate(RESETS)
+    open_history(page, rows=4)
+    if why == "cancelled":
+        page.evaluate("() => { window.answer = false; }")
+    else:
+        page.evaluate("() => { window.refuse = 'The conversation could not be saved.'; }")
+    page.click("#as-reset")
+    page.wait_for_function("(n) => window.resets.length + window.toasts.length === n", arg=0 if why == "cancelled" else 2)
+    assert page.evaluate("window.confirms.length") == 1
+    assert page.evaluate("[window.resets.length, window.toasts]") == ([0, []] if why == "cancelled" else [1, ["The conversation could not be saved."]])
+    # The list is as it was, with the conversation still the current one, and it is there under the view.
+    seen = page.evaluate(SEEN)
+    assert seen["view"] and not seen["convo"] and not seen["form"] and seen["expanded"] == "true"
+    assert [(row["id"], row["current"]) for row in seen["rows"]] == [(CURRENT["id"], "Current")] + [(c["id"], None) for c in PAST]
+    assert page.evaluate("window.asked.length") == 1
+    page.click("#as-history-back")
+    assert page.evaluate(SEEN)["messages"] == WAS
     page.close()
 
 

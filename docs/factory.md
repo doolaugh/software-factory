@@ -778,8 +778,10 @@ conversation its title (the start of your first message), the date it was last
 active (with the time when that is today) and how many messages it has, the one
 that was active most recently first. **Back to chat**, the History button again
 or Escape returns to the current conversation, with whatever you had typed
-still in the box. An item's chat has its own history: History there lists that
-item's past conversations only, and the project's chat lists the project's.
+still in the box. **New chat** from the list starts the new conversation and
+shows it, in place of the list. An item's chat has its own history: History
+there lists that item's past conversations only, and the project's chat lists
+the project's.
 Past conversations are kept on this Mac only and are never uploaded.
 
 The search box at the top of the History view, which has the caret when the
