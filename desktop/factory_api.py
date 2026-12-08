@@ -80,17 +80,22 @@ def _ts(iso: str | None) -> float | None:
         return None
 
 
-_blocked_by = store.unfinished_deps      # (item, by_id): every dependency that isn't finished, an item of the factory's or not
+# (item, by_id, base_branch): every dependency that isn't finished, an item of the factory's or not. A finished one
+# merged into another branch than the item targets is among them; `store.landed_elsewhere` says which branch that was.
+_blocked_by = store.unfinished_deps
 
 
-def _dep_view(dep: str, item: dict, by_id: dict) -> dict:
+def _dep_view(dep: str, item: dict, by_id: dict, landed_on: str | None = None) -> dict:
     """One row of an item's dependencies. One the factory has an item for carries that item's
     `status`. One it has none for (`status` None) is described by what the tracker said about
     its issue at the last sync, `deps_info`: `open` is True or False, or None when the item
-    hasn't been synced since that was first stored."""
+    hasn't been synced since that was first stored. `landed_on` is the branch a finished
+    dependency was merged into while the item still waits for that work to reach its own: the
+    row carries it then, and has no such key otherwise."""
     other, info = by_id.get(dep), (item.get("deps_info") or {}).get(dep) or {}
     if other:
-        return {"item_id": dep, "title": other.get("title"), "status": other.get("status"), "url": other.get("url") or "", "open": None}
+        row = {"item_id": dep, "title": other.get("title"), "status": other.get("status"), "url": other.get("url") or "", "open": None}
+        return {**row, "landed_on": landed_on} if landed_on is not None else row
     return {"item_id": dep, "title": info.get("title") or "", "status": None, "url": info.get("url") or "", "open": info.get("open")}
 
 
@@ -269,7 +274,10 @@ class FactoryApi:
         return store.list_items(project["id"]) if changed else items
 
     @staticmethod
-    def _item_view(item: dict, by_id: dict | None = None, full: bool = False) -> dict:
+    def _item_view(item: dict, by_id: dict | None = None, full: bool = False, base: str = "") -> dict:
+        """What the app shows of an item. With `by_id`, the project's items by id, a READY item says
+        what it waits for; `base` is then the project's base branch, the target of an item without
+        a `target_branch`."""
         view = {key: item.get(key) for key in (
             "item_id", "title", "kind", "status", "phase", "attempts", "url", "pr_url", "pr_number", "branch", "deps",
             "priority", "labels", "rework_count", "rework_exhausted", "tokens", "fence", "lock_owner", "lock_expires",
@@ -290,7 +298,10 @@ class FactoryApi:
         view["deps"] = view["deps"] or []
         view["error"] = (item.get("error") or "")[: None if full else 240]
         view["plan_issues"] = list((item.get("plan_issues") or {}).values())
-        view["blocked_by"] = _blocked_by(item, by_id) if by_id is not None and item["status"] == store.READY else []
+        waits = by_id is not None and item["status"] == store.READY
+        view["blocked_by"] = _blocked_by(item, by_id, base) if waits else []
+        # Those of `blocked_by` that are finished, but merged into another branch than this item targets: id -> that branch.
+        view["blocked_on"] = store.landed_elsewhere(item, by_id, base) if waits else {}
         for key in ("created_at", "updated_at", "claimed_at"):
             view[key] = _ts(item.get(key))
         if full:
@@ -330,7 +341,7 @@ class FactoryApi:
         project = self._factory_project(project_id)
         items = self._refresh_conflicts(project, store.list_items(project_id))
         by_id = {i["item_id"]: i for i in items}
-        views = [self._item_view(i, by_id) for i in items]
+        views = [self._item_view(i, by_id, base=project_setting(project, "base_branch")) for i in items]
         view = self._project_view(project, items)
         finished = self._finished(view, views)
         drop = {v["item_id"] for v in finished[DONE_ON_BOARD:]}
@@ -366,10 +377,11 @@ class FactoryApi:
         self._factory()
         if not store.get_item(project_id, item_id):
             raise KeyError(f"There's no item '{item_id}' in '{project_id}'.")
-        by_id = {i["item_id"]: i for i in self._refresh_conflicts(self._factory_project(project_id), store.list_items(project_id))}
+        project = self._factory_project(project_id)
+        by_id = {i["item_id"]: i for i in self._refresh_conflicts(project, store.list_items(project_id))}
         item = by_id.get(str(item_id)) or store.get_item(project_id, item_id)
-        view = self._item_view(item, by_id, full=True)
-        view["deps_detail"] = [_dep_view(d, item, by_id) for d in view["deps"]]
+        view = self._item_view(item, by_id, full=True, base=project_setting(project, "base_branch"))
+        view["deps_detail"] = [_dep_view(d, item, by_id, view["blocked_on"].get(d)) for d in view["deps"]]
         view["plan_detail"] = [{"item_id": d, "title": by_id.get(d, {}).get("title"), "status": by_id.get(d, {}).get("status")}
                                for d in view["plan_issues"]]
         # The plan as the planner wrote it, each task with the issue it became, in an order that respects dependencies.

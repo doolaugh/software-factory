@@ -114,6 +114,68 @@ def test_board_shows_queue_state_and_what_blocks_it(api, tracker):
         api.factory_item("demo", "404")
 
 
+def _on_board(api, item_id):
+    return next(i for i in api.factory_board("demo")["items"] if i["item_id"] == item_id)
+
+
+def test_the_board_and_the_panel_name_the_branch_a_finished_blocker_was_merged_into_while_an_item_waits_for_it(api, tracker):
+    tracker.add(1, "Try the new parser", labels=("factory", "base:try-x"))
+    tracker.add(2, "Use the parser")                               # no target: the project's base branch, main
+    tracker.add(3, "Tidy the parser", labels=("factory", "base:try-x"))
+    tracker.add(4, "Document the parser")
+    for waiting in (2, 3):
+        tracker.block(waiting, by=1)
+    tracker.block(2, by=4)
+    sync.sync_project(store.get_project("demo"))
+    store.update_unlocked("demo", "3", (store.READY,), target_branch="try-x")
+    store.update_unlocked("demo", "4", (store.READY,), status=store.DONE, merged=True)
+    assert store.update_unlocked("demo", "1", (store.READY,), status=store.DONE, merged=True, target_branch="try-x")
+
+    held = _on_board(api, "2")
+    assert held["blocked_by"] == ["1"] and held["blocked_on"] == {"1": "try-x"}   # 4 was merged into main: not waited for
+    assert (_on_board(api, "3")["blocked_by"], _on_board(api, "3")["blocked_on"]) == ([], {})   # on try-x itself
+    assert _on_board(api, "1")["blocked_on"] == {}                # only an item that waits says so
+    panel = api.factory_item("demo", "2")
+    assert panel["blocked_by"] == ["1"] and panel["blocked_on"] == {"1": "try-x"}
+    assert panel["deps_detail"] == [
+        {"item_id": "1", "title": "Try the new parser", "status": "DONE", "url": "https://t/1", "open": None, "landed_on": "try-x"},
+        {"item_id": "4", "title": "Document the parser", "status": "DONE", "url": "https://t/4", "open": None}]
+    assert [view["blocked_on"] for view in api.factory_done("demo")] == [{}, {}]   # without the project's items: nothing to say
+
+    # The dispatcher found the work on main too (try-x was merged into it): nothing holds the item any more.
+    store.update_unlocked("demo", "1", (store.DONE,), landed_on=["main"])
+    landed = _on_board(api, "2")
+    assert landed["blocked_by"] == [] and landed["blocked_on"] == {}
+    panel = api.factory_item("demo", "2")
+    assert panel["blocked_by"] == [] and panel["blocked_on"] == {}
+    assert [row.get("landed_on") for row in panel["deps_detail"]] == [None, None]
+
+
+def test_a_blocker_merged_into_the_projects_base_holds_an_item_that_targets_another_branch(api, tracker):
+    store.update_project("demo", base_branch="develop")
+    tracker.add(1, "Add users table")
+    tracker.add(2, "Try the new parser", labels=("factory", "base:try-x"))
+    tracker.add(3, "Labelled with the base itself", labels=("factory", "base:develop"))
+    tracker.add(4, "Add sessions")
+    for waiting in (2, 3, 4):
+        tracker.block(waiting, by=1)
+    tracker.block(2, by=4)
+    sync.sync_project(store.get_project("demo"))
+    store.update_unlocked("demo", "2", (store.READY,), target_branch="try-x")
+    store.update_unlocked("demo", "3", (store.READY,), target_branch="develop")
+    store.update_unlocked("demo", "1", (store.READY,), status=store.DONE, merged=True)
+
+    # The blocker has no target of its own: where it was merged is the project's base branch, by that branch's name.
+    assert (_on_board(api, "2")["blocked_by"], _on_board(api, "2")["blocked_on"]) == (["1", "4"], {"1": "develop"})
+    assert [row.get("landed_on") for row in api.factory_item("demo", "2")["deps_detail"]] == ["develop", None]   # 4 is not finished
+    for same in ("3", "4"):                                      # the base named by a label, and the base by default
+        assert (_on_board(api, same)["blocked_by"], _on_board(api, same)["blocked_on"]) == ([], {})
+
+    # A blocker closed by hand was merged nowhere: it is finished for every branch.
+    store.update_unlocked("demo", "1", (store.DONE,), merged=False)
+    assert (_on_board(api, "2")["blocked_by"], _on_board(api, "2")["blocked_on"]) == (["4"], {})
+
+
 def test_the_board_and_the_panel_carry_an_items_target_branch_and_what_is_wrong_with_its_label(api, tracker):
     tracker.add(1, "Try the new parser", labels=("factory", "base:try-x"))
     tracker.add(2, "Two targets", labels=("factory", "base:a", "base:b"))
