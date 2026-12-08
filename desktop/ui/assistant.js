@@ -903,15 +903,19 @@
     window.Factory?.refresh?.();
   }
 
+  /** New chat: put the conversation away and show the new, empty one. From the History view that closes the
+      view, with the caret in the composer: the new chat is what was asked for, not the list. A conversation in
+      which nothing was said is the new chat already, so nothing is asked or put away; the view closes on it
+      all the same. Cancelled or refused, everything stays as it is, the view too. */
   async function reset() {
-    if (!A.events.length) return;
+    if (!A.events.length) return closeHistory(true);
     if (!(await window.CA.confirmDialog({ title: "Start a new chat?", body: "The conversation is saved to History on this Mac, and anything the assistant left running is stopped. The local checkout stays.", ok: "New chat" }))) return;
     try { await call("assistant_reset", A.project, A.item); } catch { return; }
     closeSide();   // it was about the conversation that has just been put away
     dropPick();    // and so was the text that is highlighted in it
     A.events = []; A.v = 0; A.running = false; A.open.clear(); A.answered.clear();
+    closeHistory(true);   // the conversation just put away is in the list the next time the view is opened
     renderConvo(true);
-    if (A.history.open) loadHistory();   // the conversation just put away is in the list now
   }
 
   // ---------------------------------------------------------------- history
