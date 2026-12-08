@@ -114,6 +114,26 @@ def test_board_shows_queue_state_and_what_blocks_it(api, tracker):
         api.factory_item("demo", "404")
 
 
+def test_the_board_and_the_panel_carry_an_items_target_branch_and_what_is_wrong_with_its_label(api, tracker):
+    tracker.add(1, "Try the new parser", labels=("factory", "base:try-x"))
+    tracker.add(2, "Two targets", labels=("factory", "base:a", "base:b"))
+    tracker.add(3, "Plain task")
+    sync.sync_project(store.get_project("demo"))
+    reason = "It has two target labels (base:a, base:b). Keep one."
+    store.update_unlocked("demo", "1", (store.READY,), target_branch="try-x")
+    store.update_unlocked("demo", "2", (store.READY,), target_error=reason)
+
+    on_board = {i["item_id"]: i for i in api.factory_board("demo")["items"]}
+    assert (on_board["1"]["target_branch"], on_board["1"]["target_error"]) == ("try-x", None)
+    assert (on_board["2"]["target_branch"], on_board["2"]["target_error"]) == (None, reason)
+    assert (on_board["3"]["target_branch"], on_board["3"]["target_error"]) == (None, None)   # the keys are there, empty
+
+    in_panel = {item_id: api.factory_item("demo", item_id) for item_id in ("1", "2", "3")}
+    assert (in_panel["1"]["target_branch"], in_panel["1"]["target_error"]) == ("try-x", None)
+    assert (in_panel["2"]["target_branch"], in_panel["2"]["target_error"]) == (None, reason)
+    assert (in_panel["3"]["target_branch"], in_panel["3"]["target_error"]) == (None, None)
+
+
 def test_the_board_and_the_panel_show_every_unfinished_dependency_item_or_not_until_its_issue_is_closed(api, tracker):
     tracker.add(1, "Add login")
     tracker.add(2, "Add users table")
@@ -729,6 +749,49 @@ def test_review_and_merge_happen_in_the_app(api, tracker, monkeypatch):
     done = store.get_item("demo", one)
     assert done["status"] == store.DONE and done["merged"] and (one, "completed") in tracker.closed
     assert one not in {n["item_id"] for n in api.factory_overview()["needs"]}
+
+
+def test_an_items_work_is_reviewed_against_the_branch_it_targets(api, tracker, monkeypatch):
+    asked = []
+
+    class Hub(ReviewHub):
+        def call(self, method, path, body=None, absolute=False):
+            asked.append(path)
+            if path == "/compare/try-x...factory%2F1":
+                return {"files": [{"filename": "c.py", "status": "modified", "patch": "@@ -1 +1 @@\n-old\n+tried"}], "commits": [{"sha": "def"}]}, {}
+            if path == "/pulls/8":                                # a pull request that doesn't say what it merges into
+                return {"head": {"sha": "abc"}, "mergeable": True, "state": "open", "changed_files": 2}, {}
+            return super().call(method, path, body, absolute)
+
+    monkeypatch.setattr(sync, "code_host", lambda project: Hub())
+    monkeypatch.setattr(ReviewHub, "fail", None)
+
+    def in_review(title, **fields):
+        item_id = api.factory_create_issue("demo", title)["item_id"]
+        store.update_unlocked("demo", item_id, (store.READY,), status=store.IN_REVIEW, **fields)
+        return item_id
+
+    # Waiting for approval, no pull request yet: its branch against the branch it targets, not the project's.
+    targeted = in_review("Try the new parser", branch="factory/1", target_branch="try-x",
+                         pending_pr={"title": "t", "body": "b", "base": "try-x"})
+    review = api.factory_review("demo", targeted)
+    assert "/compare/try-x...factory%2F1" in asked and not [p for p in asked if p.startswith("/compare/main...")]
+    assert (review["base"], review["source"], review["error"]) == ("try-x", "branch", "") and "+tried" in review["diff"]
+
+    # An item without a target is compared with the project's base branch, as before.
+    plain = in_review("Gated thing", branch="factory/2", pending_pr={"title": "t", "body": "b", "base": "main"})
+    review = api.factory_review("demo", plain)
+    assert [p for p in asked if p.startswith("/compare/")][-1] == "/compare/main...factory%2F2"
+    assert (review["base"], review["source"]) == ("main", "branch")
+
+    # A pull request says what it merges into itself, whatever the item targets ...
+    with_pr = in_review("Add a thing", branch="factory/3", target_branch="try-x", pr_number=7)
+    review = api.factory_review("demo", with_pr)
+    assert (review["base"], review["source"]) == ("main", "pull request")
+    # ... and when it doesn't, the item's target is what is shown.
+    silent = in_review("Add another", branch="factory/4", target_branch="try-x", pr_number=8)
+    assert api.factory_review("demo", silent)["base"] == "try-x"
+    assert api.factory_review("demo", in_review("One more", branch="factory/5", pr_number=8))["base"] == "main"
 
 
 def test_telling_the_agent_is_a_note_while_it_works_and_a_rework_afterwards(api, tracker):
