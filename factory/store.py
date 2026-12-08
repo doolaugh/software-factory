@@ -77,19 +77,52 @@ def item_state(item: dict) -> str:
     return f"{status}/{detail}" if detail else status
 
 
-def unfinished_deps(item: dict, by_id: dict) -> list[str]:
+def merged_elsewhere(blocker: dict, branch: str, base_branch: str = "") -> str | None:
+    """The branch a finished item's work is on while that keeps an item targeting `branch`
+    waiting for it, None when it does not. `blocker` is a DONE item. Its work is where the
+    dependent needs it when it was not merged at all (its issue was closed by hand, or it is a
+    finished PRD), when it targets `branch` itself (an item's target is fixed once work on it
+    starts, so that is the branch its pull request was merged into), or when `branch` is in its
+    `landed_on`: what the dispatcher noted when it found the work had reached that branch too.
+    A target is the item's `target_branch`, or `base_branch` for an item without one."""
+    if not blocker.get("merged"):
+        return None
+    landed = blocker.get("target_branch") or base_branch
+    if landed == branch or branch in (blocker.get("landed_on") or []):
+        return None
+    return landed
+
+
+def unfinished_deps(item: dict, by_id: dict, base_branch: str = "") -> list[str]:
     """The ids of the issues `item` still waits for, in the order of its `deps`. `by_id` is the
-    project's items by id. A dependency the factory has an item for is finished when that item
-    is DONE. One it has no item for (an issue nobody handed over, or one in another repository)
-    is finished once its issue is closed, which is read from the item's `deps_info`: what the
-    tracker said when the item was last synced. Nothing known about it counts as unfinished."""
+    project's items by id, `base_branch` the project's base branch: the target of an item
+    without a `target_branch`. A dependency the factory has an item for is finished when that
+    item is DONE and its work is on the branch `item` targets (`merged_elsewhere`). One it has
+    no item for (an issue nobody handed over, or one in another repository) is finished once
+    its issue is closed, which is read from the item's `deps_info`: what the tracker said when
+    the item was last synced. Nothing known about it counts as unfinished."""
     info = item.get("deps_info") or {}
+    held = landed_elsewhere(item, by_id, base_branch)
     waiting = []
     for dep in item.get("deps") or []:
         other = by_id.get(dep)
-        if (other.get("status") != DONE) if other else ((info.get(dep) or {}).get("open") is not False):
+        if (other.get("status") != DONE or dep in held) if other else ((info.get(dep) or {}).get("open") is not False):
             waiting.append(dep)
     return waiting
+
+
+def landed_elsewhere(item: dict, by_id: dict, base_branch: str = "") -> dict[str, str]:
+    """The dependencies of `item` that are finished and merged, and that it still waits for
+    only because they were merged into another branch than the one it targets and are not
+    known to have reached it since: each one's id -> the branch it was merged into."""
+    branch = item.get("target_branch") or base_branch
+    held = {}
+    for dep in item.get("deps") or []:
+        other = by_id.get(dep)
+        landed = merged_elsewhere(other, branch, base_branch) if other and other.get("status") == DONE else None
+        if landed is not None:
+            held[dep] = landed
+    return held
 
 
 _handles = threading.local()     # each thread's own table handle: a boto3 resource is not safe to share between threads

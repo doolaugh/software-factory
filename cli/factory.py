@@ -159,7 +159,8 @@ def cmd_project_remove(args) -> None:
 
 # ---- watching --------------------------------------------------------------
 
-_blocked_by = store.unfinished_deps      # (item, by_id): every dependency that isn't finished, an item of the factory's or not
+# (item, by_id, base branch): every dependency that isn't finished, an item of the factory's or not, or is merged into another branch than the item's
+_blocked_by = store.unfinished_deps
 
 
 def cmd_status(args) -> None:
@@ -197,7 +198,7 @@ def cmd_items(args) -> None:
         for i in sorted(items, key=lambda i: (store.ALL_STATUSES.index(i["status"]), i.get("gsi1sk", ""))):
             if args.status and i["status"] != args.status.upper():
                 continue
-            blocked = _blocked_by(i, by_id) if i["status"] == store.READY else []
+            blocked = _blocked_by(i, by_id, project_setting(p, "base_branch")) if i["status"] == store.READY else []
             state = i["status"] + (f" (waiting on {', '.join(blocked)})" if blocked else "")
             rows.append([p["id"], i["item_id"], i.get("kind", "task"), state, i.get("phase", "-") if i["status"] in store.ACTIVE else "-",
                          i.get("attempts", 0), i.get("pr_url", "-"), (i.get("title") or "")[:50]])

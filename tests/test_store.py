@@ -248,3 +248,43 @@ def test_each_thread_has_its_own_table_handle_and_a_reset_on_any_thread_replaces
     thread.join(10)
     assert store.table() is not mine and seen["after"] is not theirs
     assert (store.table().name, seen["after"].name) == ("factory-other", "factory-other")
+
+
+def test_a_dependency_is_unfinished_until_its_work_is_on_the_branch_the_item_targets():
+    def waits(item, by_id, *base):
+        return store.unfinished_deps(item, by_id, *base), store.landed_elsewhere(item, by_id, *base)
+
+    # No item has a target branch: what it always was, with or without the project's base branch.
+    plain = {
+        "1": {"status": store.DONE, "merged": True}, "2": {"status": store.DONE}, "3": {"status": store.IN_REVIEW},
+        "4": {"status": store.DONE, "kind": "prd"},
+    }
+    item = {"deps": ["1", "2", "3", "4", "5", "6", "7"], "deps_info": {"5": {"open": False}, "6": {"open": True}}}
+    assert waits(item, plain) == (["3", "6", "7"], {})
+    assert waits(item, plain, "main") == (["3", "6", "7"], {})
+    assert waits({}, plain) == ([], {}) and waits({"deps": []}, plain, "main") == ([], {})
+
+    by_id = {
+        "1": {"status": store.DONE, "merged": True, "target_branch": "try-x"},      # merged into try-x
+        "2": {"status": store.DONE, "merged": True},                                # merged into the base branch
+        "3": {"status": store.DONE, "target_branch": "try-x"},                      # its issue was closed by hand
+        "4": {"status": store.DONE, "kind": "prd", "target_branch": "try-x"},       # a PRD whose sub-tasks are finished
+        "5": {"status": store.IN_REVIEW, "target_branch": "try-x"},                 # not finished, on any branch
+        "6": {"status": store.DONE, "merged": True, "target_branch": "try-y"},
+    }
+    deps = {"deps": ["1", "2", "3", "4", "5", "6", "9"], "deps_info": {"9": {"open": False}}}
+    on_main, on_try_x = deps, {**deps, "target_branch": "try-x"}
+    assert waits(on_main, by_id, "main") == (["1", "5", "6"], {"1": "try-x", "6": "try-y"})
+    assert waits(on_try_x, by_id, "main") == (["2", "5", "6"], {"2": "main", "6": "try-y"})
+    # The project's base branch is whatever the project says it is.
+    assert waits({**deps, "target_branch": "main"}, by_id, "develop") == (["1", "2", "5", "6"], {"1": "try-x", "2": "develop", "6": "try-y"})
+    # Without it, an item that has no target branch still does not match one that has.
+    assert waits(on_main, by_id) == (["1", "5", "6"], {"1": "try-x", "6": "try-y"})
+    assert waits(on_try_x, by_id) == (["2", "5", "6"], {"2": "", "6": "try-y"})
+
+    # Work known to have reached the item's branch since is there, for that branch only.
+    by_id["1"]["landed_on"] = ["main"]
+    by_id["6"]["landed_on"] = ["release", "try-x"]
+    assert waits(on_main, by_id, "main") == (["5", "6"], {"6": "try-y"})
+    assert waits(on_try_x, by_id, "main") == (["2", "5"], {"2": "main"})
+    assert waits({**deps, "target_branch": "release"}, by_id, "main") == (["1", "2", "5"], {"1": "try-x", "2": "main"})

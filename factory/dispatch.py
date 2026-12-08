@@ -16,13 +16,15 @@ import os
 import re
 import time
 import uuid
+from urllib.parse import quote
 
 import boto3
 from botocore.config import Config
 
-from . import board, metrics, store, sync, trackers
+from . import board, metrics, store, sync, target, trackers
 from . import config
 from .config import REGION, project_setting, token_budget
+from .trackers.github import repo_from_url
 
 # Never retry an invocation: a retry would start the same task twice.
 _RUNTIME_CONFIG = Config(connect_timeout=10, read_timeout=120, retries={"total_max_attempts": 1})
@@ -105,13 +107,17 @@ def cleanup_sessions(stop=None) -> int:
 
 
 def _deps_done(project: dict, item: dict, cache: dict) -> bool:
-    """True when every issue this item depends on is finished."""
+    """True when every issue this item depends on is finished, and the work of each one that
+    was merged is on the branch this item targets. `cache` holds one tick's answers by
+    (project, dependency, target): the same blocker can be done for one dependent and not
+    for another that targets a different branch."""
+    pid, branch = project["id"], target.of(project, item)
     for dep in item.get("deps") or []:
-        key = (project["id"], dep)
+        key = (pid, dep, branch)
         if key not in cache:
-            dep_item = store.get_item(project["id"], dep)
-            if dep_item:
-                cache[key] = dep_item["status"] == store.DONE
+            blocker = store.get_item(pid, dep)
+            if blocker:
+                cache[key] = blocker["status"] == store.DONE and _landed(project, blocker, branch)
             else:  # not a factory item: ask the tracker whether it's closed
                 try:
                     issue = trackers.for_project(project).get_issue(dep)
@@ -122,6 +128,54 @@ def _deps_done(project: dict, item: dict, cache: dict) -> bool:
         if not cache[key]:
             return False
     return True
+
+
+def _landed(project: dict, blocker: dict, branch: str) -> bool:
+    """Whether the work of a DONE item is where an item targeting `branch` needs it
+    (`store.merged_elsewhere` is the rule). Work merged into another branch is looked for on
+    GitHub, and when it has reached `branch` the blocker remembers that in `landed_on`, so
+    later ticks and the desktop app don't ask again."""
+    if store.merged_elsewhere(blocker, branch, project_setting(project, "base_branch")) is None:
+        return True
+    if not _reached(project, blocker, branch):
+        return False
+    store.update_unlocked(project["id"], blocker["item_id"], (store.DONE,),
+                          landed_on=[*(blocker.get("landed_on") or []), branch])
+    return True
+
+
+def _reached(project: dict, blocker: dict, branch: str) -> bool:
+    """Ask GitHub whether the merged pull request of `blocker` is in `branch` by now. It is
+    when that is the branch the pull request was merged into, when the branch contains its
+    merge commit (the blocker's branch was promoted with a merge commit or a fast-forward), or
+    when a pull request from the blocker's branch into `branch` was merged after it (a squash
+    promotion, which leaves no commit in common). Anything that can't be read is a no: the
+    dependent waits, and the next tick asks again."""
+    dep, number = blocker["item_id"], blocker.get("pr_number")
+    if not number:
+        print(f"could not check dependency {dep}: it has no pull request to look for in {branch}")
+        return False
+    try:
+        host = sync.code_host(project)
+        pr, _ = host.call("GET", f"/pulls/{number}")
+        if (pr.get("base") or {}).get("ref") == branch:
+            return True
+        sha, merged_at = pr.get("merge_commit_sha"), pr.get("merged_at")
+        if sha:
+            compared, _ = host.call("GET", f"/compare/{quote(branch, safe='')}...{sha}")
+            if compared.get("ahead_by") == 0:
+                return True
+        if not merged_at:
+            return False
+        owner = repo_from_url(project["repo_url"]).split("/")[0]
+        head = quote(f"{owner}:{target.of(project, blocker)}", safe="")
+        promoted, _ = host.call("GET", f"/pulls?state=closed&base={quote(branch, safe='')}&head={head}"
+                                       "&sort=updated&direction=desc&per_page=100")
+        # GitHub writes every time the same way (2024-05-01T10:00:00Z), so the later one sorts after the earlier.
+        return any((p.get("merged_at") or "") >= merged_at for p in promoted or [])
+    except Exception as exc:  # noqa: BLE001
+        print(f"could not check dependency {dep}: {exc}")
+        return False
 
 
 def _show_waiting(project: dict, item: dict, waiting: bool) -> None:
