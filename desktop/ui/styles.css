@@ -1479,6 +1479,13 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 .as-history-title { flex: 1 1 220px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
 /* Which work item's chat a result of the project's search is from: a chip between the title and the date. A long id is cut short. */
 .as-history-of { flex: none; display: inline-block; max-width: 100%; color: var(--text-muted); font-size: 11.5px; }
+/* The conversation the person is in says so in that place, in green. Its row has no Rename and no Delete beside it and
+   leaves their room free (two buttons, the gap between them and the 8px after them), so that its date and count are in
+   line with the other rows'; it is the first row, and reaches the list's right-hand corners. */
+.as-history-current { flex: none; font-size: 11.5px; }
+.as-history-item.current .as-history-row { padding-right: calc(14px + 68px); }
+.as-history-item.current:first-child .as-history-row { border-radius: 12px 12px 0 0; }
+.as-history-item.current:only-child .as-history-row { border-radius: 12px; }
 .as-history-meta { flex: none; display: flex; gap: 6px; color: var(--text-muted); font-size: 12px; white-space: nowrap; }
 .as-history-date + .as-history-count::before { content: "·"; margin-right: 6px; color: var(--text-faint); }
 /* What a search found the conversation by: under the title and the date, two lines of it at most. */

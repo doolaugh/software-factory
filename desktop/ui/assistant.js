@@ -45,12 +45,14 @@
     shots: new Map(),     // image id -> the <img> showing it, kept so re-renders don't reload it
     // The History view, shown in place of the conversation: `list` is the rows it shows (null while they load):
     // what assistant_history() returned, or with a `query` in the search box what assistant_history_search()
-    // found for it. In the project's chat that search also finds conversations of the project's work items: such
-    // a row has the item's id as its `item_id`, and is renamed, deleted and opened in that item's chat (pastItem).
+    // found for it. The first of them is the conversation the person is in, once something was said in it: it
+    // has `current` set, and its row only goes back to it. In the project's chat that search also finds
+    // conversations of the project's work items: such a row has the item's id as its `item_id`, and is renamed,
+    // deleted and opened in that item's chat (pastItem).
     // `total` is how many past conversations the chat has, found or not (null while that is not known): what
-    // Clear history deletes, so an item's result is not counted. `error` is why the rows couldn't be read, `asked`
-    // counts the reads so that only the latest one is shown, and `timer` is the pause before a search for what is
-    // being typed.
+    // Clear history deletes, so neither an item's result nor the current conversation is counted. `error` is why
+    // the rows couldn't be read, `asked` counts the reads so that only the latest one is shown, and `timer` is
+    // the pause before a search for what is being typed.
     // `opening` holds the chats that have an assistant_history_open call in flight. `renaming` is the id of the
     // conversation whose title is a text box, and `saving` the ids whose new title is on its way to the backend.
     history: { open: false, list: null, total: null, query: "", timer: 0, error: "", asked: 0, scroll: null, opening: new Set(), renaming: null, saving: new Set() },
@@ -888,8 +890,9 @@
   }
 
   // ---------------------------------------------------------------- history
-  // The past conversations of this chat (the ones "New chat" put away), listed in place of the conversation
-  // and the composer. The conversation underneath keeps polling and repainting, and nothing typed is lost.
+  // The conversations of this chat, listed in place of the conversation and the composer: first the one the
+  // person is in, marked "Current", then the past ones (the ones "New chat" put away). The conversation
+  // underneath keeps polling and repainting, and nothing typed is lost.
 
   /** When a conversation was last active: a short local date, with the time when that is today. */
   function historyDate(at) {
@@ -904,12 +907,13 @@
   const pastItem = (c) => String(c?.item_id || A.item || "");
 
   /** The part of a row that opens the conversation: its title, date and count, and under them the excerpt a
-      search found it by. One of a work item's chat, found from the project's, says which item between the
-      title and the date. While it is renamed (A.history.renaming) it is not a button, and the title is a text
-      box holding `c.title`. */
+      search found it by. The conversation the person is in says "Current" between the title and the date, and
+      one of a work item's chat, found from the project's, says which item there. While it is renamed
+      (A.history.renaming) it is not a button, and the title is a text box holding `c.title`. */
   function historyOpenHtml(c) {
     const n = Number(c.messages) || 0, date = historyDate(c.active_at);
-    const of = pastItem(c) !== A.item ? `
+    const of = c.current ? `
+          <span class="f-chip ok as-history-current" title="The conversation you are in">Current</span>` : pastItem(c) !== A.item ? `
           <span class="f-chip as-history-of" title="From this work item's chat. It opens there.">Item ${esc(ref(c.item_id))}</span>` : "";
     const meta = `${of}
           <span class="as-history-meta">
@@ -922,7 +926,7 @@
           <input type="text" class="as-history-edit" value="${esc(c.title)}" maxlength="${HISTORY_TITLE}" aria-label="Title of the conversation" spellcheck="false" autocomplete="off">${meta}
         </div>`;
     return `
-        <button type="button" class="as-history-row" data-history-open="${esc(c.id)}">
+        <button type="button" class="as-history-row" data-history-open="${esc(c.id)}"${c.current ? " data-history-current" : ""}>
           <span class="as-history-title" title="${esc(c.title)}">${esc(c.title)}</span>${meta}
         </button>`;
   }
@@ -930,7 +934,12 @@
   /** What the two buttons beside a row are called: each names the conversation it acts on. */
   const historyToolLabels = (c) => ({ rename: `Rename ${c.title}`, delete: `Delete ${c.title}` });
 
+  /** One row of the list. The current conversation's has no Rename and no Delete beside it: those are for the
+      ones in the history. */
   function historyRowHtml(c) {
+    if (c.current) return `
+      <div class="as-history-item current" role="listitem" data-history-item="${esc(c.id)}">${historyOpenHtml(c)}
+      </div>`;
     const label = historyToolLabels(c);
     return `
       <div class="as-history-item" role="listitem" data-history-item="${esc(c.id)}">${historyOpenHtml(c)}
@@ -973,31 +982,39 @@
 
   /** Whether the rows can be opened now, and the line that says why not. A conversation is not switched away
       from while the assistant answers or a command waits for an OK (A.running is true in both), and one click
-      opens once. Renaming, deleting and clearing change the history only, so they are not held back; Clear
-      history is off when the chat has nothing to clear, whatever a search shows of it. Called whenever the
-      list or a row of it is drawn, and when a poll changes A.running under an open view. */
+      opens once. The current conversation's row switches away from nothing, so it stays on while the others
+      are off for that, and the line is about the others. Renaming, deleting and clearing change the history
+      only, so they are not held back; Clear history is off when the chat has nothing to clear, whatever a
+      search shows of it. Called whenever the list or a row of it is drawn, and when a poll changes A.running
+      under an open view. */
   function syncHistory() {
     const note = $("#as-history-note"), list = $("#as-history-list"), clear = $("#as-history-clear");
     if (!note || !list) return;
     if (clear) clear.disabled = !A.history.total;   // nothing to clear, or not known yet
     const rows = [...list.querySelectorAll("[data-history-open]")];
-    const why = A.running && rows.length > 0;
+    const isCurrent = (row) => row.hasAttribute("data-history-current");
+    const why = A.running && rows.some((row) => !isCurrent(row));
     note.hidden = !why;
     note.textContent = why ? HISTORY_BUSY : "";
-    const off = A.running || A.history.opening.has(chatKey());
+    const opening = A.history.opening.has(chatKey());
     for (const row of rows) {
+      const current = isCurrent(row), off = opening || (A.running && !current);
       row.disabled = off;
       row.setAttribute("aria-disabled", String(off));
-      if (why) row.setAttribute("aria-describedby", "as-history-note"); else row.removeAttribute("aria-describedby");
+      if (why && !current) row.setAttribute("aria-describedby", "as-history-note"); else row.removeAttribute("aria-describedby");
     }
   }
 
   /** Make a past conversation the current one and show it. The backend puts the conversation that was current
       into the history first, so nothing is lost and nothing is asked. If it refuses, call() has said why and
-      the view stays as it is. */
+      the view stays as it is. The current conversation's row only closes the view: the conversation is under
+      it as it was left, so the backend is not asked for anything, and it does that while the assistant is
+      answering too. */
   async function openPast(id) {
     const H = A.history, key = chatKey(), c = pastById(id);
-    if (!H.open || A.running || H.opening.has(key)) return;
+    if (!H.open || H.opening.has(key)) return;
+    if (c?.current) return closeHistory(true);
+    if (A.running) return;
     if (c && pastItem(c) !== A.item) return openItemPast(c);   // a work item's: in that item's chat, never in this one
     H.opening.add(key);
     syncHistory();
@@ -1102,7 +1119,7 @@
 
   /** Delete every past conversation of this chat, after asking with how many that is: all of them, not only
       the ones a search shows. The current conversation is not one of them, and neither are the work items'
-      conversations a search in the project's chat shows: those rows stay. */
+      conversations a search in the project's chat shows: those rows stay, and so does the current one's. */
   async function clearHistory() {
     const H = A.history, n = H.total || 0, key = chatKey(), project = A.project, item = A.item;
     if (!H.open || !n) return;
@@ -1118,7 +1135,7 @@
     if (!cleared) return loadHistory();   // some may be gone: show what is left
     H.asked++;                            // a list that was being read meanwhile is out of date
     clearTimeout(H.timer);                // and there is nothing left to search
-    H.list = (H.list || []).filter((c) => pastItem(c) !== item); H.total = 0; H.error = "";
+    H.list = (H.list || []).filter((c) => c.current || pastItem(c) !== item); H.total = 0; H.error = "";
     renderHistory();
   }
 
@@ -1133,7 +1150,7 @@
     let list = [], total = null, error = "";
     try {
       list = (await api().assistant_history(A.project, A.item)).conversations || [];
-      total = list.length;
+      total = list.filter((c) => !c.current).length;   // the past ones: what Clear history deletes
       if (query) list = (await api().assistant_history_search(A.project, query, A.item)).conversations || [];
     } catch (e) { list = []; error = errMsg(e) || "The history couldn't be read."; }
     if (asked !== H.asked || !H.open) return;

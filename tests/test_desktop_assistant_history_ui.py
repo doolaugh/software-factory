@@ -31,6 +31,10 @@ OTHERS = [
     {"id": "e" * 32, "title": "Why does the redirect drop the page?", "created_at": 1748960100, "active_at": 1748961000, "messages": 6, "item_id": "12"},
     {"id": "f" * 32, "title": "Is it rebuilt on every deploy?", "created_at": 1748690000, "active_at": 1748700000, "messages": 3, "item_id": "PROJ-4"},
 ]
+# The conversation of INFO as assistant_history() lists it once something was said in it: ahead of the past ones,
+# and marked. In an item's chat it has that item's id.
+CURRENT = {"id": "9" * 32, "title": "how does a piece drop?", "created_at": 1748964000, "active_at": 1748964060, "messages": 2, "item_id": "",
+           "current": True}
 EMPTY = "No past conversations yet. New chat saves the current one here."
 # What was said in each of them, as far as assistant_history_search() looks: the stub finds a conversation by the
 # words of its title and of this, and this is the `excerpt` it answers with. One is markup, to be shown as text.
@@ -41,6 +45,7 @@ SAID = {
     "d" * 32: "`after_login` now returns the page you asked for before signing in.",
     "e" * 32: "The redirect reads the index before anything is cached.",
     "f" * 32: "Yes: a deploy drops the index and builds it again.",
+    "9" * 32: "One row each tick, and the index of its row goes up by one.",
 }
 # What assistant_history_open() returns: what assistant_open() does, for the conversation that was reopened.
 SHOT = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
@@ -164,6 +169,7 @@ SEEN = """() => {
       title: text(row, ".as-history-title"), date: text(row, ".as-history-date"), count: text(row, ".as-history-count"),
       excerpt: text(row, ".as-history-excerpt"),   // what a search found it by; null in the plain list
       of: text(row, ".as-history-of"),             // the work item it belongs to, on a result from another chat; else null
+      current: text(row, ".as-history-current"),   // "Current" on the conversation the person is in; else null
     })),
     text: document.querySelector("#as-history-list").innerText.trim(),
     spinner: !!view.querySelector(".loading .spinner"), error: text(view, ".dr-note.bad"),
@@ -179,7 +185,7 @@ def open_chat(browser, item="", scheme="light", width=900):
     page.clock.set_fixed_time(NOW)
     page.set_content(f'<body style="margin:0"><div id="host" class="tab-panel" style="height:400px;width:{width}px"></div>')
     page.add_style_tag(path=str(UI / "styles.css"))
-    page.add_script_tag(content=f"const ITEM = {json.dumps(item)}, INFO = {json.dumps(INFO)}, PAST = {json.dumps(PAST)}, ITEM_PAST = {json.dumps(ITEM_PAST)}, OTHERS = {json.dumps(OTHERS)}, SAID = {json.dumps(SAID)}, "
+    page.add_script_tag(content=f"const ITEM = {json.dumps(item)}, INFO = {json.dumps(INFO)}, PAST = {json.dumps(PAST)}, CURRENT = {json.dumps(CURRENT)}, ITEM_PAST = {json.dumps(ITEM_PAST)}, OTHERS = {json.dumps(OTHERS)}, SAID = {json.dumps(SAID)}, "
                                 f"REOPENED = {json.dumps(REOPENED)}, SHOT = {json.dumps(SHOT)};{BRIDGE}")
     page.add_script_tag(path=str(UI / "assistant.js"))
     page.evaluate("(item) => window.Assistant.show('demo', document.querySelector('#host'), { item })", item)
@@ -1457,6 +1463,327 @@ def test_an_items_result_whose_item_has_left_the_factory_says_so_and_stays_in_th
     page.wait_for_function("document.querySelector('#as-history-view').hidden")
     assert page.evaluate("[window.items.length, window.opened, window.panels]") == [1, [["demo", PAST[0]["id"], ""]], []]
     assert page.evaluate(SEEN)["messages"] == NOW_SHOWN
+    page.close()
+
+
+# ---- the current conversation: the first row, marked "Current", which only goes back to it
+
+WITH_CURRENT = "() => { window.past = (project, item) => [{ ...CURRENT, item_id: item }, ...(item ? ITEM_PAST : PAST)]; }"
+# The rows as they are laid out: the box of each row and of its title, its chip and its date and count, and which of
+# the buttons beside a row it has.
+LAID_OUT = """() => [...document.querySelectorAll("#as-history-view [data-history-item]")].map((item) => {
+  const box = (s) => { const b = item.querySelector(s)?.getBoundingClientRect(); return b ? { left: b.left, right: b.right, top: b.top, bottom: b.bottom } : null; };
+  return { id: item.dataset.historyItem, item: (({ left, right, top, bottom }) => ({ left, right, top, bottom }))(item.getBoundingClientRect()),
+           row: box("[data-history-open]"), title: box(".as-history-title"), chip: box(".as-history-current"), meta: box(".as-history-meta"),
+           rename: !!item.querySelector("[data-history-rename]"), delete: !!item.querySelector("[data-history-delete]"),
+           buttons: item.querySelectorAll("button").length };
+})"""
+
+
+def contrast(text, over, under):
+    """How far a chip's text stands out from the chip (WCAG's contrast ratio): `over` is the chip's colour, which lets
+    some of the row `under` it through."""
+    def channels(colour):
+        return [float(n) for n in colour[colour.index("(") + 1:colour.index(")")].replace("/", " ").replace(",", " ").split()]
+
+    def luminance(rgb):
+        r, g, b = ((c / 255 / 12.92) if c / 255 <= 0.04045 else ((c / 255 + 0.055) / 1.055) ** 2.4 for c in rgb[:3])
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b
+    text, over, under = channels(text), channels(over), channels(under)
+    alpha = over[3] if len(over) > 3 else 1
+    behind = [alpha * o + (1 - alpha) * u for o, u in zip(over[:3], under[:3])]
+    lighter, darker = sorted([luminance(text), luminance(behind)], reverse=True)
+    return (lighter + 0.05) / (darker + 0.05)
+
+
+@pytest.mark.parametrize("item, scheme", [("", "light"), ("", "dark"), ("7", "light")])
+def test_the_conversation_the_person_is_in_is_the_first_row_with_a_green_current_chip(browser, item, scheme):
+    past = ITEM_PAST if item else PAST
+    page = open_chat(browser, item=item, scheme=scheme)
+    page.evaluate(WITH_CURRENT)
+    seen = open_history(page, rows=len(past) + 1)
+    assert page.evaluate("window.asked") == [["demo", item]]
+    # As returned: the current one first, with its title, when it was last active and how many messages.
+    assert [row["id"] for row in seen["rows"]] == [CURRENT["id"]] + [c["id"] for c in past]
+    first = seen["rows"][0]
+    assert (first["title"], first["date"], first["count"]) == ("how does a piece drop?", "Jun 3, 3:21 PM", "2 messages")
+    assert first["tag"] == "BUTTON" and first["focusable"] and not first["off"] and first["excerpt"] is None
+    # It alone says "Current", and says what that means; it is not a work item's result.
+    assert [row["current"] for row in seen["rows"]] == ["Current"] + [None] * len(past) and first["of"] is None
+    chip = page.evaluate("""() => { const el = document.querySelector("#as-history-view .as-history-current"), row = el.closest("[data-history-open]");
+      return { classes: [...el.classList], title: el.title, color: getComputedStyle(el).color, background: getComputedStyle(el).backgroundColor,
+               row: getComputedStyle(row).backgroundColor, clipped: el.scrollWidth > el.clientWidth }; }""")
+    assert chip["classes"] == ["f-chip", "ok", "as-history-current"] and chip["title"] == "The conversation you are in"
+    # Green on a green tint, in either scheme, and readable there.
+    red, green, blue = [int(n) for n in chip["color"][4:-1].split(",")]
+    assert green > red and green > blue and chip["color"] == ("rgb(31, 138, 76)" if scheme == "light" else "rgb(76, 195, 138)"), chip
+    assert contrast(chip["color"], chip["background"], chip["row"]) >= 3.5 and not chip["clipped"], chip
+
+    # Between the title and the date, on their line; the date and count end where the other rows' do.
+    rows = page.evaluate(LAID_OUT)
+    current, others = rows[0], rows[1:]
+    assert current["title"]["right"] <= current["chip"]["left"] and current["chip"]["right"] <= current["meta"]["left"], current
+    assert current["row"]["top"] <= current["chip"]["top"] and current["chip"]["bottom"] <= current["row"]["bottom"], current
+    assert abs((current["chip"]["top"] + current["chip"]["bottom"]) - (current["meta"]["top"] + current["meta"]["bottom"])) < 6, current
+    assert all(abs(current["meta"]["right"] - other["meta"]["right"]) < 1 for other in others), rows
+    assert all(abs(current["title"]["left"] - other["title"]["left"]) < 1 for other in others), rows
+    assert current["item"]["bottom"] <= others[0]["item"]["top"] + 0.5 and abs(current["row"]["right"] - current["item"]["right"]) < 1, rows
+    # It has no Rename and no Delete: the row is its only button. The past ones have both.
+    assert (current["rename"], current["delete"], current["buttons"]) == (False, False, 1)
+    assert all(other["rename"] and other["delete"] and other["buttons"] == 3 for other in others)
+    assert page.evaluate("() => [window.pwned ?? null, window.toasts]") == [None, []]
+
+    # Clear history counts the past ones only.
+    page.evaluate("() => { window.answer = false; }")
+    page.click(CLEAR)
+    page.wait_for_function("window.confirms.length === 1")
+    said = "the 1 past conversation of this item and its" if item else "all 3 past conversations of this project and their"
+    assert page.evaluate("window.confirms[0].body") == f"This deletes {said} screenshots from this Mac. The current conversation stays."
+    page.close()
+
+
+def test_a_narrow_panel_keeps_the_current_row_inside_it_and_cuts_its_title_short(browser):
+    page = open_chat(browser, item="7", width=300)
+    page.evaluate("""() => { window.past = () => [{ ...CURRENT, item_id: "7", title: "how does a piece drop when the row under it is full and the one under that is not?" }, ...PAST]; }""")
+    open_history(page, rows=4)
+    rows = page.evaluate(LAID_OUT)
+    for row in rows:
+        for part in ("item", "row", "title", "meta"):
+            assert 0 <= row[part]["left"] < row[part]["right"] <= 300, (part, row)
+        assert row["row"]["left"] <= row["title"]["left"] and row["title"]["right"] <= row["row"]["right"], row
+    current = rows[0]
+    assert current["row"]["left"] <= current["chip"]["left"] < current["chip"]["right"] <= current["row"]["right"], current
+    assert current["row"]["top"] <= current["chip"]["top"] and current["chip"]["bottom"] <= current["row"]["bottom"], current
+    # The title is on one line, cut short with an ellipsis, and the chip is whole.
+    title, chip = page.evaluate("""() => { const t = document.querySelector("[data-history-current] .as-history-title"), c = document.querySelector(".as-history-current");
+      return [{ cut: t.scrollWidth > t.clientWidth, overflow: getComputedStyle(t).textOverflow, height: t.getBoundingClientRect().height },
+              { cut: c.scrollWidth > c.clientWidth, text: c.textContent }]; }""")
+    assert title["cut"] and title["overflow"] == "ellipsis" and title["height"] < 24, title
+    assert chip == {"cut": False, "text": "Current"}
+    assert page.evaluate("document.querySelector('#host').scrollWidth") <= 300
+    page.close()
+
+
+@pytest.mark.parametrize("how", ["click", "keyboard"])
+def test_the_current_row_goes_back_to_the_conversation_where_it_was_and_asks_the_backend_for_nothing(browser, how):
+    page = open_chat(browser)
+    # A conversation longer than the panel, scrolled to somewhere in the middle of it, and a question half typed.
+    page.evaluate("""() => { INFO.events = [...INFO.events, ...Array.from({ length: 40 }, (_, n) => ({ id: `x${n}`, type: "text", v: n + 3, at: 1748964061 + n, text: `Line ${n}.` }))]; INFO.v = 42;
+                             window.past = () => [{ ...CURRENT, messages: 42 }, ...PAST];
+                             window.Assistant.show("demo", document.querySelector("#host")); }""")
+    page.wait_for_function("document.querySelectorAll('#as-convo .msg-agent').length === 41")
+    said = page.evaluate(SEEN)["messages"]
+    assert page.evaluate("() => { const c = document.querySelector('#as-convo'); c.scrollTop = 120; return c.scrollHeight - c.clientHeight; }") > 400
+    page.fill("#as-input", "a half-written question")
+    seen = open_history(page, rows=4)
+    assert seen["rows"][0]["current"] == "Current" and seen["rows"][0]["count"] == "42 messages"
+
+    if how == "click":
+        page.click(row_of(CURRENT))
+    else:
+        page.focus(row_of(CURRENT))
+        page.keyboard.press("Enter")
+    page.wait_for_function("document.querySelector('#as-history-view').hidden")
+    page.wait_for_timeout(50)   # time for a call, had one been made
+    # The view is closed on the conversation as it was: every message, where it was scrolled to, and what was typed.
+    seen = page.evaluate(SEEN)
+    assert not seen["view"] and seen["convo"] and seen["form"] and seen["input"] and seen["expanded"] == "false"
+    assert seen["messages"] == said and seen["rows"] == []
+    assert page.evaluate("document.querySelector('#as-convo').scrollTop") == 120
+    assert page.input_value("#as-input") == "a half-written question" and page.evaluate("document.activeElement.id") == "as-input"
+    # Nothing was reopened, archived or read again, and nothing was said about it.
+    assert calls(page) == [[], [], [], []] and page.evaluate("[window.asked.length, window.sent, window.toasts, window.confirms]") == [1, [], [], []]
+    # The next time the view is opened it is there again.
+    assert open_history(page, rows=4)["rows"][0]["current"] == "Current"
+    page.close()
+
+
+def test_the_current_row_stays_usable_while_the_assistant_is_answering_and_the_others_do_not(browser):
+    page = open_chat(browser)
+    page.evaluate(WITH_CURRENT)
+    answering(page)
+    seen = open_history(page, rows=4)
+    # The line is about the past ones, which are off; the current one is not, and is not described by it.
+    assert seen["why"] == BUSY
+    assert [(row["off"], row["focusable"]) for row in seen["rows"]] == [(False, True)] + [(True, False)] * 3
+    assert page.evaluate("() => [...document.querySelectorAll('[data-history-open]')].map((row) => [row.getAttribute('aria-disabled'), row.getAttribute('aria-describedby')])") \
+        == [["false", None]] + [["true", "as-history-note"]] * 3
+    page.click(row_of(PAST[0]), force=True)
+    page.click(row_of(CURRENT))
+    page.wait_for_function("document.querySelector('#as-history-view').hidden")
+    seen = page.evaluate(SEEN)
+    assert seen["convo"] and seen["messages"] == WAS and page.evaluate("document.querySelector('#as-send').textContent") == "Stop"
+    assert calls(page) == [[], [], [], []] and page.evaluate("window.toasts") == []
+
+    # With no past conversation there is no row the line would be about.
+    page.evaluate("() => { window.past = () => [CURRENT]; }")
+    seen = open_history(page, rows=1)
+    assert seen["why"] is None and not seen["rows"][0]["off"] and seen["rows"][0]["current"] == "Current"
+    page.close()
+
+
+def test_the_current_row_stays_on_when_the_assistant_starts_answering_under_an_open_view(browser):
+    page = open_chat(browser)
+    page.evaluate(WITH_CURRENT)
+    seen = open_history(page, rows=4)
+    assert seen["why"] is None and not any(row["off"] for row in seen["rows"])
+    # The backend refuses to open a past one, as it does when it knows more than the page; the poll after it finds out why.
+    page.evaluate("() => { window.refuse = 'The assistant is still answering. Stop it or wait, then open the other conversation.'; INFO.running = true; }")
+    page.click(row_of(PAST[2]))
+    page.wait_for_function("!document.querySelector('#as-history-note').hidden")
+    page.wait_for_function("document.querySelectorAll('#as-history-view [data-history-open]').length === 4")
+    seen = page.evaluate(SEEN)
+    assert seen["why"] == BUSY and [row["off"] for row in seen["rows"]] == [False, True, True, True]
+    # Once it has finished, every row is usable again.
+    page.evaluate("() => { INFO.running = false; }")
+    page.wait_for_function("document.querySelector('#as-history-note').hidden")
+    assert not any(row["off"] for row in page.evaluate(SEEN)["rows"])
+    page.close()
+
+
+def test_while_a_past_conversation_is_being_opened_the_current_row_is_off_with_the_others(browser):
+    page = open_chat(browser)
+    page.evaluate(WITH_CURRENT)
+    open_history(page, rows=4)
+    page.evaluate("() => { window.holdOpen = new Promise((done) => { window.release = done; }); }")
+    page.click(row_of(PAST[0]))
+    # The conversation is on its way out: its row does not go back to it, even for a click that gets past the disabled button.
+    seen = page.evaluate(SEEN)
+    assert seen["view"] and all(row["off"] for row in seen["rows"]) and seen["why"] is None
+    page.click(row_of(CURRENT), force=True)
+    page.evaluate("(s) => { const row = document.querySelector(s); row.disabled = false; row.click(); }", row_of(CURRENT))
+    assert page.evaluate(SEEN)["view"] and page.evaluate("window.opened.length") == 1
+    page.evaluate("window.release()")
+    page.wait_for_function("document.querySelector('#as-history-view').hidden")
+    assert page.evaluate("window.opened") == [["demo", PAST[0]["id"], ""]] and page.evaluate(SEEN)["messages"] == NOW_SHOWN
+
+    # The one that was opened is the current one the next time, and the one that was current is a past one.
+    page.evaluate("""() => { window.past = () => [{ ...PAST[0], current: true }, { id: CURRENT.id, title: CURRENT.title, created_at: CURRENT.created_at,
+                                                                                    active_at: CURRENT.active_at, messages: 2, item_id: "" }, ...PAST.slice(1)]; }""")
+    seen = open_history(page, rows=4)
+    assert [(row["id"], row["current"]) for row in seen["rows"]] == [(PAST[0]["id"], "Current"), (CURRENT["id"], None), (PAST[1]["id"], None), (PAST[2]["id"], None)]
+    rows = page.evaluate(LAID_OUT)
+    assert [(row["rename"], row["delete"]) for row in rows] == [(False, False)] + [(True, True)] * 3
+    page.close()
+
+
+def test_a_search_finds_the_current_conversation_by_what_was_said_in_it_and_hides_it_when_it_does_not_match(browser):
+    page = open_chat(browser)
+    page.evaluate(WITH_CURRENT)
+    open_history(page, rows=4)
+    # A word said only in it: the one result, with its excerpt and its chip.
+    page.fill(SEARCH, "tick")
+    seen = shown(page, [CURRENT])
+    assert seen["rows"][0]["current"] == "Current" and seen["rows"][0]["excerpt"] == SAID[CURRENT["id"]]
+    assert (seen["rows"][0]["title"], seen["rows"][0]["date"], seen["rows"][0]["count"]) == ("how does a piece drop?", "Jun 3, 3:21 PM", "2 messages")
+    # The excerpt is under the title, the chip and the date, inside the row.
+    row, chip, excerpt = page.evaluate("""() => ["[data-history-open]", ".as-history-current", ".as-history-excerpt"].map((s) => {
+      const b = document.querySelector(`#as-history-view ${s}`).getBoundingClientRect(); return { left: b.left, right: b.right, top: b.top, bottom: b.bottom }; })""")
+    assert chip["bottom"] <= excerpt["top"] + 0.5 and row["left"] <= excerpt["left"] and excerpt["right"] <= row["right"] and excerpt["bottom"] <= row["bottom"]
+    # A word that is also in past ones: it is first among them, and the only one marked. It still has no buttons beside it.
+    page.fill(SEARCH, "index")
+    seen = shown(page, [CURRENT, PAST[0], PAST[1]])
+    assert [row["current"] for row in seen["rows"]] == ["Current", None, None]
+    assert [(row["rename"], row["delete"]) for row in page.evaluate(LAID_OUT)] == [(False, False), (True, True), (True, True)]
+    # A word that is not in it: it is not shown.
+    page.fill(SEARCH, "cached")
+    seen = shown(page, PAST[:1])
+    assert seen["rows"][0]["current"] is None
+    page.fill(SEARCH, "zebra")
+    page.wait_for_function("document.querySelector('#as-history-view .as-history-empty')")
+    assert page.evaluate(SEEN)["text"] == NO_MATCH.format("zebra") and not page.is_disabled(CLEAR)
+    # The box emptied: the whole list, with it first.
+    page.fill(SEARCH, "")
+    seen = shown(page, [CURRENT] + PAST, found=False)
+    assert [row["current"] for row in seen["rows"]] == ["Current", None, None, None]
+
+    # A result that is the current conversation goes back to it like its row in the list, with no call.
+    page.fill(SEARCH, "tick")
+    shown(page, [CURRENT])
+    page.click(row_of(CURRENT))
+    page.wait_for_function("document.querySelector('#as-history-view').hidden")
+    assert page.evaluate(SEEN)["messages"] == WAS and calls(page) == [[], [], [], []]
+    assert page.evaluate("window.searched.map((call) => call[1])") == ["tick", "index", "cached", "zebra", "tick"]
+    page.close()
+
+
+@pytest.mark.parametrize("item", ["", "7"])
+def test_clear_history_deletes_the_past_ones_and_leaves_the_current_row(browser, item):
+    page = open_chat(browser, item=item)
+    page.evaluate("() => { window.past = (project, item) => [{ ...CURRENT, item_id: item }, { ...PAST[0], item_id: item }]; }")
+    open_history(page, rows=2)
+    assert not page.is_disabled(CLEAR)
+    page.click(CLEAR)
+    page.wait_for_function("document.querySelectorAll('#as-history-view [data-history-open]').length === 1")
+    # Asked about the one past conversation, and one call for this chat.
+    assert page.evaluate("window.confirms") == [{"title": "Clear history?", "ok": "Clear history",
+        "body": f"This deletes the 1 past conversation of this {'item' if item else 'project'} and its screenshots from this Mac. The current conversation stays."}]
+    assert calls(page) == [[], [], [["demo", item]], []]
+    # The current row is what is left, so the view does not say that there is nothing, and there is nothing more to clear.
+    seen = page.evaluate(SEEN)
+    assert [(row["id"], row["current"]) for row in seen["rows"]] == [(CURRENT["id"], "Current")] and EMPTY not in seen["text"]
+    assert seen["view"] and seen["error"] is None and page.is_disabled(CLEAR) and page.evaluate("window.toasts") == []
+    # A click that gets past the disabled button asks nothing and clears nothing.
+    page.evaluate("() => { const b = document.querySelector('#as-history-clear'); b.disabled = false; b.click(); }")
+    page.wait_for_timeout(50)
+    assert page.evaluate("[window.confirms.length, window.cleared.length]") == [1, 1]
+    # The row still goes back to the conversation.
+    page.click(row_of(CURRENT))
+    page.wait_for_function("document.querySelector('#as-history-view').hidden")
+    assert page.evaluate(SEEN)["messages"] == WAS
+    page.close()
+
+
+def test_with_the_current_conversation_alone_there_is_one_row_and_nothing_to_clear(browser):
+    page = open_chat(browser)
+    page.evaluate("() => { window.past = () => [CURRENT]; }")
+    seen = open_history(page, rows=1)
+    assert seen["rows"][0]["current"] == "Current" and EMPTY not in seen["text"] and page.is_disabled(CLEAR)
+    radius = page.evaluate("getComputedStyle(document.querySelector('[data-history-current]')).borderRadius")
+    assert radius == "12px"   # the only row, and nothing beside it: it reaches all four corners of the list
+    # Deleting the last past one leaves the same: the count goes to none, and the current row stays.
+    page.click("#as-history-back")
+    page.evaluate("() => { window.past = () => [CURRENT, PAST[1]]; }")
+    open_history(page, rows=2)
+    assert not page.is_disabled(CLEAR)
+    page.click(delete_of(PAST[1]))
+    page.wait_for_function("document.querySelectorAll('#as-history-view [data-history-open]').length === 1")
+    seen = page.evaluate(SEEN)
+    assert [(row["id"], row["current"]) for row in seen["rows"]] == [(CURRENT["id"], "Current")] and page.is_disabled(CLEAR)
+    assert calls(page) == [[], [["demo", PAST[1]["id"], ""]], [], []]
+
+    # A brand-new chat, in which nothing was said, has no current row: with no past one either, the view says so.
+    page.click("#as-history-back")
+    page.evaluate("() => { window.past = () => []; }")
+    seen = open_history(page, rows=0)
+    assert seen["rows"] == [] and seen["text"] == EMPTY and page.is_disabled(CLEAR)
+    page.close()
+
+
+def test_new_chat_under_an_open_view_makes_the_current_row_an_ordinary_one(browser):
+    page = open_chat(browser)
+    page.evaluate(WITH_CURRENT)
+    open_history(page, rows=4)
+    # "New chat" puts the conversation away: it is then in the history, and the new one has nothing said in it.
+    page.evaluate("""() => { window.resets = [];
+      backend.assistant_reset = async (project, item) => {
+        window.resets.push([project, item]);
+        const { current, ...was } = CURRENT;
+        window.past = () => [was, ...PAST];
+      }; }""")
+    page.click("#as-reset")
+    page.wait_for_function("window.asked.length === 2 && !document.querySelector('#as-history-view .loading')")
+    assert page.evaluate("window.resets") == [["demo", ""]] and page.evaluate("window.confirms.length") == 1
+    seen = page.evaluate(SEEN)
+    assert seen["view"] and [row["id"] for row in seen["rows"]] == [CURRENT["id"]] + [c["id"] for c in PAST]
+    assert [row["current"] for row in seen["rows"]] == [None] * 4 and not any(row["off"] for row in seen["rows"])
+    rows = page.evaluate(LAID_OUT)
+    assert all(row["rename"] and row["delete"] and row["buttons"] == 3 for row in rows)
+    assert [row["rename"] for row in page.evaluate(LISTED)][0] == "Rename how does a piece drop?"
+    # It is opened like any past one now: with the call that makes it current again.
+    page.click(row_of(CURRENT))
+    page.wait_for_function("document.querySelector('#as-history-view').hidden")
+    assert page.evaluate("window.opened") == [["demo", CURRENT["id"], ""]]
     page.close()
 
 
