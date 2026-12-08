@@ -199,6 +199,160 @@ def test_failures_go_back_to_the_agent_until_the_gate_passes_then_a_pr_opens(san
     assert kinds.count("checks") == 3 and "review" in kinds and "published" in kinds
 
 
+# ---- an item that targets another branch than the project's base branch (issue 240) ----
+
+def _try_x(sandbox, tmp_path, monkeypatch):
+    """Push a `try-x` branch to the remote whose tip has a commit `main` lacks: a file of its own.
+    Returns a clone of the remote, on that branch."""
+    other = tmp_path / "try-x"
+    _git(tmp_path, "clone", "-q", str(sandbox.remote), str(other))
+    _git(other, "checkout", "-q", "-b", "try-x")
+    (other / "extra.py").write_text("EXTRA = 1\n")
+    _git(other, "add", "-A")
+    _git(other, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "only on try-x")
+    _git(other, "push", "-q", "origin", "try-x")
+    monkeypatch.setattr(workspace, "base_branch", workspace.base_branch)     # the run sets it: put back for the tests that follow
+    return other
+
+
+def test_an_item_with_a_target_branch_is_cloned_from_it_and_its_pull_request_opens_against_it(sandbox, tmp_path, monkeypatch):
+    _try_x(sandbox, tmp_path, monkeypatch)
+    kept, reviewed, seen = {}, [], {}
+    monkeypatch.setattr(factory_run.Run, "upload_artifacts", lambda self: kept.update(self.artifacts))
+
+    async def approve(*args):
+        reviewed.append(args[-1])                    # the diff the reviewer reads: from the gate's fork point
+        return {"verdict": "approve", "summary": "looks right", "findings": []}, {"input_tokens": 50, "output_tokens": 5}
+
+    monkeypatch.setattr(review, "review", approve)
+
+    def fix():
+        seen["extra"] = (sandbox.work / "extra.py").read_text()        # the checkout is try-x's, not main's
+        seen["base"] = workspace.branch_diff()["base"]                  # what the agent's own diff tool compares with
+        sandbox.write(RIGHT)
+
+    item = sandbox.start([fix, lambda: "Fixed add() to return the sum."], target_branch="try-x")
+    assert seen == {"extra": "EXTRA = 1\n", "base": "try-x"}
+    assert item["status"] == store.IN_REVIEW and item["pr_number"] == 7
+    branch = item["branch"]
+    assert sandbox.opened[0]["base"] == "try-x" and sandbox.opened[0]["head"] == branch
+    assert sandbox.branches() == [branch, "main", "try-x"]
+    assert _git(sandbox.remote, "log", "--format=%s", f"try-x..{branch}") == "fix add\n"       # one commit on top of try-x
+    assert _git(sandbox.remote, "log", "--format=%s", f"main..{branch}") == "fix add\nonly on try-x\n"
+
+    # The saved patch and the reviewer's diff hold the agent's change, not what try-x has that main lacks.
+    assert "+    return a + b" in kept["diff.patch"] and "extra.py" not in kept["diff.patch"]
+    assert reviewed and all("calc.py" in diff and "extra.py" not in diff for diff in reviewed)
+    assert "origin/main" not in "\n".join(sandbox.agent.prompts)
+    assert [e["message"] for e in store.list_events("demo", "1") if e["kind"] == "baseline"][-1].endswith("already failing: none")
+
+
+def test_the_review_gate_and_a_rework_of_an_item_with_a_target_branch_use_that_branch(sandbox, tmp_path, monkeypatch):
+    import shutil
+
+    _try_x(sandbox, tmp_path, monkeypatch)
+    store.update_project("demo", approve_before_pr=True)
+    item = sandbox.start([lambda: sandbox.write(RIGHT), lambda: "Fixed add() to return the sum."], target_branch="try-x")
+    assert item["status"] == store.IN_REVIEW and sandbox.opened == [] and item["branch"] in sandbox.branches()
+    assert item["pending_pr"]["base"] == "try-x"
+
+    # Sent back, in a fresh sandbox: the rework clones the target too, and is told to compare with it.
+    shutil.rmtree(sandbox.work)
+    monkeypatch.setattr(factory_run, "repo_ready", False)
+    assert sync.rework(store.get_project("demo"), item, "desktop app", "Name the arguments x and y.")
+    seen = {}
+
+    def rename():
+        seen["extra"] = (sandbox.work / "extra.py").exists()
+        seen["ahead"] = _git(sandbox.work, "log", "--format=%s", "origin/try-x..HEAD")
+        sandbox.write("def add(x, y):\n    return x + y\n", "rename")
+
+    again = sandbox.start([rename, lambda: "Renamed."], target_branch="try-x")
+    task = sandbox.agent.prompts[0]
+    assert seen == {"extra": True, "ahead": "fix add\n"}
+    assert "This is a rework" in task and "the diff against origin/try-x first" in task and "origin/main" not in task
+    assert again["status"] == store.IN_REVIEW and again["branch"] == item["branch"] and again["pending_pr"]["base"] == "try-x"
+    assert _git(sandbox.remote, "log", "--format=%s", f"try-x..{item['branch']}") == "rename\nfix add\n"
+
+
+@pytest.mark.parametrize("applies", [True, False])
+def test_a_retry_of_an_item_with_a_target_branch_is_told_about_that_branch(sandbox, tmp_path, monkeypatch, applies):
+    import shutil
+
+    import boto3
+
+    from urllib.parse import unquote, urlparse
+
+    from factory import config
+    other = _try_x(sandbox, tmp_path, monkeypatch)
+    s3 = boto3.client("s3", region_name=config.REGION)
+    s3.create_bucket(Bucket="artifacts", CreateBucketConfiguration={"LocationConstraint": config.REGION})
+    monkeypatch.setattr(config, "BUCKET_NAME", "artifacts")
+
+    def download(url):                 # the signed links the dispatcher gives the sandbox to an earlier attempt's work
+        path = unquote(urlparse(url).path)
+        return s3.get_object(Bucket="artifacts", Key=path[path.index("runs/"):])["Body"].read().decode()
+
+    monkeypatch.setattr(factory_run, "_download", download)
+    store.update_project("demo", max_fix_iterations=1)
+    failed = sandbox.start([lambda: sandbox.write(WRONG, "start on add"), lambda: "can't see it"], target_branch="try-x")
+    assert failed["status"] == store.FAILED and failed["resume_attempt"] == 1
+    saved = s3.get_object(Bucket="artifacts", Key="runs/demo/1/attempt-1/resume.patch")["Body"].read().decode()
+    assert "calc.py" in saved and "extra.py" not in saved            # the work in hand, from where it left try-x
+
+    if not applies:                    # try-x moves under the kept work: the same lines, changed another way
+        (other / "calc.py").write_text("def add(a, b):\n    # the sum\n    return sum([b, a])\n")
+        _git(other, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "another add")
+        _git(other, "push", "-q", "origin", "try-x")
+    shutil.rmtree(sandbox.work)        # a fresh sandbox
+    monkeypatch.setattr(factory_run, "repo_ready", False)
+    assert sync.requeue(store.get_project("demo"), "1", "retry")
+    item = sandbox.start([lambda: sandbox.write(RIGHT), lambda: "Fixed add()."], target_branch="try-x")
+    task = sandbox.agent.prompts[0]
+    [resumed] = [e["message"] for e in store.list_events("demo", "1") if e["kind"] == "resumed"]
+    assert "You are continuing this issue, not starting it" in task
+    assert "origin/main" not in task and "the base branch" not in task
+    if applies:
+        assert "the diff against origin/try-x before anything else" in task
+        assert "Dependencies were installed for origin/try-x: if that work added any, install them." in task
+        assert "Every check listed passed on origin/try-x, before any change and before the carried-over work was applied." in task
+        assert resumed == "continuing from the work an earlier attempt left"
+    else:
+        assert "Its changes no longer apply to origin/try-x, so the checkout is clean" in task
+        assert resumed == "an earlier attempt's work no longer applies to origin/try-x; it is given to the agent to read"
+    assert item["status"] == store.IN_REVIEW and sandbox.opened[0]["base"] == "try-x"
+
+
+@pytest.mark.parametrize("name", ["-x", "try..x", "try x", "--upload-pack=touch x"])
+def test_an_item_whose_target_branch_is_not_a_branch_name_fails_before_git_is_run(sandbox, monkeypatch, name):
+    ran, real = [], subprocess.run
+    monkeypatch.setattr(subprocess, "run", lambda cmd, *args, **kwargs: ran.append(cmd) or real(cmd, *args, **kwargs))
+    item = sandbox.start([lambda: sandbox.write(RIGHT)], target_branch=name)
+    monkeypatch.setattr(subprocess, "run", real)
+
+    assert item["status"] == store.FAILED and "lock_owner" not in item
+    assert "target branch" in item["error"] and repr(name) in item["error"]
+    assert repr(name) in sandbox.tracker.comments[-1][1] and board.FAILED in sandbox.tracker.issues["1"].labels
+    # No retry in a fresh sandbox would do better, and nothing was cloned: git never saw the name.
+    assert not any("git" in str(cmd) for cmd in ran) and not sandbox.work.exists() and sandbox.agent.prompts == []
+    assert sandbox.branches() == ["main"] and sandbox.opened == []
+    assert store.busy_slots("demo") == 0 and store.finished_sessions() == ["session-1"]
+
+
+def test_an_item_without_a_target_branch_uses_the_projects_base_branch(sandbox, tmp_path, monkeypatch):
+    _try_x(sandbox, tmp_path, monkeypatch)
+    store.update_project("demo", base_branch="try-x")
+    item = sandbox.start([lambda: sandbox.write(RIGHT), lambda: "Fixed add()."])
+    assert item["status"] == store.IN_REVIEW and sandbox.opened[0]["base"] == "try-x" and (sandbox.work / "extra.py").exists()
+
+    # And an item's own target wins over it.
+    store.update_project("demo", base_branch="develop")
+    assert factory_run.Run({"project": store.get_project("demo"), "item": {"item_id": "2", "target_branch": "try-x"},
+                            "lock": {"owner": "s", "fence": 1}}).target == "try-x"
+    assert factory_run.Run({"project": store.get_project("demo"), "item": {"item_id": "2", "target_branch": None},
+                            "lock": {"owner": "s", "fence": 1}}).target == "develop"
+
+
 def test_nothing_is_pushed_when_the_checks_never_pass(sandbox):
     store.update_project("demo", max_fix_iterations=2)
     item = sandbox.start([lambda: sandbox.write(WRONG)] + [lambda: "I think it's fine"] * 5)

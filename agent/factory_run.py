@@ -46,7 +46,7 @@ import urllib.request
 import boto3
 from strands.types.exceptions import MaxTokensReachedException
 
-from factory import board, config, filing, metrics, planner, secrets, store, sync, trackers
+from factory import board, config, filing, metrics, planner, secrets, store, sync, target, trackers
 from factory.config import project_setting
 from factory.trackers.github import GitHub, repo_from_url
 
@@ -230,6 +230,17 @@ class Run:
 
     def setting(self, key: str):
         return project_setting(self.project, key)
+
+    @property
+    def target(self) -> str:
+        """The branch this run clones and opens its pull request against: the item's own target branch,
+        or the project's base branch. The item's comes from the table and goes into git commands, so a
+        name that isn't a valid branch ends the run here instead of reaching git."""
+        name = self.item.get("target_branch")
+        if name and not target.valid(name):
+            raise GaveUp(f"the item's target branch is not a valid git branch name: {str(name)[:200]!r}. "
+                         f"Fix the issue's `{target.PREFIX}<branch>` label")
+        return target.of(self.project, self.item)
 
     def fetch_dependencies(self) -> None:
         """Start downloading the project's dependency cache through the link the dispatcher signed, to a file
@@ -438,7 +449,7 @@ class Run:
             return
         self.resumed = {"applied": applied, "note": note.strip(), "error": str(self.item.get("resume_reason") or "")}
         self.note("resumed", "continuing from the work an earlier attempt left" if applied
-                  else "an earlier attempt's work no longer applies to the base branch; it is given to the agent to read",
+                  else f"an earlier attempt's work no longer applies to origin/{workspace.base_branch}; it is given to the agent to read",
                   attempt=self.resume_links.get("attempt"), applied=applied)
 
     async def ask(self, agent, prompt: str, steerable: bool = False, notice: bool = True) -> str:
@@ -577,9 +588,9 @@ def _task_prompt(run: Run, pack: str, check_list: list, source: str, baseline_re
             + (f"Everything it had changed is already in the checkout, as the commit \"{CARRIED_OVER}\". None of it was "
                f"verified: read `git show --stat HEAD` and the diff against origin/{workspace.base_branch} before anything else, "
                "keep what is sound, and fix or remove what isn't. Don't redo work that is already there. Dependencies were "
-               "installed for the base branch: if that work added any, install them."
+               f"installed for origin/{workspace.base_branch}: if that work added any, install them."
                if earlier["applied"] else
-               f"Its changes no longer apply to the base branch, so the checkout is clean; they are in "
+               f"Its changes no longer apply to origin/{workspace.base_branch}, so the checkout is clean; they are in "
                f"`{workspace.WORKSPACE_ROOT.parent / 'earlier-attempt.patch'}` to read and take from.")
             + (f"\n\nIts progress note:\n\n<progress-note>\n{earlier['note'][:8000]}\n</progress-note>" if earlier["note"]
                else "\n\nIt left no progress note.")
@@ -1195,6 +1206,7 @@ async def run(payload: dict) -> None:
     factory_tools.progress_note, factory_tools.follow_up, factory_tools.follow_up_allowed = "", None, False
     factory_tools.last_checks = None      # what an earlier run's run_checks found is never this run's
     try:
+        base = task.target                 # checked before anything is fetched: an invalid name never reaches git
         task.phase("setup", "cloning the repo and installing dependencies")
         # Before the clone, and beside it: by the time the checkout says whether this is the archive it needs, it is here.
         task.fetch_dependencies()
@@ -1203,7 +1215,7 @@ async def run(payload: dict) -> None:
         os.environ["REPO_URL"] = task.project["repo_url"]
         rework = task.item.get("rework") or {}
         await asyncio.to_thread(
-            workspace.ensure_repo, task.project["repo_url"], task.setting("base_branch"), task.item.get("title") or "",
+            workspace.ensure_repo, task.project["repo_url"], base, task.item.get("title") or "",
             # Unique per attempt, so a retry never collides with a branch an earlier attempt pushed.
             f"factory/{_slug(task.item_id, 20)}-{_slug(task.item.get('title') or '')}-a{task.fence}",
             rework.get("branch") or task.item.get("branch") if rework else None, False)
