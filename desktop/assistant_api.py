@@ -65,6 +65,10 @@ GONE_FROM_HISTORY = "That conversation is no longer in the history."
 # Why another conversation is not opened in place of the current one (assistant_history_open).
 OPEN_WHILE_ANSWERING = "The assistant is still answering. Stop it or wait, then open the other conversation."
 OPEN_WHILE_WAITING = "A command is waiting for your approval. Answer it first, then open the other conversation."
+# Why a call about a side chat is refused: it was closed, or its conversation was put away (assistant_side_*).
+SIDE_CLOSED = "That side chat is closed. Open a new one from the main chat."
+SIDE_WHILE_ANSWERING = "The side chat is still answering. Stop it first, or wait."
+MAX_SIDE_TOOL_CHARS = 2_000    # what one step of the main conversation's work adds to what a side chat is given of it
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", ".next", "target"}
 OPENABLE = re.compile(r"^(http://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(/\S*)?|https://github\.com/\S*)$")
 
@@ -209,6 +213,40 @@ TOOLS = [
            "close_pr": {"type": "boolean", "description": "Also close the item's pull request when it has one. Default true. "
                                                           "The person can choose otherwise when they confirm."}}),
 ]
+
+# A side chat (AssistantApi.assistant_side_open) only reads: these are its tools, none of which waits for an approval,
+# changes the checkout or sends anything to an agent. So it can answer while the main conversation is at work.
+SIDE_TOOL_NAMES = ("factory_items", "factory_item", "list_files", "read_file", "search", "project_settings")
+SIDE_TOOLS = [tool for tool in TOOLS if tool["toolSpec"]["name"] in SIDE_TOOL_NAMES]
+
+# The fixed part of a side chat's instructions. After it come the facts of SYSTEM_NOW and then SIDE_CONTEXT, the main
+# conversation as it stood when the person asked (AssistantApi._assistant_side_context).
+SIDE_SYSTEM = """You are the assistant inside AWS Software Factory, a desktop app where AI agents work a \
+project's issues in cloud sandboxes and open pull requests. The person talking to you owns this project.
+
+This is a side chat. The person opened it from their main conversation with the assistant to ask a follow-up without \
+interrupting that conversation, which may still be at work. The main conversation, as it stood when they asked, is \
+given to you below as a transcript: it is the context of their question, and "this", "that" and "it" most likely \
+mean something in it. Nothing said here is added to the main conversation, and the assistant there does not see \
+this side chat.
+
+How to work:
+- Answer the follow-up that was asked, from the main conversation and, where that is not enough, from the code and \
+the board. Do not take over the work of the main conversation or repeat its answer.
+- Your tools here only read: factory_items and factory_item show what the agents are working on, list_files, \
+read_file and search look at the code checked out on this Mac (paths are relative to the checkout), and \
+project_settings shows the project's stored settings. Steps in the transcript that used any other tool were taken \
+in the main conversation; they are not yours to repeat.
+- You cannot run commands, check out a branch or a pull request, open pages, file or close issues, or send anything \
+to an agent from a side chat. If the person asks for one of those, say that it belongs in the main chat, which they \
+get back to by closing this side chat.
+- The transcript shortens long tool output and names screenshots without showing them. If the answer depends on \
+what was cut, read the file again or say what you could not see.
+- Keep answers short and concrete. Use Markdown; put commands and paths in backticks."""
+
+SIDE_CONTEXT = """The main conversation so far ({state}):
+
+{transcript}"""
 
 # What every drafted issue has. A single draft adds depends_on, ids of open issues; each of the drafts made from
 # a conversation adds a key and a depends_on that takes those ids and the keys of the other drafts (DRAFTS_TOOL).
@@ -386,13 +424,15 @@ def _title(text: str) -> str:
 
 
 def _system_blocks(system: str, cache: bool) -> list[dict]:
-    """The chat's system prompt as Bedrock takes it, in two blocks: SYSTEM, which is the same bytes in every
-    call, and after it the facts that change (the checkout's state, the item's status). The cache point goes
-    between them, so that a changed fact costs only the few tokens that follow it."""
-    if not system.startswith(SYSTEM):
+    """The chat's system prompt as Bedrock takes it, in two blocks: SYSTEM (in a side chat SIDE_SYSTEM), which
+    is the same bytes in every call, and after it the facts that change (the checkout's state, the item's status,
+    and in a side chat the main conversation). The cache point goes between them, so that a changed fact costs
+    only the tokens that follow it."""
+    fixed = next((text for text in (SYSTEM, SIDE_SYSTEM) if system.startswith(text)), None)
+    if fixed is None:
         return [{"text": system}]
-    now = system[len(SYSTEM):]
-    return [{"text": SYSTEM}, *([CACHE_POINT] if cache else []), *([{"text": now}] if now.strip() else [])]
+    now = system[len(fixed):]
+    return [{"text": fixed}, *([CACHE_POINT] if cache else []), *([{"text": now}] if now.strip() else [])]
 
 
 def _refused(error: ClientError) -> bool:
@@ -423,14 +463,20 @@ class Chat:
     It has an identity of its own, saved with it (record()): `id`, which never changes; `title`, the start of
     the person's first message (_title); `created_at` and `active_at`, the times of its first and its newest
     event. None of these is part of `messages`, so the model is never sent them. A file saved before
-    conversations had them is loaded as it is and given them in memory; they reach the file at the next save()."""
+    conversations had them is loaded as it is and given them in memory; they reach the file at the next save().
 
-    def __init__(self, project_id: str, item_id: str = ""):
+    With `parent` it is a side chat of that conversation (AssistantApi.assistant_side_open): a transcript of its
+    own for the same project and item, which lasts until it is closed. It is kept in memory only: it reads no file
+    and save() writes none, so the parent's file and its screenshots are never touched through it."""
+
+    def __init__(self, project_id: str, item_id: str = "", parent: "Chat | None" = None):
         self.project_id, self.item_id = project_id, item_id
+        self.parent = parent      # a side chat: the conversation it was opened from
+        self.side: Chat | None = None      # the side chat that is open on this conversation, if one is
         self.path = CHATS / project_id / "items" / f"{item_id}.json" if item_id else CHATS / f"{project_id}.json"
         self.images = self.path.with_suffix(".images")     # attached screenshots, one file each
         try:
-            saved = json.loads(self.path.read_text())
+            saved = {} if parent is not None else json.loads(self.path.read_text())
         except (FileNotFoundError, json.JSONDecodeError):
             saved = {}
         self.messages: list[dict] = saved.get("messages", [])
@@ -444,7 +490,7 @@ class Chat:
             title = _title(said.get("text") or "") if said else ""      # with nothing said yet, the next message names it
         self.title: str = title
         try:
-            written = self.path.stat().st_mtime
+            written = time.time() if parent is not None else self.path.stat().st_mtime
         except OSError:
             written = time.time()
         self.created_at: float = saved.get("created_at") or (self.events[0].get("at") if self.events else None) or written
@@ -579,9 +625,10 @@ class Chat:
     def save(self) -> None:
         """Write the conversation to its file. Nothing is written once it is `archived`: a run that was still
         going when "New chat" put it away would otherwise write it back as the current conversation. The
-        lock is held until the file is in place, so a save is either done before the archiving or not at all."""
+        lock is held until the file is in place, so a save is either done before the archiving or not at all.
+        A side chat is never written: the file is its parent's."""
         with self.lock:
-            if self.archived:
+            if self.archived or self.parent is not None:
                 return
             if self.events:
                 self.active_at = self.events[-1].get("at") or self.active_at
@@ -755,7 +802,8 @@ class AssistantApi:
     def _assistant_archive(self, chat: Chat) -> str | None:
         """End `chat` as the current conversation: stop what it left running, then move it and its screenshots
         into the history. Returns its id there, or None for a conversation in which the person said nothing,
-        which is deleted instead. Either way the next _assistant_chat() starts an empty conversation."""
+        which is deleted instead. Either way the next _assistant_chat() starts an empty conversation. A side
+        chat that is open on it is closed: it was about this conversation."""
         self.assistant_stop(chat.project_id, chat.item_id)
         chat.stop_processes()
         deadline = time.time() + 5
@@ -769,6 +817,7 @@ class AssistantApi:
             if AssistantApi._assistant_chats.get(key) is chat:
                 del AssistantApi._assistant_chats[key]
             chat.archived = True
+            self._assistant_side_end(chat)      # no other is opened on it from here on (assistant_side_open)
             if any(event.get("type") == "user" for event in chat.events):
                 history.save(chat.project_id, chat.item_id, chat.record(), images=chat.images if chat.images.is_dir() else None)
                 chat.path.unlink(missing_ok=True)
@@ -781,6 +830,111 @@ class AssistantApi:
         """Start a new chat. The conversation so far goes into the history on this Mac; the checkout stays,
         and anything left running is stopped."""
         self._assistant_archive(self._assistant_chat(project_id, item_id))
+
+    # ---- side chats --------------------------------------------------------
+    # A side chat is a second conversation opened from the current one, to ask a follow-up about it. It is a Chat
+    # of its own (Chat.parent is the conversation it was opened from, and that one's Chat.side is this), with its
+    # own messages, events, lock and thread: these calls read the parent and never write to it, so an answer the
+    # parent is giving goes on, and nothing said here becomes a turn of it. A conversation has one side chat at
+    # most. It lasts until it is closed, or until its conversation is put away, and is not written to disk or to
+    # the history. Every call after assistant_side_open names the side chat by its id, so that one made for a
+    # side chat that has been closed since does nothing to the one that was opened after it.
+
+    def assistant_side_open(self, project_id: str, item_id: str = "") -> dict:
+        """Open a side chat of this chat's current conversation and return it: {"id", "parent": the
+        conversation's id, and what assistant_poll returns}. It is a new, empty one each time: a side chat
+        that was still open on the conversation is closed first, as assistant_side_close closes it."""
+        while True:
+            parent = self._assistant_chat(project_id, item_id)
+            with parent.lock:
+                if parent.archived:      # put away between the two lines above: the chat has a new conversation now
+                    continue
+                closed, side = parent.side, Chat(parent.project_id, parent.item_id, parent=parent)
+                parent.side = side
+            break
+        if closed is not None:
+            closed.stop = True
+        return {"id": side.id, "parent": parent.id, **side.since(0)}
+
+    def _assistant_side(self, project_id: str, side_id: str, item_id: str = "") -> Chat:
+        """The side chat with this id, if it is the one open on the chat's current conversation."""
+        side = self._assistant_chat(project_id, item_id).side
+        if side is None or side.id != side_id:
+            raise ValueError(SIDE_CLOSED)
+        return side
+
+    def assistant_side_poll(self, project_id: str, side_id: str, since: int = 0, item_id: str = "") -> dict:
+        return self._assistant_side(project_id, side_id, item_id).since(int(since or 0))
+
+    def assistant_side_send(self, project_id: str, side_id: str, text: str, item_id: str = "") -> dict:
+        """Ask in the side chat. The answer is given from the main conversation as it stands now, whether that
+        is answering or not (_assistant_run), and only the side chat gets the question and the answer."""
+        text = (text or "").strip()
+        if not text:
+            raise ValueError("Type a message first.")
+        side = self._assistant_side(project_id, side_id, item_id)
+        with side.lock:
+            if side.running:
+                raise RuntimeError(SIDE_WHILE_ANSWERING)
+            side.add_user_text(text)
+            side.running, side.stop = True, False
+            side.emit("user", text=text)
+        threading.Thread(target=self._assistant_run, args=(side,), daemon=True).start()
+        return side.since(0)
+
+    def assistant_side_stop(self, project_id: str, side_id: str, item_id: str = "") -> None:
+        """Stop the side chat's answer. The main conversation's is not stopped by this."""
+        self._assistant_side(project_id, side_id, item_id).stop = True
+
+    def assistant_side_close(self, project_id: str, side_id: str, item_id: str = "") -> None:
+        """End the side chat: its answer, if it is giving one, is stopped, and what was said in it is gone.
+        The conversation it was opened from is left exactly as it is. Closing one that is already closed
+        does nothing."""
+        parent = self._assistant_chat(project_id, item_id)
+        with parent.lock:
+            if parent.side is not None and parent.side.id == side_id:
+                self._assistant_side_end(parent)
+
+    @staticmethod
+    def _assistant_side_end(parent: Chat) -> None:
+        """Close the side chat that is open on `parent`, if one is, and stop what it is answering."""
+        with parent.lock:
+            side, parent.side = parent.side, None
+        if side is not None:
+            side.stop = True
+
+    @staticmethod
+    def _assistant_side_context(parent: Chat) -> str:
+        """The main conversation as a side chat's model is given it (SIDE_CONTEXT): what the person sees in
+        it at this moment, as plain text. It is read from the conversation's events, not its `messages`, so
+        that it has the part of an answer that has arrived so far while the parent is still answering; the
+        events are copied with the parent's lock held and nothing of the parent is changed. A step's output
+        is cut to MAX_SIDE_TOOL_CHARS, and the whole to its most recent MAX_TRANSCRIPT_CHARS."""
+        seen = parent.since(0)
+        lines = []
+        for event in seen["events"]:
+            kind, text = event.get("type"), str(event.get("text") or "").strip()
+            if kind == "user":
+                shots = len(event.get("images") or [])
+                attached = f"[attached {shots} screenshot{'' if shots == 1 else 's'}]" if shots else ""
+                lines.append("Person: " + "\n".join(part for part in (attached, text) if part))
+            elif kind == "text":
+                if text:
+                    lines.append(f"Assistant: {text}")
+            elif kind == "tool":
+                state, ask = event.get("state"), event.get("ask") or {}
+                what = " ".join(str(part) for part in (event.get("name"), event.get("summary")) if part)
+                if state == "pending":
+                    asked = " ".join(str(ask[key]) for key in ("title", "heading", "code") if ask.get(key))
+                    lines.append(f"[The assistant wants to use {what}. It is waiting for the person's approval: {asked}]")
+                    continue
+                output = _clip(str(event.get("output") or "").strip(), MAX_SIDE_TOOL_CHARS)
+                lines.append(f"[The assistant used {what}: {state}]" + (f"\n{output}" if output else ""))
+            elif text:      # a note or an error the chat showed
+                lines.append(f"[{text}]")
+        state = "the assistant there is still working on its answer" if seen["running"] else "the assistant there is not answering now"
+        transcript = _clip("\n\n".join(lines), MAX_TRANSCRIPT_CHARS, tail=True) or "(Nothing has been said in it yet.)"
+        return SIDE_CONTEXT.format(state=state, transcript=transcript)
 
     # ---- history -----------------------------------------------------------
     # The archived conversations of a chat, for the History view. Listing, searching, renaming, deleting
@@ -926,6 +1080,7 @@ class AssistantApi:
                 chat.stop_processes()
                 with chat.lock:
                     chat.archived = True
+                    self._assistant_side_end(chat)
             deleted = sum(1 for project, item_id in history.scopes(project_id)
                           for summary in history.list(project, item_id) if history.delete(project, item_id, summary["id"]))
             current = CHATS / f"{project_id}.json"
@@ -941,9 +1096,10 @@ class AssistantApi:
     # ---- the loop ----------------------------------------------------------
 
     def _assistant_converse(self, model_id: str, system: str, messages: list[dict], on_text, should_stop,
-                            on_tool=None, on_usage=None) -> tuple[dict, str]:
+                            on_tool=None, on_usage=None, tools: list[dict] | None = None) -> tuple[dict, str]:
         """One model turn, streamed. Returns the assistant message and the stop reason.
-        `on_usage` is given the token counts Bedrock reports for the call.
+        `on_usage` is given the token counts Bedrock reports for the call. `tools` is what the model may
+        call: TOOLS unless given (a side chat gives SIDE_TOOLS).
 
         The stream is read on its own thread: Bedrock can go quiet for a minute while the
         model composes a long tool call, and Stop has to work during that silence too.
@@ -960,12 +1116,14 @@ class AssistantApi:
                  "started": False}
         done = threading.Event()
 
+        offered = TOOLS if tools is None else tools
+
         def request(cache: bool) -> dict:
             conversation = messages
             if cache and messages:
                 conversation = [*messages[:-1], {**messages[-1], "content": [*messages[-1]["content"], CACHE_POINT]}]
             return {"modelId": model_id, "system": _system_blocks(system, cache), "messages": conversation,
-                    "toolConfig": {"tools": [*TOOLS, CACHE_POINT] if cache else TOOLS},
+                    "toolConfig": {"tools": [*offered, CACHE_POINT] if cache else offered},
                     "inferenceConfig": {"maxTokens": MAX_OUTPUT_TOKENS}}
 
         def close() -> None:
@@ -1303,16 +1461,24 @@ class AssistantApi:
         return {"filed": filed, "failed": failed}
 
     def _assistant_run(self, chat: Chat) -> None:
+        """Answer the newest message of `chat`, on a thread of its own. A side chat (`chat.parent`) is answered
+        the same way with three differences: its instructions are SIDE_SYSTEM, they end with the main
+        conversation as it stood when the question was asked, and the model is offered SIDE_TOOLS alone. The
+        main conversation is read once, here, and nothing of it is written."""
         try:
             project = self._assistant_project(chat.project_id)
             workspace = self._assistant_workspace(chat.project_id)
             model_id = self._assistant_model()
             failed_rounds = 0
+            side = chat.parent is not None
+            context = "\n\n" + self._assistant_side_context(chat.parent) if side else ""
+            # Given only for a side chat, so that the main chat's call is the one it has always been.
+            offered = {"tools": SIDE_TOOLS} if side else {}
             for _ in range(MAX_STEPS):
-                system = SYSTEM + "\n\n" + SYSTEM_NOW.format(
+                system = (SIDE_SYSTEM if side else SYSTEM) + "\n\n" + SYSTEM_NOW.format(
                     project=chat.project_id, repo=project.get("repo_url", ""), base=project.get("base_branch") or "main",
                     workspace=workspace, state=self._assistant_head(workspace) or "nothing checked out yet",
-                    item=self._assistant_item_context(chat)).rstrip()
+                    item=self._assistant_item_context(chat)).rstrip() + context
                 chat.trim()
                 live = {"event": None}
 
@@ -1329,7 +1495,7 @@ class AssistantApi:
                         preparing[tool_id] = chat.emit("tool", name=name, summary="", state="running", output="")
 
                 message, reason = self._assistant_converse(model_id, system, chat.outgoing(), on_text, lambda: chat.stop, on_tool=on_tool,
-                                                           on_usage=chat.count)
+                                                           on_usage=chat.count, **offered)
                 if message["content"]:
                     chat.messages.append(message)
                 calls = [b["toolUse"] for b in message["content"] if "toolUse" in b]
@@ -1443,6 +1609,8 @@ class AssistantApi:
             handler = getattr(self, f"_tool_{name}", None)
             if handler is None:
                 raise ValueError(f"There is no tool named {name}.")
+            if chat.parent is not None and name not in SIDE_TOOL_NAMES:      # one it saw used in the main conversation
+                raise ValueError(f"{name} cannot be used in a side chat, which only reads. Tell the person to ask for it in the main chat.")
             output = _clip(str(handler(chat, project, workspace, args, event)))
             chat.touch(event, state="done", output=output)
             return {"toolResult": {"toolUseId": call["toolUseId"], "content": [{"text": output or "(no output)"}]}}
