@@ -70,6 +70,10 @@ depends on, and the dispatcher holds a task until everything it depends on
 has merged.
 Independent tasks run in parallel.
 
+A PRD that carries a `base:<branch>` label files every sub-task with the same
+label, so the whole plan is worked against that branch; see
+[Working on a branch other than the base branch](#working-on-a-branch-other-than-the-base-branch).
+
 By default the sub-tasks are created with the `factory:proposed` label and
 wait for a person: edit or close any you disagree with, then comment
 `/factory approve` on the PRD. Pass `--auto-approve-plans` when adding the
@@ -530,6 +534,110 @@ under an issue's Relationships; in Jira, a link of the 'is blocked by' kind;
 in Linear, the **Blocked by** relation. Issues that were waiting because of
 such a line when this changed were linked in the tracker once, the first time
 their project was synced, so they go on waiting.
+
+### Working on a branch other than the base branch
+
+Every project has one base branch (`base_branch`), and by default all work
+starts from it and is merged into it. To keep a piece of work away from it,
+an experiment say, put the label `base:<branch>` on the issue, next to the
+`factory` label: `base:try-x` for the branch `try-x`. The factory then works
+that issue against `try-x`:
+
+- the agent starts from `try-x`, not from the base branch;
+- the pull request is opened against `try-x`. Whoever merges it (you, **Merge
+  all**, or the factory with `auto_merge` on) merges it into `try-x`, never
+  into the base branch;
+- when the pull request is merged, the item is done and the factory closes
+  the issue itself. GitHub only closes an issue for a merge into the
+  repository's default branch;
+- a merge conflict is a conflict with `try-x`, and the agent that resolves it
+  merges `try-x` in.
+
+The item's card shows the branch as a chip (`→ try-x`), and its panel lists it
+as **Target branch**.
+
+**No label, nothing changes.** An issue without a `base:` label targets the
+project's base branch, exactly as before. So does one whose label names the
+base branch itself.
+
+**Any tracker.** It is an ordinary label, read the same way from GitHub, Jira
+and Linear. It has to start with `base:`, in lower case, and what follows is
+the branch name.
+
+**A branch that doesn't exist yet** is created for you. The first agent to
+need it creates it on GitHub from the project's base branch as that is at the
+time, and the item's history says so:
+
+```
+created branch `try-x` from `main`: it did not exist
+```
+
+If the branch can't be created (the factory's token may not push it, say),
+the attempt fails and the item says why.
+
+**Dependencies across branches.** An issue still waits for the issues it is
+linked to in the tracker. What changes is when a blocker counts as finished:
+when its merged work is on the branch the waiting issue targets.
+
+- Two issues that target the same branch wait for each other as they always
+  did.
+- A blocker merged into another branch is not enough. An issue for the base
+  branch that waits for one merged into `try-x` stays queued, and its card
+  names the branch the blocker landed on:
+  `waiting on #12 (merged into try-x)`. Its panel says what it takes ("this
+  starts only once try-x has been merged into main"), and the blocker's row
+  under **Depends on** reads "merged into try-x". It works the same the other
+  way round: an issue for `try-x` waits for a blocker merged into the base
+  branch until the base branch has been merged into `try-x`.
+- The factory looks on GitHub for the blocker's work on each pass over the
+  queue, so the waiting issue starts a minute or two after the work arrives.
+- A blocker that was not merged (its issue was closed by hand, or it is a
+  finished PRD), and one the factory isn't working on, count as finished as
+  before, whatever the branches.
+
+**PRDs.** A PRD with a `base:<branch>` label is planned from that branch, and
+each sub-task is filed with the same label, so the sub-tasks' pull requests
+all go into it. A sub-task's label is its own from then on: you can change it
+in the tracker before work on that sub-task starts.
+
+**A label the factory can't follow** keeps the item from starting. That is an
+issue with two different `base:` labels, or one whose label doesn't name a
+valid git branch (a space in it, for example). The item stays queued and is
+not failed. Its card shows a **bad target label** chip, and the chip's
+tooltip and the item's panel say why: "It has two target labels (base:try-x,
+base:try-y). Keep one." Fix the label in the tracker and the next sync
+releases it.
+
+**Changing the label after work has started does not move the work.** Until
+then the item follows the label: change or remove it, and the next sync
+changes the item's target. Work has started once an agent has picked the item
+up, or the item has a branch or a pull request (open, or waiting for you at
+the review gate). From then on the target stays what it was, through reworks
+too. An attempt that failed with nothing pushed has not started anything, so
+a retry of it follows the label again.
+
+**Filing an issue for a branch.** The new-issue form has an optional **Target
+branch** field under **Depends on**. Leave it empty to work against the base
+branch, whose name it shows; type a branch name and the issue is filed with
+the `base:<branch>` label already on it. A name that isn't a valid branch name
+is refused and nothing is filed. The Assistant can do the same: when you ask
+it to file work for a branch, its `create_issue` tool passes the branch as
+`target_branch`, and the card you confirm shows the target branch above the
+description. On an issue that already exists, add the label in the tracker.
+
+**Promotion is done by hand.** The factory never merges the experiment branch
+into the base branch. When the experiment is good, do it on GitHub: open a
+pull request from `try-x` into the base branch and merge it, with any merge
+method, or merge it yourself and push. Issues for the base branch that were
+waiting for work on `try-x` start once the factory sees it there. It
+recognises a base branch that contains the blocker's merge commit, and a pull
+request from `try-x` into the base branch that was merged after the blocker's
+own. It cannot recognise a squash or a rebase made outside a pull request;
+remove the dependency link in the tracker to release an issue that waits on
+one.
+
+The dependency cache is not saved by runs for another branch; see
+[Caching dependencies between runs](#caching-dependencies-between-runs).
 
 ### A task too big for its budget
 
@@ -1082,7 +1190,12 @@ restore yet. Once its install has succeeded, the run saves what was installed
 in the background, while the agent is already working, and nothing waits for
 that. The same happens again whenever the dependencies on the base branch
 change (a new lockfile, say). Only a run that starts from the base branch
-saves; a rework of an open pull request never does.
+saves; a rework of an open pull request never does. Neither does a run for
+an issue that targets another branch with a `base:<branch>` label (see
+[Working on a branch other than the base branch](#working-on-a-branch-other-than-the-base-branch)):
+only runs targeting the project's base branch save the cache. Such a run
+still restores from the cache when its branch needs exactly the dependencies
+that were saved, and installs as usual when it doesn't.
 
 **Did a run use the cache?** Open the item and look at its **History** (or
 run `cloudagent factory show <project> <item>`). Every run on a task writes
@@ -1182,4 +1295,6 @@ deploy/factory.yaml     the CloudFormation stack
 cli/factory.py          `cloudagent factory ...`
 desktop/factory_api.py  the desktop app's Factory view (UI in desktop/ui/factory.js)
 tests/                  pytest; `pip install -e '.[dev]' && pytest`
+```
+ests/                  pytest; `pip install -e '.[dev]' && pytest`
 ```
