@@ -35,6 +35,12 @@ window.pywebview = { api: new Proxy(backend, { get: (t, k) => t[k] || (async () 
 """
 POLL = 5_000
 OFFLINE, MESSAGE, TRY_AGAIN = "#f-offline", "#f-offline-msg", '#f-offline [data-f="reload"]'
+# How the "Try again" button looks: while its check is out it is disabled and spins beside "Checking…".
+LOADING = """(selector) => {
+  const el = document.querySelector(selector);
+  return { label: el.textContent.trim(), spinner: !!el.querySelector(".spinner"), busy: el.getAttribute("aria-busy") === "true",
+           disabled: el.matches(":disabled") };
+}"""
 
 
 def open_factory(browser, overview=OVERVIEW):
@@ -88,7 +94,8 @@ def test_try_again_and_a_refresh_after_an_action_run_at_once_while_a_poll_is_out
 
     page.click(TRY_AGAIN)
     assert asked(page) == before + 2                 # asked at the click, not when the poll returns
-    assert page.inner_text(MESSAGE) == "Checking…"   # and the screen says that it is checking
+    assert page.inner_text(MESSAGE) == "Checking…"   # and the screen says that it is checking, as does the button
+    assert page.evaluate(LOADING, TRY_AGAIN) == {"label": "Checking…", "spinner": True, "busy": True, "disabled": True}
     page.evaluate("void window.Factory.refresh()")      # what the app does once something changed the factory's work
     assert asked(page) == before + 3
     page.clock.run_for(2 * POLL)
