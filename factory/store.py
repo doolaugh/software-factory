@@ -94,6 +94,10 @@ def unfinished_deps(item: dict, by_id: dict) -> list[str]:
 
 _handles = threading.local()     # each thread's own table handle: a boto3 resource is not safe to share between threads
 _current = object()              # replaced by reset(): a handle made before that is not used again, on any thread
+# A botocore Config for every table handle this process makes from now on (timeouts, attempts), or None for boto's own.
+# The Lambdas, the sandbox and the CLI leave it None. The desktop app sets it (desktop/factory_api.py), because a person
+# is waiting for its answer. Like the config: set it first, then call reset().
+CLIENT_CONFIG = None
 
 
 def table():
@@ -101,7 +105,8 @@ def table():
     and again after `reset()`, whichever thread called that."""
     current = _current      # read before the config: a handle built while the config is being changed is from before the reset that follows
     if getattr(_handles, "made_for", None) is not current:
-        _handles.table = boto3.resource("dynamodb", region_name=config.REGION).Table(config.TABLE_NAME)
+        limits = {"config": CLIENT_CONFIG} if CLIENT_CONFIG is not None else {}     # nothing set: the call is the one it always was
+        _handles.table = boto3.resource("dynamodb", region_name=config.REGION, **limits).Table(config.TABLE_NAME)
         _handles.made_for = current
     return _handles.table
 

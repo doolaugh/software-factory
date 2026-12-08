@@ -22,6 +22,7 @@ from decimal import Decimal
 from urllib.parse import quote
 
 import boto3
+from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
 from factory import board, config, filing, http, secrets, store, sync, trackers
@@ -30,6 +31,16 @@ from factory.trackers.github import API as GITHUB_API
 from factory.trackers.github import GitHub, repo_from_url
 
 WEBHOOK_EVENTS = ["issues", "issue_dependencies", "issue_comment", "pull_request", "pull_request_review", "check_suite"]
+# How long the app waits for the two things behind the Factory view's connection check: CloudFormation's stack lookup
+# (`_factory`) and the factory's table (store.table, through store.CLIENT_CONFIG). boto's own limits are 60 seconds to
+# connect, 60 to read and several attempts, which is minutes before a laptop without internet is told so.
+# factory_overview stops at the first request that fails, so the worst case is one request's:
+#   nothing can be connected to:  3 + backoff + 3 = 7 seconds at most
+#   connected, and no answer:     5 + backoff + 5 = 11 seconds at most
+# The backoff before the one retry is random: under 1 second, and under 0.05 where botocore's "standard" mode is the
+# default. A connection that is refused, or a network that is down, fails at once and takes the backoff alone.
+# Not counted, because no Config reaches them: the name lookup (DNS) and reading the credentials.
+AWS_LIMITS = Config(connect_timeout=3, read_timeout=5, retries={"total_max_attempts": 2})
 STACK_CACHE_SECONDS = 300
 MAX_ARTIFACT_BYTES = 600_000
 ACTIVITY_ITEMS = 12        # items whose history feeds a project's Activity tab
@@ -132,11 +143,14 @@ class FactoryApi:
         region, stack_name = self._factory_config()
         key = f"{region}/{stack_name}"
         with self._factory_state_lock:
+            if store.CLIENT_CONFIG is not AWS_LIMITS:     # before this process's first table handle, and it stays: a handle
+                store.CLIENT_CONFIG = AWS_LIMITS          # made after an account or region switch has the limits as well
+                store.reset()
             cached, switches = FactoryApi._factory_stack, FactoryApi._factory_switches
         if cached and cached[1] == key and cached[0] > time.time():
             return cached[2]
         try:    # no lock while AWS answers: everything else the app shows would wait for it
-            stack = boto3.client("cloudformation", region_name=region).describe_stacks(StackName=stack_name)["Stacks"][0]
+            stack = boto3.client("cloudformation", region_name=region, config=AWS_LIMITS).describe_stacks(StackName=stack_name)["Stacks"][0]
         except ClientError as exc:
             if "does not exist" in str(exc):
                 raise RuntimeError(f"The factory isn't deployed in {region} yet (no '{stack_name}' stack). "

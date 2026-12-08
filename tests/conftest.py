@@ -163,6 +163,13 @@ def fresh_desktop_caches():
 
 
 @pytest.fixture(autouse=True)
+def cloud_table_handles(monkeypatch):
+    """The desktop app gives the table handles of its process limits (store.CLIENT_CONFIG, set by FactoryApi._factory).
+    A test that ran it doesn't leave them on for the next: the cloud side's tests get the cloud side's handle."""
+    monkeypatch.setattr(store, "CLIENT_CONFIG", None)
+
+
+@pytest.fixture(autouse=True)
 def no_uv(monkeypatch):
     """Check detection prefers uv when the machine has it (agent/checks.py). Tests see a machine
     without it, whatever is installed here, so the commands they expect are the same everywhere."""
