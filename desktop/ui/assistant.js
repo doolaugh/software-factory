@@ -54,18 +54,25 @@
     // `opening` holds the chats that have an assistant_history_open call in flight. `renaming` is the id of the
     // conversation whose title is a text box, and `saving` the ids whose new title is on its way to the backend.
     history: { open: false, list: null, total: null, query: "", timer: 0, error: "", asked: 0, scroll: null, opening: new Set(), renaming: null, saving: new Set() },
+    // The side chat, shown in place of the conversation and the composer while it is open: a second conversation,
+    // opened from the main one to ask a follow-up about it (assistant_side_open). `id` names it in every call
+    // after that, and `project` and `item` are the chat it was opened from, kept for closing it once the page
+    // has gone on to another. `events`, `v`, `running` and `timer` are its own, as the main chat's above are the
+    // main chat's, which goes on being polled and drawn underneath. `opening` is true while it is being opened,
+    // `scroll` is where the main conversation was scrolled to, and `worked` says that the main chat was seen
+    // answering while the side chat was open.
+    side: { open: false, opening: false, id: "", project: null, item: "", events: [], v: 0, running: false, timer: 0, scroll: null, worked: false },
   };
   const chatKey = (project = A.project, item = A.item) => `${project}#${item || ""}`;
 
-  const byId = (id) => A.events.findIndex((e) => e.id === id);
-
-  function merge(update) {
+  /** Take in what a poll brought: of the main chat, or with `into` of the side chat (A.side). */
+  function merge(update, into = A) {
     for (const e of update.events) {
-      const at = byId(e.id);
-      if (at >= 0) A.events[at] = e; else A.events.push(e);
+      const at = into.events.findIndex((x) => x.id === e.id);
+      if (at >= 0) into.events[at] = e; else into.events.push(e);
     }
-    A.v = update.v;
-    A.running = update.running;
+    into.v = update.v;
+    into.running = update.running;
   }
 
   // ---------------------------------------------------------------- screenshots
@@ -77,6 +84,8 @@
   const HISTORY_TITLE = 120;   // the longest title assistant_history_rename takes
   const HISTORY_PAUSE = 200;   // ms without a keystroke before the History view searches for what was typed
   const HISTORY_ICON = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 5.7A5.5 5.5 0 1 1 2.8 9.9M2.9 2.6v3.2h3.2M8 5.2V8l1.9 1.3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  const SIDE_ICON = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.6 2.75h6.3a1.1 1.1 0 0 1 1.1 1.1v3.8a1.1 1.1 0 0 1-1.1 1.1H5.6L3.4 10.6V8.75h-.8a1.1 1.1 0 0 1-1.1-1.1v-3.8a1.1 1.1 0 0 1 1.1-1.1Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M12.4 6.25h1a1.1 1.1 0 0 1 1.1 1.1v3.4a1.1 1.1 0 0 1-1.1 1.1h-.8v1.75l-2-1.75H8.2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  const SIDE_EMPTY = "This side chat has read the main chat up to now, and answers from it and from the code. It only reads, and nothing said here is added to the main chat or interrupts it. Closing it brings you back to the main chat; what was said here is not kept.";
   const MODEL_CHEVRON = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6.25 4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   const MODEL_OTHER = "__other";   // the list's "Other model id…": not a model id
   const SHOT_ICON = '<svg viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/><circle cx="5.75" cy="6.5" r="1.1" fill="currentColor"/><path d="m2.5 11.5 3.5-3 2.5 2 2-1.75 3 2.75" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>';
@@ -236,12 +245,13 @@
       </div>`;
   }
 
-  function convoHtml() {
-    if (!A.events.length) return emptyHtml();
+  /** A conversation's turns: the main chat's, or the side chat's when given its events and whether it is answering. */
+  function convoHtml(events = A.events, running = A.running, empty = emptyHtml) {
+    if (!events.length) return empty();
     let html = "";
     let tools = [];
     const flush = () => { if (tools.length) { html += `<div class="turn"><div class="tools">${tools.join("")}</div></div>`; tools = []; } };
-    for (const e of A.events) {
+    for (const e of events) {
       if (e.type === "tool" && e.state !== "pending") { tools.push(toolHtml(e)); continue; }
       flush();
       if (e.type === "tool") html += approvalHtml(e);
@@ -251,15 +261,16 @@
       else html += `<div class="turn"><div class="as-note">${esc(e.text)}</div></div>`;
     }
     flush();
-    const last = A.events[A.events.length - 1];
+    const last = events[events.length - 1];
     const waiting = last.type === "tool" && last.state === "pending";
-    if (A.running && !waiting && last.type !== "text") html += '<div class="turn"><span class="orbit-loader"><i></i><i></i><i></i></span></div>';
+    if (running && !waiting && last.type !== "text") html += '<div class="turn"><span class="orbit-loader"><i></i><i></i><i></i></span></div>';
     return html;
   }
 
   function renderConvo(force = false) {
     const el = $("#as-convo");
     if (!el) return;
+    syncSide();   // an open side chat says what the main chat is doing
     const html = convoHtml();
     if (!force && el.dataset.sig === String(html.length) + ":" + A.v) return;
     const pinned = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
@@ -517,6 +528,15 @@
     renderModel();
   }
 
+  /** A click on a step's row, in the main chat or the side chat: show what it returned, or hide it again. */
+  function toggleTool(e) {
+    const head = e.target.closest(".tool-head");
+    if (!head) return;
+    const id = head.parentElement.dataset.tool;
+    if (A.open.has(id)) A.open.delete(id); else A.open.add(id);
+    head.parentElement.classList.toggle("open");
+  }
+
   function skeleton(el) {
     modelPicker.close();   // it belongs to the bar that is about to be replaced
     const ws = '<button class="meta-link" id="as-ws" hidden title="Show the local checkout in Finder"></button>';
@@ -549,12 +569,28 @@
           <p class="as-history-note" id="as-history-note" role="status" hidden></p>
           <div class="as-history-list" id="as-history-list"></div>
         </section>
+        <section class="as-side" id="as-side-view" aria-label="Side chat" hidden>
+          <div class="as-side-head">
+            <h3>${SIDE_ICON}Side chat</h3>
+            <span class="as-side-main" id="as-side-main" role="status" hidden></span>
+            <button type="button" class="btn btn-secondary btn-sm" id="as-side-back" title="Close the side chat and go back to the main chat, which is as you left it. What was said in the side chat is not kept.">Back to main chat</button>
+          </div>
+          <div class="conversation" id="as-side-convo"></div>
+          <form class="composer" id="as-side-form">
+            <textarea id="as-side-input" rows="1" placeholder="Ask a follow-up about the main chat…" aria-label="Ask in the side chat"></textarea>
+            <div class="composer-bar">
+              <span class="hint">↩ to send · ⇧↩ for a new line</span>
+              <button type="submit" class="btn btn-primary btn-sm" id="as-side-send">Send</button>
+            </div>
+          </form>
+        </section>
         <form class="composer" id="as-form">
           <div class="as-attached" id="as-attached" hidden></div>
           <textarea id="as-input" rows="1" placeholder="${A.item ? "Ask about this item, or ask for a fix…" : "Ask about the code, or ask to run it locally…"}"></textarea>
           <div class="composer-bar">
             <button type="button" class="btn btn-icon btn-sm" id="as-attach" title="Attach a screenshot. You can also paste one, or drop it here." aria-label="Attach a screenshot">${SHOT_ICON}</button>
             <input type="file" id="as-file" accept="${SHOT.types.join(",")}" multiple hidden>
+            <button type="button" class="btn btn-ghost btn-sm" id="as-side" title="Side chat: ask a follow-up about this conversation in a chat of its own. This conversation is not interrupted and gets none of it, and closing the side chat brings you back here." aria-label="Side chat" aria-controls="as-side-view">${SIDE_ICON}<span class="as-side-label">Side chat</span></button>
             <span class="hint">↩ to send · ⇧↩ for a new line</span>
             <button type="submit" class="btn btn-primary btn-sm" id="as-send">Send</button>
           </div>
@@ -606,6 +642,15 @@
     $("#as-ws").onclick = () => call("assistant_reveal", A.project).catch(() => {});
     $("#as-reset").onclick = reset;
     $("#as-issues").onclick = draftIssues;
+    $("#as-side").onclick = openSide;
+    $("#as-side-back").onclick = () => closeSide(true);
+    const sideInput = $("#as-side-input");
+    sideInput.addEventListener("input", () => autosize(sideInput));
+    sideInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); submitSide(); }
+    });
+    $("#as-side-form").addEventListener("submit", (e) => { e.preventDefault(); submitSide(); });
+    $("#as-side-convo").addEventListener("click", toggleTool);
     $("#as-history").onclick = () => (A.history.open ? closeHistory(true) : openHistory());
     $("#as-history-back").onclick = () => closeHistory(true);
     $("#as-history-clear").onclick = clearHistory;
@@ -634,12 +679,7 @@
       }
       const suggest = e.target.closest("[data-suggest]");
       if (suggest) { input.value = suggest.dataset.suggest; submit(); return; }
-      const head = e.target.closest(".tool-head");
-      if (head) {
-        const id = head.parentElement.dataset.tool;
-        if (A.open.has(id)) A.open.delete(id); else A.open.add(id);
-        head.parentElement.classList.toggle("open");
-      }
+      toggleTool(e);
     });
     autosize(input);
     setTimeout(() => input.focus(), 50);
@@ -841,6 +881,7 @@
     if (!A.events.length) return;
     if (!(await window.CA.confirmDialog({ title: "Start a new chat?", body: "The conversation is saved to History on this Mac, and anything the assistant left running is stopped. The local checkout stays.", ok: "New chat" }))) return;
     try { await call("assistant_reset", A.project, A.item); } catch { return; }
+    closeSide();   // it was about the conversation that has just been put away
     A.events = []; A.v = 0; A.running = false; A.open.clear(); A.answered.clear();
     renderConvo(true);
     if (A.history.open) loadHistory();   // the conversation just put away is in the list now
@@ -1130,6 +1171,7 @@
   function openHistory() {
     const view = $("#as-history-view"), convo = $("#as-convo"), form = $("#as-form");
     if (!view || !convo || !form) return;
+    closeSide();   // one view at a time in the conversation's place
     // Where the conversation was scrolled to: a hidden element has no scroll position to come back to.
     A.history.scroll = { top: convo.scrollTop, pinned: convo.scrollHeight - convo.scrollTop - convo.clientHeight < 80 };
     A.history.open = true;
@@ -1161,6 +1203,125 @@
     if (was) convo.scrollTop = was.pinned ? convo.scrollHeight : was.top;
     const input = $("#as-input");
     if (input) { autosize(input); if (focus) input.focus(); }
+  }
+
+  // ---------------------------------------------------------------- side chat
+  // A second conversation opened from the main one, to ask a follow-up about it. It is shown in place of the
+  // conversation and the composer, with a composer of its own. The backend answers it from the main conversation
+  // as that stands (assistant_side_send) and writes nothing to it, so the main chat is never stopped, asked or
+  // added to from here: it keeps polling and repainting underneath, and the side chat's header says what it is
+  // doing. Closing the side chat ends it and shows the main conversation again, as it is by then.
+
+  /** Open a side chat of the conversation that is showing. With nothing said in that yet there is nothing to follow up on. */
+  async function openSide() {
+    const S = A.side, key = chatKey(), project = A.project, item = A.item;
+    if (S.open || S.opening || A.history.open) return;
+    if (!A.events.some((e) => e.type === "user")) return void toast("There's nothing to follow up on yet. Ask in this chat first, then open a side chat.", "error");
+    S.opening = true;
+    let made = null;
+    try { made = await call("assistant_side_open", project, item); } catch { /* call() has said why */ }
+    S.opening = false;
+    if (!made) return;
+    const view = $("#as-side-view"), convo = $("#as-convo"), form = $("#as-form");
+    if (key !== chatKey() || !A.shown || A.history.open || !view || !convo || !form) {
+      // The person has gone elsewhere meanwhile: the side chat that was made for them is not one they will see.
+      return void api().assistant_side_close(project, made.id, item).catch(() => {});
+    }
+    Object.assign(S, { open: true, id: made.id, project, item, events: [], v: 0, running: false, worked: false });
+    merge(made, S);
+    // Where the main conversation was scrolled to: a hidden element has no scroll position to come back to.
+    S.scroll = { top: convo.scrollTop, pinned: convo.scrollHeight - convo.scrollTop - convo.clientHeight < 80 };
+    convo.hidden = form.hidden = true;
+    view.hidden = false;
+    const input = $("#as-side-input");
+    input.value = "";
+    autosize(input);
+    syncSide();
+    renderSide(true);
+    input.focus();
+  }
+
+  /** Close the side chat and show the main conversation again, as it is now, with the composer and whatever
+      was typed in it. The backend is told, which stops an answer the side chat was still giving. `focus` puts
+      the caret back in the main composer. Safe to call with no side chat open or the chat's elements gone. */
+  function closeSide(focus = false) {
+    const S = A.side, was = S.scroll;
+    if (!S.open) return;
+    api().assistant_side_close(S.project, S.id, S.item).catch(() => {});   // nothing to say if it had already ended
+    clearTimeout(S.timer);
+    Object.assign(S, { open: false, id: "", project: null, item: "", events: [], v: 0, running: false, scroll: null, worked: false });
+    const view = $("#as-side-view"), convo = $("#as-convo"), form = $("#as-form");
+    if (!view || !convo || !form) return;
+    view.hidden = true;
+    convo.hidden = form.hidden = false;
+    $("#as-side-convo").innerHTML = "";
+    if (was) convo.scrollTop = was.pinned ? convo.scrollHeight : was.top;
+    const input = $("#as-input");
+    if (input) { autosize(input); if (focus) input.focus(); }
+  }
+
+  /** What the main chat is doing, in the open side chat's header: answering, waiting for an OK that only the
+      main chat can take, or done with the answer it was giving when the side chat was opened. */
+  function syncSide() {
+    const S = A.side, el = $("#as-side-main");
+    if (!S.open || !el) return;
+    const last = A.events[A.events.length - 1];
+    const waiting = A.running && last?.type === "tool" && last.state === "pending";
+    if (A.running) S.worked = true;
+    const state = waiting ? "waiting" : A.running ? "answering" : S.worked ? "done" : "";
+    el.hidden = !state;
+    el.dataset.state = state;
+    el.innerHTML = waiting ? "The main chat is waiting for your OK. Go back to answer it."
+      : A.running ? '<span class="spinner"></span>The main chat is still answering.'
+      : S.worked ? "The main chat has finished answering." : "";
+  }
+
+  function renderSide(force = false) {
+    const S = A.side, el = $("#as-side-convo");
+    if (!S.open || !el) return;
+    const html = convoHtml(S.events, S.running, () => `<div class="as-empty"><h3>Ask a follow-up</h3><p>${SIDE_EMPTY}</p></div>`);
+    const send = $("#as-side-send");
+    if (send) { send.textContent = S.running ? "Stop" : "Send"; send.className = `btn btn-sm ${S.running ? "btn-secondary" : "btn-primary"}`; }
+    if (!force && el.dataset.sig === String(html.length) + ":" + S.id + ":" + S.v) return;
+    const pinned = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+    el.dataset.sig = String(html.length) + ":" + S.id + ":" + S.v;
+    el.innerHTML = html;
+    if (pinned || force) el.scrollTop = el.scrollHeight;
+  }
+
+  async function pollSide() {
+    const S = A.side, id = S.id;
+    if (!A.shown || !S.open) return;
+    let update;
+    try { update = await api().assistant_side_poll(S.project, id, S.v, S.item); } catch { return; }
+    if (!S.open || S.id !== id) return;
+    const was = S.running;
+    merge(update, S);
+    if (update.events.length || was !== S.running) renderSide();
+    scheduleSide();
+  }
+
+  function scheduleSide() {
+    const S = A.side;
+    clearTimeout(S.timer);
+    if (A.shown && S.open && S.running) S.timer = setTimeout(pollSide, 400);
+  }
+
+  /** Send what is in the side chat's composer to the side chat, or stop the answer it is giving. */
+  async function submitSide() {
+    const S = A.side, id = S.id, input = $("#as-side-input");
+    if (!S.open || !input) return;
+    if (S.running) { await api().assistant_side_stop(S.project, id, S.item).catch(() => {}); return void pollSide(); }
+    const text = input.value.trim();
+    if (!text) return;
+    let update;
+    try { update = await call("assistant_side_send", S.project, id, text, S.item); } catch { return; }
+    if (!S.open || S.id !== id) return;
+    input.value = ""; autosize(input);
+    S.events = []; S.v = 0;
+    merge(update, S);
+    renderSide(true);
+    scheduleSide();
   }
 
   async function loadSuggestions(project) {
@@ -1196,6 +1357,7 @@
     A.shown = true;
     A.customModel = false;
     closeHistory();   // the skeleton starts on the conversation, whichever chat was showing before
+    closeSide();
     const key = chatKey();
     skeleton(el);
     let info;
@@ -1217,13 +1379,13 @@
     loadSuggestions(project);
   }
 
-  function hide() { A.shown = false; clearTimeout(A.timer); closeHistory(); modelPicker.close(); }
+  function hide() { A.shown = false; clearTimeout(A.timer); closeHistory(); closeSide(); modelPicker.close(); }
 
   /** Put text in the composer, e.g. from an item's "Ask the assistant" button. */
   function prefill(project, text, item = "") {
     A.drafts[chatKey(project, item)] = text;
     const input = $("#as-input");
-    if (input && A.shown && chatKey(project, item) === chatKey()) { closeHistory(); input.value = text; autosize(input); input.focus(); }
+    if (input && A.shown && chatKey(project, item) === chatKey()) { closeHistory(); closeSide(); input.value = text; autosize(input); input.focus(); }
   }
 
   // Escape in the History view goes back to the chat. It is taken here, on the way down, so that the app's own

@@ -1484,7 +1484,25 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 /* What a search found the conversation by: under the title and the date, two lines of it at most. */
 .as-history-excerpt { flex: 1 0 100%; min-width: 0; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; color: var(--text-muted); font-size: 12px; font-weight: 400; line-height: 1.45; }
 .as-history-empty { margin-block: auto; overflow-wrap: anywhere; text-align: center; color: var(--text-muted); line-height: 1.6; }
-.as .composer { flex: none; }
+/* The side chat (assistant.js): a follow-up conversation of its own, in place of the main conversation and its
+   composer. Its header says where the person is and what the main chat is doing, and takes them back. */
+.as-side { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.as-side-head { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; width: min(820px, 100% - 48px); margin-inline: auto; padding: 12px 0; border-bottom: 1.5px solid var(--line); }
+.as-side-head h3 { flex: none; display: flex; align-items: center; gap: 7px; margin: 0; font: 700 15px var(--display); letter-spacing: -0.01em; }
+.as-side-head h3 svg { flex: none; width: 16px; height: 16px; color: var(--accent-ink); }
+.as-side-head .btn { flex: none; margin-left: auto; }
+.as-side-main { flex: 1 1 0; min-width: 0; display: flex; align-items: center; gap: 7px; color: var(--text-muted); font-size: 12.5px; line-height: 1.4; }
+.as-side-main .spinner { flex: none; }
+.as-side-main[data-state="waiting"] { color: var(--amber); font-weight: 600; }
+#as-side-form .composer-bar { padding-left: 14px; }
+/* The button that opens it, in the main composer beside the one for screenshots. In a composer too narrow for
+   both, the hint about the keys gives way to it. */
+#as-side { flex: none; padding: 0 9px; }
+#as-side svg { flex: none; width: 15px; height: 15px; }
+.as .composer { flex: none; container: as-composer / inline-size; }
+.as .composer-bar [type="submit"] { flex: none; margin-left: auto; }
+@container as-composer (max-width: 400px) { #as-form .hint { display: none; } }
+@container as-composer (max-width: 210px) { #as-side .as-side-label { display: none; } }
 .as-empty { margin: 9vh auto 0; width: min(620px, 100% - 48px); display: flex; flex-direction: column; gap: 10px; text-align: center; }
 .as-empty h3 { margin: 0; font: 700 22px var(--display); letter-spacing: -0.02em; }
 .as-empty p { margin: 0; color: var(--text-muted); line-height: 1.6; }
@@ -1593,6 +1611,7 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
 .dr-main .as .composer { margin-bottom: 14px; }
 .dr-main .as-history-head, .dr-main .as-history-search, .dr-main .as-history-note, .dr-main .as-history-list > * { width: calc(100% - 32px); }
 .dr-main .as-history-head { padding-top: 14px; }
+.dr-main .as-side-head { width: calc(100% - 32px); }
 .dr-main .as-empty { margin-top: 5vh; }
 .dr-main .as-empty h3 { font-size: 18px; }
 .dr-main .as-chips .chip { font-size: 12.5px; text-align: left; border-radius: 14px; }
