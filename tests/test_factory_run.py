@@ -3008,6 +3008,79 @@ def test_a_rework_never_saves_its_branchs_dependencies_as_the_projects_cache(nod
     assert len(node.archives()) == 1 and store.get_project("demo")["deps_cache"]["key"] == node.key
 
 
+def _try_x_for_node(node, tmp_path, monkeypatch, lockfile=None):
+    """`_try_x` for the Node project: a `try-x` branch on the remote, with a lockfile of its own if one is given."""
+    other = _try_x(node, tmp_path, monkeypatch)
+    if lockfile:
+        (other / "package-lock.json").write_text(lockfile)
+        _git(other, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "try-x has dependencies of its own")
+        _git(other, "push", "-q", "origin", "try-x")
+    return other
+
+
+@pytest.mark.parametrize("case", ["nothing is recorded", "the base branch's cache is recorded",
+                                  "nothing is recorded and its lockfile is the base branch's"])
+def test_a_run_on_another_branch_than_the_base_branch_never_saves_its_dependencies_as_the_projects_cache(node, tmp_path, monkeypatch, case):
+    from agent import depcache
+
+    same = case.endswith("is the base branch's")
+    _try_x_for_node(node, tmp_path, monkeypatch, None if same else OTHER_LOCKFILE)
+    record = _plant(node, _archive({"node_modules/left-pad/index.js": b"main's\n"})) if case.startswith("the base branch's") else None
+    stored, written = node.stored(), json.dumps(store.get_project("demo").get("deps_cache"), sort_keys=True, default=str)
+
+    item = node.start(_fixed(node), target_branch="try-x")                  # a first run, not a rework, and its install succeeds
+    assert item["status"] == store.IN_REVIEW and node.opened[0]["base"] == "try-x" and not item.get("rework")
+    assert node.installs() == 1 and (node.work / "node_modules" / "left-pad" / "index.js").read_text() == "module.exports = pad\n"
+    event = _setup_event()
+    said = event["data"]["deps_cache"]
+    assert [(i["command"], i["ok"], "restored" in i) for i in event["data"]["installs"]] == [("npm ci", True, False)]
+    key = depcache.plan(node.work, ["npm ci"], "detected", store.get_project("demo")).key
+    assert (key == node.key) == same                                        # covered either way, by the checkout's own lockfile
+    # No save was started, and the history does not say one was.
+    if record:
+        assert len(node.downloads) == 1                                     # the link was there to follow, as for any run
+        assert said == {**_cache(key, False, "mismatch", "the project's cache is for other dependencies"),
+                        "download_seconds": said["download_seconds"]}
+        assert re.fullmatch(AS_IT_WAS + r" \(the cache was for different dependencies\)", event["message"])
+    else:
+        assert said == _cache(key, False) and node.downloads == []
+        assert re.fullmatch(AS_IT_WAS, event["message"])
+    assert "saving" not in event["message"] and "to the cache" not in event["message"]
+    # The project's record is what it was, to the byte, and nothing went to the bucket under deps/.
+    assert node.saves == [] and node.archives() == stored and len(stored) == (1 if record else 0)
+    assert json.dumps(store.get_project("demo").get("deps_cache"), sort_keys=True, default=str) == written
+    assert store.get_project("demo").get("deps_cache") == record
+    assert not any("/deps/" in path for _, path in node.s3_calls) and not any(path.exists() for path in node.scratch)
+
+    # An item without a target branch still saves, and what it records is the base branch's key.
+    if not record:
+        assert node.start(_next_run(node, monkeypatch), item_id="2")["status"] == store.IN_REVIEW
+        assert node.opened[1]["base"] == "main" and _setup_event("2")["data"]["deps_cache"] == _cache(node.key, True)
+        assert re.fullmatch(AS_IT_WAS + "; saving them to the cache", _setup_event("2")["message"])
+        assert len(node.archives()) == 1 and store.get_project("demo")["deps_cache"]["key"] == node.key
+
+
+def test_the_branch_that_may_save_is_the_projects_base_branch_whatever_it_is_called(node, tmp_path, monkeypatch):
+    from agent import depcache
+
+    _try_x_for_node(node, tmp_path, monkeypatch, OTHER_LOCKFILE)
+    store.update_project("demo", base_branch="try-x")
+
+    # An item that targets main is now the one on another branch.
+    item = node.start(_fixed(node), target_branch="main")
+    assert item["status"] == store.IN_REVIEW and node.opened[0]["base"] == "main"
+    assert _setup_event()["data"]["deps_cache"] == _cache(node.key, False) and re.fullmatch(AS_IT_WAS, _setup_event()["message"])
+    assert node.saves == [] and node.archives() == {} and "deps_cache" not in store.get_project("demo")
+
+    # And one without a target runs on try-x, the base branch: what it installed is the project's cache.
+    assert node.start(_next_run(node, monkeypatch), item_id="2")["status"] == store.IN_REVIEW
+    key = depcache.plan(node.work, ["npm ci"], "detected", store.get_project("demo")).key
+    assert node.opened[1]["base"] == "try-x" and key != node.key
+    assert _setup_event("2")["data"]["deps_cache"] == _cache(key, True)
+    assert re.fullmatch(AS_IT_WAS + "; saving them to the cache", _setup_event("2")["message"])
+    assert len(node.archives()) == 1 and store.get_project("demo")["deps_cache"]["key"] == key
+
+
 @pytest.mark.parametrize("broken", ["the plan", "the frozen copy", "the upload", "the record on the project"])
 def test_a_failure_while_saving_the_dependency_cache_leaves_the_run_as_it_would_have_been(node, monkeypatch, capsys, broken):
     import boto3
@@ -3265,6 +3338,28 @@ def test_a_rework_restores_the_cache_only_when_its_own_checkout_needs_exactly_th
         assert said["outcome"] == "hit" and said["key"] == node.key and node.installs() == 1
     assert (node.work / "node_modules" / "left-pad" / "index.js").read_text() == "module.exports = pad\n"
     # Either way the project's cache is still the base branch's.
+    assert len(node.saves) == 1 and node.archives() == stored and store.get_project("demo")["deps_cache"] == record
+    assert not any(path.exists() for path in node.scratch)
+
+
+def test_a_run_on_another_branch_than_the_base_branch_restores_the_cache_when_its_lockfile_is_the_recorded_one(node, tmp_path, monkeypatch):
+    assert node.start(_fixed(node))["status"] == store.IN_REVIEW             # on main: it installs, and saves
+    stored, record = node.archives(), store.get_project("demo")["deps_cache"]
+    assert record["key"] == node.key and len(stored) == 1
+
+    _try_x_for_node(node, tmp_path, monkeypatch)                             # a file of its own, and main's lockfile
+    monkeypatch.setenv("STUB_NPM_FAILS", "1")                                # an install now would fail, were there one
+    again = node.start(_next_run(node, monkeypatch), item_id="2", target_branch="try-x")
+    assert again["status"] == store.IN_REVIEW and node.opened[1]["base"] == "try-x" and (node.work / "extra.py").exists()
+    assert node.installs() == 1 and len(node.downloads) == 1
+    assert (node.work / "node_modules" / "left-pad" / "index.js").read_text() == "module.exports = pad\n"
+    event = _setup_event("2")
+    said = event["data"]["deps_cache"]
+    assert (said["key"], said["outcome"], said["reason"], said["saving"]) == (node.key, "hit", "", False)
+    assert event["data"]["installs"] == [{"command": "npm ci", "seconds": 0, "ok": True, "restored": True}]
+    assert re.fullmatch(r"cloned in \d+s; dependencies restored from the cache in \d+s \(download \d+s, unpack \d+s\)", event["message"])
+    # It came through the dispatcher's link, and the project's cache is still the one the run on main saved.
+    assert node.fetched == [f"deps/demo/{node.key}/{record['sha256']}.tgz"]
     assert len(node.saves) == 1 and node.archives() == stored and store.get_project("demo")["deps_cache"] == record
     assert not any(path.exists() for path in node.scratch)
 

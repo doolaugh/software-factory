@@ -708,13 +708,16 @@ async def _save_dependencies(run: Run, root, plan: depcache.Plan | None, failed:
     Called by a run that did not restore them from the cache: there was none, it was for other dependencies,
     or it could not be had, and then what this run installed replaces a record whose archive has expired
     from the bucket or fails its checksum. A save is started only for a covered setup whose installs all
-    succeeded, and only by a run that starts from the base branch: the recorded key is then the one that
-    matches the base branch's dependencies, and a rework branch with another lockfile never becomes the
-    project's current cache. The run waits for the frozen copy (hard links) and nothing else; packing, the
-    upload and the record on the project happen in a thread that is never joined. Nothing that goes wrong
-    here reaches the run."""
+    succeeded, and only by a run that starts from the project's base branch: a first run (not a rework) whose
+    target (`Run.target`) is that branch. The recorded key is then the one that matches the base branch's
+    dependencies: neither a rework branch nor an item's own target branch (`target_branch`), each of which
+    may have another lockfile, ever becomes the project's current cache. Restoring is another matter: a run
+    on any branch uses the cache when its checkout's key is the recorded one (`_restore_dependencies`). The
+    run waits for the frozen copy (hard links) and nothing else; packing, the upload and the record on the
+    project happen in a thread that is never joined. Nothing that goes wrong here reaches the run."""
     try:
-        if plan and config.BUCKET_NAME and not failed and not run.item.get("rework"):
+        if (plan and config.BUCKET_NAME and not failed and not run.item.get("rework")
+                and run.target == run.setting("base_branch")):
             return await asyncio.to_thread(depcache.save, run.pid, plan, root.parent / ".depcache") is not None
     except Exception as exc:  # noqa: BLE001 - the cache is a saving, never a reason for a run to fail
         print(f"[factory] dependency cache not saved: {exc or type(exc).__name__}")
