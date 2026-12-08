@@ -29,6 +29,7 @@ import time
 import uuid
 import webbrowser
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import boto3
 import webview
@@ -52,6 +53,9 @@ MAX_SAVED_RUN_CHARS = 300_000  # per run; the live view gets everything the agen
 # After this long without activity AgentCore shuts the session's microVM down.
 IDLE_TIMEOUT_SECONDS = int(os.environ.get("IDLE_TIMEOUT_SECONDS", "900"))
 PR_URL = re.compile(r"https://github\.com/[^\s/]+/[^\s/]+/pull/\d+")
+# A page served from this Mac, on any port and path: what open_url opens besides https:// pages. The host ends at the
+# port, the path or the end, so that http://localhost.example.com and http://localhost@example.com are not it.
+LOCAL_PAGE = re.compile(r"http://(localhost|127\.0\.0\.1)(:\d+)?([/?#]\S*)?")
 
 
 def _read_json(path: Path, default):
@@ -336,7 +340,9 @@ class Api(FactoryApi, SetupApi, AssistantApi):
         return notifier.clicked()
 
     def open_url(self, url: str) -> None:
-        if url.startswith("https://"):
+        """Open a web page in the person's browser: any https:// page, or one served from this Mac. Anything else
+        (plain http to another host, file:, javascript:, ...) is ignored."""
+        if isinstance(url, str) and (url.startswith("https://") or LOCAL_PAGE.fullmatch(url)):
             webbrowser.open(url)
 
     # ---- streaming ------------------------------------------------------------
@@ -603,6 +609,36 @@ class Api(FactoryApi, SetupApi, AssistantApi):
         _write_json(path, runs[-MAX_SAVED_RUNS:])
 
 
+def _page(url: str) -> tuple[str, str, str]:
+    """What page a URL is, whatever its query and fragment."""
+    parts = urlsplit(url)
+    return parts.scheme.lower(), parts.netloc.lower(), parts.path
+
+
+def keep_on_ui(window, open_url) -> None:
+    """Keep the app's window on the app's own UI. The window has no back button and no address bar, so a page
+    from anywhere else would leave the app unusable until it is quit.
+
+    pywebview has no way to refuse a navigation (its macOS backend allows every one that is not a
+    target="_blank" link), so this looks at what the window shows each time a page has loaded. The first page is
+    the UI. Any other page after that is put back to the UI, and its URL is handed to `open_url`, which opens it
+    in the person's browser if it is one the app opens. The UI catches clicks on links itself (app.js), so this
+    is for whatever gets past that."""
+    home: list[str] = []
+
+    def loaded() -> None:
+        url = window.get_current_url()
+        if not url:
+            return
+        if not home:
+            home.append(url)
+        elif _page(url) != _page(home[0]):
+            window.load_url(home[0])
+            open_url(url)
+
+    window.events.loaded += loaded
+
+
 def main() -> None:
     api = Api()
     window = webview.create_window(
@@ -615,6 +651,7 @@ def main() -> None:
         background_color="#1d1611" if _prefers_dark() else "#fbf1e3",
     )
     api._window = window
+    keep_on_ui(window, api.open_url)
     webview.start(debug=os.environ.get("CLOUDAGENT_DEBUG") == "1")
 
 

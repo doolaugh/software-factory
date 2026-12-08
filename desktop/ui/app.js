@@ -1458,8 +1458,7 @@
         tool.classList.contains("open") ? S.openTools.add(tool.dataset.key) : S.openTools.delete(tool.dataset.key);
         return;
       }
-      const link = e.target.closest("a[href]");
-      if (link) { e.preventDefault(); api().open_url(link.href); return; }
+      if (e.target.closest("a[href]")) return;   // a link: the document's listener, below, has opened it
       const card = e.target.closest(".pv-card");
       if (card) {
         const pv = pvState();
@@ -1619,6 +1618,16 @@
       if (S.current && session()?.status !== before) { updateComposer(); renderConversation(); }
     }, 30000);
   }
+
+  // A link to a web page opens in the person's browser, never in the app's window, which has no back button and
+  // no address bar to return from another page with. This is the one place links are opened from, for every view
+  // there is and any added later: it hears the click on its way down, before a view's own listener could stop it.
+  document.addEventListener("click", (e) => {
+    const link = e.target.closest?.("a[href]");
+    if (!link || !/^https?:$/.test(link.protocol)) return;
+    e.preventDefault();
+    window.pywebview?.api?.open_url(link.href);   // nothing to open it with before the bridge is there; the window stays put all the same
+  }, true);
 
   // Shared with factory.js.
   window.CA = { S, $, $$, esc, api, call, toast, errMsg, copyText, timeAgo, repoShort, fmtNum, ICONS, world,

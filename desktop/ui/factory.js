@@ -2834,8 +2834,7 @@
       if (go) return void openItem(F.itemProject, go.dataset.goto);
       const href = e.target.closest("[data-href]");
       if (href) return void api().open_url(href.dataset.href);
-      const link = e.target.closest(".dr-desc a[href], .plan-body a[href]");
-      if (link) { e.preventDefault(); return void api().open_url(link.href); }
+      if (e.target.closest(".dr-desc a[href], .plan-body a[href]")) return;   // a link: app.js's listener on the document has opened it
       if (e.target.closest("[data-tab-menu]")) return void toggleTabMenu();
       const tab = e.target.closest("[data-ftab]");
       if (tab) return void setTab(tab.dataset.ftab);
