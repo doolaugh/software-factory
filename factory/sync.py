@@ -9,7 +9,7 @@ expected status and carries no live lock.
 import json
 import time
 
-from . import board, convert, http, metrics, secrets, store, trackers
+from . import board, convert, http, metrics, secrets, store, target, trackers
 from .config import project_setting
 from .trackers.github import GitHub, repo_from_url
 
@@ -50,7 +50,10 @@ def _store_issue(project: dict, issue: trackers.Issue, tracker) -> dict | None:
     When the issue's dependency links can't be read, nothing is known about what it waits for,
     and an empty list is never stored in place of an answer. An item that exists keeps the
     `deps` and `deps_info` it has and gets the rest refreshed. An issue that isn't an item yet
-    is left out (LinksUnread): queued without its dependencies it could start early."""
+    is left out (LinksUnread): queued without its dependencies it could start early.
+
+    The issue's `base:<branch>` label is stored as the item's target (`_target_fields`): with a
+    new item, and on an existing one for as long as no work on it has started (`_retarget`)."""
     pid = project["id"]
     try:
         fields = issue_fields(project, issue, tracker)
@@ -60,7 +63,47 @@ def _store_issue(project: dict, issue: trackers.Issue, tracker) -> dict | None:
         if store.get_item(pid, issue.id) is None:
             raise LinksUnread(f"its dependency links couldn't be read ({reason})") from exc
         fields = _own_fields(project, issue)
-    return store.upsert_item(pid, issue.id, fields)
+    wanted = _target_fields(project, issue)
+    before = store.upsert_item(pid, issue.id, fields, new=wanted)
+    if before is not None:
+        _retarget(pid, issue.id, before, wanted)
+    return before
+
+
+_TARGET_FIELDS = ("target_branch", "target_error")
+
+
+def _target_fields(project: dict, issue: trackers.Issue) -> dict:
+    """The target fields an issue's labels ask for (factory/target.py), holding only those that
+    apply: `target_branch` for one valid `base:` label that names another branch than the
+    project's `base_branch`, `target_error` for labels that can't be followed. An issue without
+    a `base:` label, or with the project's own base branch in it, gives none."""
+    branch, reason = target.read(issue.labels)
+    wanted = {}
+    if branch and branch != project_setting(project, "base_branch"):
+        wanted["target_branch"] = branch
+    if reason:
+        wanted["target_error"] = reason
+    return wanted
+
+
+def _started(item: dict) -> bool:
+    """Whether work on an item has begun: an agent holds it, or it has a branch or a pull
+    request (opened, or waiting for a person to open it)."""
+    return item.get("status") in store.ACTIVE or bool(item.get("branch") or item.get("pr_number") or item.get("pending_pr"))
+
+
+def _retarget(pid: str, item_id: str, item: dict, wanted: dict) -> None:
+    """Bring the target fields of an existing item in line with its issue's labels, removing
+    one that no longer applies. Only until work on it starts: a label changed after that does
+    not move the work, so a started item keeps what it has. Nothing is written when nothing
+    changes, or to an item that holds a live lock."""
+    if _started(item):
+        return
+    sets = {key: value for key, value in wanted.items() if item.get(key) != value}
+    removes = tuple(key for key in _TARGET_FIELDS if key in item and key not in wanted)
+    if sets or removes:
+        store.update_unlocked(pid, item_id, (store.READY, store.FAILED, store.CANCELLED), removes=removes, **sets)
 
 
 def _convert_once(project: dict, tracker) -> None:

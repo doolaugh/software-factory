@@ -288,18 +288,20 @@ def query_status(status: str, limit: int | None = None) -> list[dict]:
     return _query_all(**kwargs)
 
 
-def upsert_item(project_id: str, item_id: str, fields: dict) -> dict | None:
+def upsert_item(project_id: str, item_id: str, fields: dict, new: dict | None = None) -> dict | None:
     """Record a tracker issue. A new issue becomes a READY item; an existing
     one only has its description refreshed - its status and lock are never
     touched here, so a sync can't disturb an agent mid-task. Returns None when
-    the item is new, otherwise the item as it was before the refresh."""
+    the item is new, otherwise the item as it was before the refresh.
+    `new` holds fields that are stored with a new item, in the write that creates
+    it, and that a refresh leaves as they are."""
     key = _item_key(project_id, item_id)
     priority = fields.get("priority", 5)
     existing = get_item(project_id, item_id)
     if existing is None:
         now = _iso()
         item = _stored({
-            **fields, **key, "project_id": project_id, "item_id": str(item_id), "kind": fields.get("kind", "task"),
+            **(new or {}), **fields, **key, "project_id": project_id, "item_id": str(item_id), "kind": fields.get("kind", "task"),
             "status": READY, "gsi1pk": f"STATUS#{READY}", "gsi1sk": _sort_key(priority, now, item_id),
             "priority": priority, "attempts": 0, "fence": 0, "created_at": now, "updated_at": now,
         })
