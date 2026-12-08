@@ -844,6 +844,30 @@ this Mac for good: there is no undo, and nothing they can be brought back
 from. The conversation you are in is never one of them, and renaming, deleting
 and clearing all work while the assistant is answering.
 
+**Side chat**, in the message box beside the screenshot button, opens a second
+chat from the conversation you are in, for a follow-up you don't want to put
+into it: "what does that word mean?" while the assistant is in the middle of a
+long answer, or a question about something it said earlier. The side chat is
+given the conversation as it stands when you ask (what you and the assistant
+said, the steps it took and, if it is still answering, the answer so far), so
+"this" and "that" mean what they mean there. It has a transcript of its own:
+what you ask and what it answers stay in the side chat, and the main
+conversation gets no turn, no note and no token count from it. The main chat is
+not stopped or held up either. An answer it is giving goes on arriving while
+the side chat is open, and the side chat's header says so: that the main chat
+is still answering, that it has finished, or that it is waiting for your OK,
+which you give in the main chat. A side chat only reads: the board, the
+checked-out code and the project's settings. It cannot run a command, switch
+the checkout, file an issue or send anything to an agent, and says so if you
+ask; those belong in the main chat. **Back to main chat** closes it and shows
+the same conversation again, as it is by then, with whatever you had typed
+still in the box. Closing a side chat ends it: its answer is stopped if one is
+arriving, and what was said in it is not kept, on this Mac or in the History.
+The next one starts empty. So do **History**, **New chat**, and leaving the
+chat. A conversation has one side chat at a time, the project's chat and each
+item's chat have their own, and a conversation in which nothing has been said
+yet has nothing to open one on.
+
 **Turn into issues**, at the top of the chat, reads the conversation and drafts
 the issues it adds up to: one per change that can ship as its own pull request,
 leaving out ideas you rejected and work already on the board. Nothing is filed

@@ -19,6 +19,10 @@ Local state:
 deleting them. The history stays on this Mac: nothing in it is uploaded, and a past conversation is never
 read into `Chat.messages`, so the model is not sent it. Removing a project from the factory leaves all of
 this in place; `assistant_forget_project` deletes the project's conversations, if the person asks for that.
+
+A side chat (`assistant_side_open`) is a second conversation opened from the current one, to ask a follow-up
+about it. It is answered from that conversation and never written to it, it only reads, and it is kept in
+memory until it is closed: it has no file here and is not put into the history.
 """
 
 import atexit

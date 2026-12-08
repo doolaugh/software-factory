@@ -1450,6 +1450,39 @@ Things in it that aren't obvious:
   `agent/events.py`). It is saved with the conversation, starts again with a new chat, and
   is returned by `assistant_open`, `assistant_poll` and `assistant_send`. The app does not show it
   yet. A call the person stops is not counted: Bedrock reports usage at the end of a stream.
+- **The Assistant's side chats.** A side chat is a second conversation opened from the current
+  one to ask a follow-up about it, without interrupting it or adding to it. It is a `Chat` of its
+  own: `assistant_side_open(project, item)` makes one with `Chat.parent` set to the current
+  conversation and puts it in that conversation's `Chat.side`, and returns its `id`, the parent's
+  id as `parent`, and what `assistant_poll` returns. It has its own `messages`, `events`, `usage`,
+  lock and thread, so nothing said in it is a turn or an event of the parent, and the parent's
+  `running` and `stop` are never set from it: an answer the parent is giving goes on. The other
+  calls name the side chat by that id, after the project: `assistant_side_poll(project, side_id,
+  since, item)`, `assistant_side_send(project, side_id, text, item)`, `assistant_side_stop` and
+  `assistant_side_close`. An id that is not the one open on the chat's current conversation is
+  refused with a `ValueError` (closing it does nothing), so a late call for a side chat that was
+  closed does nothing to one opened after it. A message is answered by the same loop as the main
+  chat's (`_assistant_run`), with three differences. The instructions are `SIDE_SYSTEM`, followed
+  by the same facts (`SYSTEM_NOW`) and then the main conversation as it stands at that moment
+  (`_assistant_side_context`): a plain-text transcript made from the parent's events, copied with
+  the parent's lock held, so it has what the person sees, including the part of an answer that has
+  arrived so far; a step's output is cut to `MAX_SIDE_TOOL_CHARS` and the whole to its most recent
+  `MAX_TRANSCRIPT_CHARS`. It is read once per message, so the cache point after `SIDE_SYSTEM` and
+  the one at the end of the side chat's own messages hold from one model call to the next. The
+  model is offered `SIDE_TOOLS` alone, the tools that read (`factory_items`, `factory_item`,
+  `list_files`, `read_file`, `search`, `project_settings`): none waits for an approval, changes
+  the checkout or reaches an agent, so a side chat can answer while the main one is at work, and
+  a call to any other tool is answered with an error. And nothing is written: a side chat reads
+  no file and `Chat.save` does nothing for one, so it exists in memory until it is closed.
+  `assistant_side_close` takes it off the parent and sets its `stop`; opening another does the
+  same to the one before it; and so does putting the parent away (`_assistant_archive`, for
+  **New chat** and for reopening a past conversation, and `assistant_forget_project`), with the
+  parent's lock held, after which `assistant_side_open` no longer attaches one to that `Chat`.
+  A side chat is not archived and is not part of the History. In the app (`assistant.js`) the
+  **Side chat** button is in the composer, and the side chat is shown in place of the
+  conversation and the composer, as the History view is, with a composer of its own; the main
+  chat keeps being polled and drawn underneath, the header says what it is doing, and **Back to
+  main chat** closes the side chat and shows the main conversation where it was.
 - **The Assistant's past conversations** have a store of their own, `desktop/chat_history.py`.
   The chat keeps one current conversation per project and one per work item, and **New chat**
   saves it here (`_assistant_archive`, above; `_assistant_history()` is the store, a
