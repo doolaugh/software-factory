@@ -559,6 +559,8 @@
     const ws = '<button class="meta-link" id="as-ws" hidden title="Show the local checkout in Finder"></button>';
     // The path sits inside the spacer, so it only ever gets the room nothing else in the bar wants
     // (.as-ws-slot in styles.css). An item's compact bar is the same, without the model picker.
+    // "Turn conversation into issues" acts on the conversation that is showing, so it is not in the bar: it is a
+    // text link in a row of its own above the message box (.as-issues-row), shown only while the message box is.
     el.innerHTML = `
       <div class="as">
         <div class="as-bar${A.item ? " compact" : ""}">
@@ -569,7 +571,6 @@
             <span class="as-model-note" id="as-model-note" hidden>Couldn't load the model list</span>
           </div>`}
           <span class="spacer as-ws-slot">${ws}</span>
-          <button class="btn btn-secondary btn-sm" id="as-issues" title="Turn into issues: draft issues from what you've discussed here. You check them before any is filed." aria-label="Turn into issues"><span class="as-long">Turn into issues</span><span class="as-short">Issues</span></button>
           <button class="btn btn-ghost btn-sm" id="as-history" title="History: the past conversations of this chat, kept on this Mac" aria-label="History" aria-expanded="false" aria-controls="as-history-view">${HISTORY_ICON}<span class="as-history-label">History</span></button>
           <button class="btn btn-ghost btn-sm" id="as-reset">New chat</button>
         </div>
@@ -606,6 +607,9 @@
             </div>
           </form>
         </section>
+        <div class="as-issues-row" id="as-issues-row">
+          <button type="button" class="meta-link" id="as-issues" title="Turn conversation into issues: draft issues from what you've discussed here. You check them before any is filed.">Turn conversation into issues</button>
+        </div>
         <form class="composer" id="as-form">
           <div class="as-attached" id="as-attached" hidden></div>
           <textarea id="as-input" rows="1" placeholder="${A.item ? "Ask about this item, or ask for a fix…" : "Ask about the code, or ask to run it locally…"}"></textarea>
@@ -1214,14 +1218,14 @@
   }
 
   function openHistory() {
-    const view = $("#as-history-view"), convo = $("#as-convo"), form = $("#as-form");
+    const view = $("#as-history-view"), convo = $("#as-convo"), form = $("#as-form"), issues = $("#as-issues-row");
     if (!view || !convo || !form) return;
     closeSide();   // one view at a time in the conversation's place
     dropPick();    // the conversation is not on screen to have text highlighted in it
     // Where the conversation was scrolled to: a hidden element has no scroll position to come back to.
     A.history.scroll = { top: convo.scrollTop, pinned: convo.scrollHeight - convo.scrollTop - convo.clientHeight < 80 };
     A.history.open = true;
-    convo.hidden = form.hidden = true;
+    convo.hidden = issues.hidden = form.hidden = true;
     view.hidden = false;
     const button = $("#as-history");
     button.setAttribute("aria-expanded", "true");
@@ -1238,10 +1242,10 @@
     if (!H.open) return;
     H.open = false; H.asked++; H.list = null; H.total = null; H.query = ""; H.error = ""; H.scroll = null; H.renaming = null;
     clearTimeout(H.timer);
-    const view = $("#as-history-view"), convo = $("#as-convo"), form = $("#as-form");
+    const view = $("#as-history-view"), convo = $("#as-convo"), form = $("#as-form"), issues = $("#as-issues-row");
     if (!view || !convo || !form) return;
     view.hidden = true;
-    convo.hidden = form.hidden = false;
+    convo.hidden = issues.hidden = form.hidden = false;
     $("#as-history-list").innerHTML = "";
     const button = $("#as-history");
     button?.setAttribute("aria-expanded", "false");
@@ -1391,7 +1395,7 @@
     try { made = await call("assistant_side_open", project, item, about); } catch { /* call() has said why */ }
     S.opening = false;
     if (!made) return;
-    const view = $("#as-side-view"), convo = $("#as-convo"), form = $("#as-form");
+    const view = $("#as-side-view"), convo = $("#as-convo"), form = $("#as-form"), issues = $("#as-issues-row");
     if (key !== chatKey() || !A.shown || A.history.open || !view || !convo || !form) {
       // The person has gone elsewhere meanwhile: the side chat that was made for them is not one they will see.
       return void api().assistant_side_close(project, made.id, item).catch(() => {});
@@ -1402,7 +1406,7 @@
     dropPick();   // it is the side chat's now: the next one starts with nothing highlighted
     // Where the main conversation was scrolled to: a hidden element has no scroll position to come back to.
     S.scroll = { top: convo.scrollTop, pinned: convo.scrollHeight - convo.scrollTop - convo.clientHeight < 80 };
-    convo.hidden = form.hidden = true;
+    convo.hidden = issues.hidden = form.hidden = true;
     view.hidden = false;
     const input = $("#as-side-input");
     input.value = "";
@@ -1424,10 +1428,10 @@
     api().assistant_side_close(S.project, S.id, S.item).catch(() => {});   // nothing to say if it had already ended
     clearTimeout(S.timer);
     Object.assign(S, { open: false, id: "", project: null, item: "", events: [], v: 0, running: false, scroll: null, worked: false, quote: "" });
-    const view = $("#as-side-view"), convo = $("#as-convo"), form = $("#as-form");
+    const view = $("#as-side-view"), convo = $("#as-convo"), form = $("#as-form"), issues = $("#as-issues-row");
     if (!view || !convo || !form) return;
     view.hidden = true;
-    convo.hidden = form.hidden = false;
+    convo.hidden = issues.hidden = form.hidden = false;
     $("#as-side-convo").innerHTML = "";
     $("#as-side-quote").hidden = true;
     $("#as-side-quote-text").textContent = "";
