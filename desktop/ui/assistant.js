@@ -57,18 +57,19 @@
     // conversation whose title is a text box, and `saving` the ids whose new title is on its way to the backend.
     history: { open: false, list: null, total: null, query: "", timer: 0, error: "", asked: 0, scroll: null, opening: new Set(), renaming: null, saving: new Set() },
     // The side chat, shown in place of the conversation and the composer while it is open: a second conversation,
-    // opened from the main one to ask a follow-up about it (assistant_side_open). `id` names it in every call
-    // after that, and `project` and `item` are the chat it was opened from, kept for closing it once the page
-    // has gone on to another. `events`, `v`, `running` and `timer` are its own, as the main chat's above are the
+    // opened from the main one to ask about text highlighted in it (assistant_side_open). `id` names it in every
+    // call after that, and `project` and `item` are the chat it was opened from, kept for closing it once the
+    // page has gone on to another. `events`, `v`, `running` and `timer` are its own, as the main chat's above are the
     // main chat's, which goes on being polled and drawn underneath. `opening` is true while it is being opened,
     // `scroll` is where the main conversation was scrolled to, and `worked` says that the main chat was seen
     // answering while the side chat was open. `quote` is the passage of the main conversation it was opened
-    // about, "" when it is about the whole of it.
+    // about.
     side: { open: false, opening: false, id: "", project: null, item: "", events: [], v: 0, running: false, timer: 0, scroll: null, worked: false, quote: "" },
     // The passage highlighted in the main conversation, which a side chat can be opened about. `text` is taken
-    // when the selection is made (pickChanged), not when a button is pressed. `held` says that it is kept though
-    // the selection is no longer on screen: a repaint of the conversation took it and it could not be put back,
-    // or a button was pressed, which can collapse it. `dragging` is true while the mouse is still selecting.
+    // when the selection is made (pickChanged), not when the button by it is pressed. `held` says that it is kept
+    // though the selection is no longer on screen: a repaint of the conversation took it and it could not be put
+    // back, or that button was pressed, which can collapse it. `dragging` is true while the mouse is still
+    // selecting.
     pick: { text: "", held: false, dragging: false },
   };
   const chatKey = (project = A.project, item = A.item) => `${project}#${item || ""}`;
@@ -95,10 +96,9 @@
   // The arrow that leaves the History view for the chat: the one that leads back to the board from a column's "See all" list (IC.back in factory.js).
   const BACK_ICON = '<svg viewBox="0 0 16 16"><path d="M9.5 3.5 5 8l4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   const SIDE_ICON = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.6 2.75h6.3a1.1 1.1 0 0 1 1.1 1.1v3.8a1.1 1.1 0 0 1-1.1 1.1H5.6L3.4 10.6V8.75h-.8a1.1 1.1 0 0 1-1.1-1.1v-3.8a1.1 1.1 0 0 1 1.1-1.1Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M12.4 6.25h1a1.1 1.1 0 0 1 1.1 1.1v3.4a1.1 1.1 0 0 1-1.1 1.1h-.8v1.75l-2-1.75H8.2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
-  const SIDE_EMPTY = "This side chat has read the main chat up to now, and answers from it and from the code. It only reads, and nothing said here is added to the main chat or interrupts it. Closing it brings you back to the main chat; what was said here is not kept.";
-  // The same, for a side chat that was opened about a passage highlighted in the main chat (A.side.quote).
+  // What a side chat says before anything is asked in it: it is about the passage highlighted in the main chat (A.side.quote).
   const SIDE_EMPTY_QUOTE = "This side chat is about the text you highlighted, quoted above. It has read the main chat up to now as well, and answers from both and from the code. It only reads, and nothing said here is added to the main chat or interrupts it. Closing it brings you back to the main chat; what was said here is not kept.";
-  const SIDE_ASK = { chat: "Ask a follow-up about the main chat…", quote: "Ask about the highlighted text…" };   // the side chat's composer
+  const SIDE_ASK = "Ask about the highlighted text…";   // the side chat's composer
   const MODEL_CHEVRON = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6.25 4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   const MODEL_OTHER = "__other";   // the list's "Other model id…": not a model id
   const SHOT_ICON = '<svg viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/><circle cx="5.75" cy="6.5" r="1.1" fill="currentColor"/><path d="m2.5 11.5 3.5-3 2.5 2 2-1.75 3 2.75" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>';
@@ -599,7 +599,7 @@
           </figure>
           <div class="conversation" id="as-side-convo"></div>
           <form class="composer" id="as-side-form">
-            <textarea id="as-side-input" rows="1" placeholder="${SIDE_ASK.chat}" aria-label="Ask in the side chat"></textarea>
+            <textarea id="as-side-input" rows="1" placeholder="${SIDE_ASK}" aria-label="Ask in the side chat"></textarea>
             <div class="composer-bar">
               <span class="hint">↩ to send · ⇧↩ for a new line</span>
               <button type="submit" class="btn btn-primary btn-sm" id="as-side-send">Send</button>
@@ -612,7 +612,6 @@
           <div class="composer-bar">
             <button type="button" class="btn btn-icon btn-sm" id="as-attach" title="Attach a screenshot. You can also paste one, or drop it here." aria-label="Attach a screenshot">${SHOT_ICON}</button>
             <input type="file" id="as-file" accept="${SHOT.types.join(",")}" multiple hidden>
-            <button type="button" class="btn btn-ghost btn-sm" id="as-side" title="Side chat: ask a follow-up about this conversation, or about the text you have highlighted in it, in a chat of its own. This conversation is not interrupted and gets none of it, and closing the side chat brings you back here." aria-label="Side chat" aria-controls="as-side-view">${SIDE_ICON}<span class="as-side-label">Side chat</span></button>
             <span class="hint">↩ to send · ⇧↩ for a new line</span>
             <button type="submit" class="btn btn-primary btn-sm" id="as-send">Send</button>
           </div>
@@ -664,7 +663,6 @@
     $("#as-ws").onclick = () => call("assistant_reveal", A.project).catch(() => {});
     $("#as-reset").onclick = reset;
     $("#as-issues").onclick = draftIssues;
-    $("#as-side").onclick = () => openSide();
     $("#as-pick").onclick = () => openSide();
     // The action stays by the selection as the conversation is scrolled, and as the panel is made wider or narrower.
     $("#as-convo").addEventListener("scroll", placePick, { passive: true });
@@ -1255,7 +1253,7 @@
 
   // ---------------------------------------------------------------- highlighted text
   // Text highlighted in the main conversation can be asked about in a side chat: an action is shown by the
-  // selection (#as-pick), and the composer's Side chat button takes the selection too (openSide). The passage is
+  // selection (#as-pick), which opens one about it (openSide) and is the only thing that does. The passage is
   // taken into A.pick when the selection is made, so that it outlasts what can take the selection away before it
   // is used: a repaint of the conversation while an answer is arriving, and the press of a button.
 
@@ -1354,12 +1352,12 @@
   }
 
   document.addEventListener("selectionchange", pickChanged);
-  // A press on either button that opens a side chat must not cost the passage: it is held, and the press is kept
+  // A press on the button that opens a side chat must not cost the passage: it is held, and the press is kept
   // from collapsing the selection. A press anywhere else ends the hold, and one in the conversation may be the
   // start of a new selection, so the action is not shown again until the mouse is let go.
   document.addEventListener("mousedown", (e) => {
     const P = A.pick, on = e.target instanceof Element ? e.target : e.target?.parentElement;
-    if (on?.closest("#as-pick, #as-side")) {
+    if (on?.closest("#as-pick")) {
       if (P.text) { P.held = true; e.preventDefault(); }
       return;
     }
@@ -1373,23 +1371,24 @@
   window.addEventListener("resize", placePick);
 
   // ---------------------------------------------------------------- side chat
-  // A second conversation opened from the main one, to ask a follow-up about it, or about the passage that is
-  // highlighted in it (A.pick). It is shown in place of the conversation and the composer, with a composer of
-  // its own, and with the passage quoted above its transcript. The backend answers it from the main conversation
-  // as that stands (assistant_side_send) and writes nothing to it, so the main chat is never stopped, asked or
-  // added to from here: it keeps polling and repainting underneath, and the side chat's header says what it is
-  // doing. Closing the side chat ends it and shows the main conversation again, as it is by then.
+  // A second conversation opened from the main one, to ask about the passage that is highlighted in it (A.pick),
+  // from the action by the selection (#as-pick) and from nowhere else. It is shown in place of the conversation
+  // and the composer, with a composer of its own, and with the passage quoted above its transcript. The backend
+  // answers it from the main conversation as that stands (assistant_side_send) and writes nothing to it, so the
+  // main chat is never stopped, asked or added to from here: it keeps polling and repainting underneath, and the
+  // side chat's header says what it is doing. Closing the side chat ends it and shows the main conversation
+  // again, as it is by then.
 
-  /** Open a side chat of the conversation that is showing: about the text that is highlighted in it, or with
-      none about the whole of it. With nothing said in that yet there is nothing to follow up on. */
+  /** Open a side chat of the conversation that is showing, about the text that is highlighted in it. With
+      none highlighted nothing is opened and nothing is called. */
   async function openSide() {
     const S = A.side, key = chatKey(), project = A.project, item = A.item;
     if (S.open || S.opening || A.history.open) return;
-    if (!A.events.some((e) => e.type === "user")) return void toast("There's nothing to follow up on yet. Ask in this chat first, then open a side chat.", "error");
     const about = A.pick.text;   // as it was highlighted: the conversation may have been repainted since
+    if (!about) return;
     S.opening = true;
     let made = null;
-    try { made = await call("assistant_side_open", project, item, ...(about ? [about] : [])); } catch { /* call() has said why */ }
+    try { made = await call("assistant_side_open", project, item, about); } catch { /* call() has said why */ }
     S.opening = false;
     if (!made) return;
     const view = $("#as-side-view"), convo = $("#as-convo"), form = $("#as-form");
@@ -1407,7 +1406,6 @@
     view.hidden = false;
     const input = $("#as-side-input");
     input.value = "";
-    input.placeholder = S.quote ? SIDE_ASK.quote : SIDE_ASK.chat;
     autosize(input);
     $("#as-side-quote").hidden = !S.quote;
     $("#as-side-quote-text").textContent = S.quote;
@@ -1457,7 +1455,7 @@
   function renderSide(force = false) {
     const S = A.side, el = $("#as-side-convo");
     if (!S.open || !el) return;
-    const html = convoHtml(S.events, S.running, () => `<div class="as-empty"><h3>${S.quote ? "Ask about the highlighted text" : "Ask a follow-up"}</h3><p>${S.quote ? SIDE_EMPTY_QUOTE : SIDE_EMPTY}</p></div>`);
+    const html = convoHtml(S.events, S.running, () => `<div class="as-empty"><h3>Ask about the highlighted text</h3><p>${SIDE_EMPTY_QUOTE}</p></div>`);
     const send = $("#as-side-send");
     if (send) { send.textContent = S.running ? "Stop" : "Send"; send.className = `btn btn-sm ${S.running ? "btn-secondary" : "btn-primary"}`; }
     if (!force && el.dataset.sig === String(html.length) + ":" + S.id + ":" + S.v) return;

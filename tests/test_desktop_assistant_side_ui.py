@@ -1,9 +1,11 @@
 """The chat's side chat: the real styles.css and assistant.js in a headless Chromium with the app's bridge
-stubbed, as a project's chat and as a work item's. The stub keeps a main conversation and a side chat apart, as
-the backend does, and records every call, so that what is checked is which of the two each thing the person
-does reaches. Skipped where Playwright has no browser to run."""
+stubbed, as a project's chat and as a work item's. A side chat is opened by highlighting text in the conversation
+and pressing the button that appears by it, and by nothing else. The stub keeps a main conversation and a side
+chat apart, as the backend does, and records every call, so that what is checked is which of the two each thing
+the person does reaches. Skipped where Playwright has no browser to run."""
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -21,13 +23,15 @@ STREAMING = [IDLE[0], {"id": "e2", "type": "text", "v": 2, "at": 1748964060, "te
 QUESTION = "what is a redirect?"
 ANSWER = "Sending the browser on to another page."
 CLOSED = "That side chat is closed. Open a new one from the main chat."
-EMPTY = "Ask a follow-up"
+PICKED = "login redirect"      # words of the person's message, which are in the conversation whatever the answer has come to
+EMPTY_QUOTE = "Ask about the highlighted text"
+ASK_QUOTE = "Ask about the highlighted text…"
 
 # What assistant.js takes from app.js (window.CA) and from the Python side (api()).
 # `window.main` is the main conversation as the backend has it and `window.side` the side chat that is open on
 # it, or null. `window.calls` is every call that changes or ends something, by which of the two it was for:
 # ["main", "send", ...] and ["main", "stop", ...], and ["side", "open" | "send" | "stop" | "close", ...] with the
-# arguments it was given, which for "open" end with the highlighted text when the page passed any. `window.polls`
+# arguments it was given, which for "open" end with the highlighted text. `window.polls`
 # counts the polls of each. assistant_side_open keeps that text, trimmed, as the side chat's quote, and waits for
 # `window.holdOpen` and fails with `window.refuse` when they are set. `window.told` is what toast() was given
 # and what call() said about a call that failed, and `window.confirms` what confirmDialog() was asked.
@@ -90,7 +94,7 @@ SEEN = """() => {
   const text = (s) => document.querySelector(s)?.textContent.trim() ?? null;
   return {
     side: shown("#as-side-view"), convo: shown("#as-convo"), form: shown("#as-form"), history: shown("#as-history-view"),
-    button: shown("#as-side"), heading: text("#as-side-view h3"), back: text("#as-side-back"),
+    heading: text("#as-side-view h3"), back: text("#as-side-back"),
     status: shown("#as-side-main") ? text("#as-side-main") : null, spinner: shown("#as-side-main .spinner"),
     main: said("#as-convo"), said: said("#as-side-convo"), empty: text("#as-side-convo .as-empty h3"),
     send: text("#as-send"), sideSend: text("#as-side-send"), focus: document.activeElement?.id || "",
@@ -114,33 +118,93 @@ def open_chat(browser, main=IDLE, running=False, item="", scheme="light", width=
     return page
 
 
-def open_side(page):
-    page.click("#as-side")
+# Text is highlighted as the person does it, with the mouse, or by setting the page's selection to the same thing,
+# which is what a drag ends as: from the first character of `text` where it first appears in `scope` to its last.
+PICK_SHOWN = "document.querySelector('#as-pick').getClientRects().length > 0"
+PICK_HIDDEN = "document.querySelector('#as-pick').getClientRects().length === 0"
+SELECT = """([scope, text, until]) => {
+  const find = (wanted) => {
+    const walker = document.createTreeWalker(document.querySelector(scope), NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const at = node.data.indexOf(wanted);
+      if (at >= 0) return [node, at];
+    }
+    throw new Error(`${wanted} is not in ${scope}`);
+  };
+  const [from, start] = find(text), [to, end] = until ? find(until) : [from, start];
+  getSelection().setBaseAndExtent(from, start, to, end + (until || text).length);
+}"""
+# Each part's box, or null when it takes no room.
+BOXES = """(parts) => Object.fromEntries(parts.map((s) => {
+  const b = document.querySelector(s)?.getBoundingClientRect();
+  return [s, b && b.width && b.height ? { left: b.left, right: b.right, top: b.top, bottom: b.bottom, width: b.width } : null];
+}))"""
+
+
+def highlight(page, text, scope="#as-convo", until=None, shown=True):
+    """Highlight `text` in `scope`, or with `until` from `text` to the end of `until`, and wait for the action."""
+    page.evaluate(SELECT, [scope, text, until])
+    if shown:
+        page.wait_for_function(PICK_SHOWN)
+
+
+def open_about(page):
+    """Press the action by the highlighted text, and wait for the side chat it opens."""
+    page.click("#as-pick")
     page.wait_for_function("document.querySelector('#as-side-view').getClientRects().length > 0")
     return page.evaluate(SEEN)
+
+
+def open_side(page, text=PICKED):
+    """Open a side chat the one way there is: highlight `text` in the conversation and press the action by it."""
+    highlight(page, text)
+    return open_about(page)
 
 
 def calls(page, of=None):
     return [call for call in page.evaluate("window.calls") if of is None or call[0] == of]
 
 
-@pytest.mark.parametrize("item", ["", "7"])
-def test_a_button_in_the_composer_opens_a_side_chat_of_the_conversation(browser, item):
-    page = open_chat(browser, item=item)
-    # One button, named, in the composer beside the one for screenshots. Nothing is opened until it is pressed.
-    assert page.get_by_role("button", name="Side chat", exact=True).count() == 1
-    assert page.evaluate("document.querySelector('#as-side').closest('form').id") == "as-form"
-    assert page.get_attribute("#as-side", "title").startswith("Side chat: ask a follow-up about this conversation")
+def nothing_opens(page):
+    """With nothing highlighted: the action is not on screen, and a click that reached it all the same would open
+    nothing and call nothing."""
+    before = calls(page)
+    page.evaluate("document.querySelector('#as-pick').click()")
+    page.evaluate("() => new Promise((done) => requestAnimationFrame(() => setTimeout(done, 50)))")
     seen = page.evaluate(SEEN)
-    assert seen["button"] and not seen["side"] and seen["convo"] and seen["form"] and calls(page) == []
+    return not seen["pick"] and not seen["side"] and calls(page) == before
 
-    seen = open_side(page)
-    assert calls(page) == [["side", "open", "demo", item]]
-    # It takes the conversation's place, under a header that names it and has the way back, and starts empty.
-    assert seen["side"] and not seen["convo"] and not seen["form"] and not seen["button"]
-    assert (seen["heading"], seen["back"], seen["empty"], seen["said"]) == ("Side chat", "Back to main chat", EMPTY, [])
-    assert seen["status"] is None and seen["sideSend"] == "Send"
-    assert seen["focus"] == "as-side-input"      # ready to type the follow-up
+
+def assert_the_composers_row_fits(page, width):
+    """The main composer's bottom row: the screenshot button at the left and Send (or Stop) at the right, in one
+    row and inside the panel, with the hint about the keys between them, on one line, where there is room for it."""
+    bar = page.evaluate(BOXES, ["#as-attach", "#as-send", "#as-form .hint", "#as-form"])
+    attach, send, hint, form = bar["#as-attach"], bar["#as-send"], bar["#as-form .hint"], bar["#as-form"]
+    assert form["left"] <= attach["left"] and attach["right"] <= send["left"] and send["right"] <= form["right"] <= width, bar
+    assert abs(attach["top"] - send["top"]) < 4 and abs(attach["bottom"] - send["bottom"]) < 4, bar
+    assert (hint is not None) == (width >= 460), bar
+    if hint:
+        assert attach["right"] <= hint["left"] and hint["right"] <= send["left"], bar
+        assert attach["top"] <= hint["top"] and hint["bottom"] <= attach["bottom"] and hint["bottom"] - hint["top"] < 24, bar
+    assert page.evaluate("document.querySelector('#host').scrollWidth") <= width
+
+
+@pytest.mark.parametrize("item, width", [("", 900), ("", 460), ("", 260), ("7", 468), ("7", 300)])
+def test_the_message_box_has_no_side_chat_button_and_nothing_opens_one_with_nothing_highlighted(browser, item, width):
+    page = open_chat(browser, item=item, width=width)
+    # The message box has the screenshot button and Send, and no button in the chat is named for a side chat.
+    assert page.evaluate("[...document.querySelectorAll('#as-form button')].map((b) => b.id)") == ["as-attach", "as-send"]
+    assert page.locator("#as-form").get_by_text("Side chat").count() == 0
+    assert page.get_by_role("button", name=re.compile("side chat", re.I)).count() == 0
+    assert_the_composers_row_fits(page, width)
+    seen = page.evaluate(SEEN)
+    assert not seen["pick"] and not seen["side"] and seen["convo"] and seen["form"] and calls(page) == []
+    # The one thing that opens a side chat is the action by highlighted text, which is not there with none.
+    assert nothing_opens(page) and page.evaluate("window.told") == []
+    highlight(page, PICKED)
+    assert page.get_by_role("button", name=re.compile("side chat", re.I)).count() == 1
+    assert page.evaluate("document.querySelector('#as-pick').closest('form')") is None      # by the text, not in the message box
+    assert_the_composers_row_fits(page, width)
     page.close()
 
 
@@ -176,7 +240,7 @@ def test_a_follow_up_is_asked_and_answered_in_the_side_chat_and_back_returns_to_
     assert seen["said"] == [QUESTION, ANSWER] and not seen["loader"]
 
     # The question went to the side chat, by its id, and nothing was sent to the main chat or stopped in it.
-    assert calls(page) == [["side", "open", "demo", item], ["side", "send", "demo", "side-1", QUESTION, item]]
+    assert calls(page) == [["side", "open", "demo", item, PICKED], ["side", "send", "demo", "side-1", QUESTION, item]]
     assert [e["text"] for e in page.evaluate("window.main.events")] == [ASKED, "It now keeps the page" if streaming else "It now keeps the page you asked for."]
     assert page.evaluate("window.main.running") is streaming
 
@@ -196,7 +260,7 @@ def test_a_follow_up_is_asked_and_answered_in_the_side_chat_and_back_returns_to_
     # Back: the same conversation, as it is now, with the composer and what was typed in it. The side chat is closed.
     page.click("#as-side-back")
     seen = page.evaluate(SEEN)
-    assert not seen["side"] and seen["convo"] and seen["form"] and seen["button"]
+    assert not seen["side"] and seen["convo"] and seen["form"] and not seen["pick"]
     assert seen["main"] == [ASKED, "It now keeps the page you asked for."] and seen["said"] == []
     assert page.input_value("#as-input") == "a half-written message" and seen["focus"] == "as-input" and seen["send"] == "Send"
     assert calls(page)[-1] == ["side", "close", "demo", "side-1", item] and page.evaluate("window.side") is None
@@ -223,7 +287,7 @@ def test_the_side_chat_can_be_closed_while_the_main_chat_is_still_answering(brow
     page.wait_for_function("document.querySelector('#as-convo .msg-agent').textContent.trim() === 'It now keeps'")
     seen = page.evaluate(SEEN)
     assert not seen["side"] and seen["convo"] and seen["form"] and seen["send"] == "Stop" and seen["main"] == [ASKED, "It now keeps"]
-    assert calls(page) == [["side", "open", "demo", ""], ["side", "send", "demo", "side-1", QUESTION, ""], ["side", "close", "demo", "side-1", ""]]
+    assert calls(page) == [["side", "open", "demo", "", PICKED], ["side", "send", "demo", "side-1", QUESTION, ""], ["side", "close", "demo", "side-1", ""]]
     assert page.evaluate("window.main.running") is True
     polled = page.evaluate("window.polls.side")
     page.evaluate("window.mainSays(' the page you asked for.', true)")
@@ -245,9 +309,9 @@ def test_every_side_chat_starts_empty(browser):
     page.click("#as-side-back")
 
     seen = open_side(page)
-    assert seen["said"] == [] and seen["empty"] == EMPTY and page.input_value("#as-side-input") == ""
-    assert [call[1:] for call in calls(page, "side")] == [["open", "demo", ""], ["send", "demo", "side-1", QUESTION, ""],
-                                                          ["close", "demo", "side-1", ""], ["open", "demo", ""]]
+    assert seen["said"] == [] and seen["empty"] == EMPTY_QUOTE and page.input_value("#as-side-input") == ""
+    assert [call[1:] for call in calls(page, "side")] == [["open", "demo", "", PICKED], ["send", "demo", "side-1", QUESTION, ""],
+                                                          ["close", "demo", "side-1", ""], ["open", "demo", "", PICKED]]
     # What is asked now goes to the new one.
     page.fill("#as-side-input", "and again?")
     page.press("#as-side-input", "Enter")
@@ -286,19 +350,11 @@ def test_the_header_says_when_the_main_chat_waits_for_an_ok(browser):
     page.close()
 
 
-def test_a_conversation_with_nothing_said_has_no_side_chat_to_open(browser):
-    page = open_chat(browser, main=[])
-    page.click("#as-side")
-    assert page.evaluate("window.told") == ["There's nothing to follow up on yet. Ask in this chat first, then open a side chat."]
-    seen = page.evaluate(SEEN)
-    assert calls(page) == [] and not seen["side"] and seen["convo"] and seen["form"]
-    page.close()
-
-
 def test_a_side_chat_that_cannot_be_opened_leaves_the_main_chat_showing(browser):
     page = open_chat(browser)
     page.evaluate("() => { window.refuse = 'Unknown project.'; }")
-    page.click("#as-side")
+    highlight(page, PICKED)
+    page.click("#as-pick")
     page.wait_for_function("window.told.length === 1")
     seen = page.evaluate(SEEN)
     assert page.evaluate("window.told") == ["Unknown project."] and not seen["side"] and seen["convo"] and seen["form"]
@@ -346,44 +402,31 @@ def test_whatever_takes_the_person_elsewhere_closes_the_side_chat(browser, way):
 def test_a_side_chat_that_arrives_after_the_person_left_is_closed_unseen(browser):
     page = open_chat(browser)
     page.evaluate("() => { window.holdOpen = new Promise((done) => { window.release = done; }); }")
-    page.click("#as-side")
-    page.click("#as-side")      # a second press while the first is on its way opens nothing more
+    highlight(page, PICKED)
+    page.click("#as-pick")
+    page.click("#as-pick")      # a second press while the first is on its way opens nothing more
     page.evaluate("() => window.Assistant.show('demo', document.querySelector('#host'), { item: '7' })")
     page.wait_for_function("document.querySelector('#as-convo .msg-user')")
     page.evaluate("window.release()")
     page.wait_for_function("window.calls.length === 2")
-    assert calls(page) == [["side", "open", "demo", ""], ["side", "close", "demo", "side-1", ""]]
+    assert calls(page) == [["side", "open", "demo", "", PICKED], ["side", "close", "demo", "side-1", ""]]
     seen = page.evaluate(SEEN)
     assert not seen["side"] and seen["convo"] and seen["form"]
     page.close()
 
 
-# Each part's box, or null when it takes no room.
-BOXES = """(parts) => Object.fromEntries(parts.map((s) => {
-  const b = document.querySelector(s)?.getBoundingClientRect();
-  return [s, b && b.width && b.height ? { left: b.left, right: b.right, top: b.top, bottom: b.bottom, width: b.width } : null];
-}))"""
-
-
 @pytest.mark.parametrize("scheme", ["light", "dark"])
 @pytest.mark.parametrize("item, width", [("", 900), ("", 460), ("", 260), ("7", 468), ("7", 300)])   # down to the narrowest panel of each
-def test_the_button_and_the_side_chat_fit_a_narrow_panel(browser, scheme, item, width):
+def test_the_composers_row_and_the_side_chat_fit_a_narrow_panel(browser, scheme, item, width):
     page = open_chat(browser, main=STREAMING, running=True, item=item, scheme=scheme, width=width)
-    # In the composer: the screenshot button, Side chat, then Stop at the right, in one row and inside the panel.
-    bar = page.evaluate(BOXES, ["#as-attach", "#as-side", "#as-send", "#as-form .hint", "#as-side .as-side-label", "#as-form"])
-    attach, side, send, form = bar["#as-attach"], bar["#as-side"], bar["#as-send"], bar["#as-form"]
-    assert attach["right"] <= side["left"] and side["right"] <= send["left"] and send["right"] <= form["right"] <= width, bar
-    assert attach["left"] >= form["left"] and abs(side["top"] - send["top"]) < 4 and side["width"] >= 28, bar
-    hint = bar["#as-form .hint"]
-    assert (hint is not None) == (width >= 460) and (hint is None or side["right"] <= hint["left"] and hint["right"] <= send["left"]), bar
-    assert bar["#as-side .as-side-label"] is not None or width < 300, bar      # its word wherever there is room for it
-    assert page.evaluate("document.elementFromPoint(...((b) => [(b.left + b.right) / 2, (b.top + b.bottom) / 2])(document.querySelector('#as-side').getBoundingClientRect())).closest('button').id") == "as-side"
+    # In the composer: the screenshot button, then Stop at the right, in one row and inside the panel.
+    assert_the_composers_row_fits(page, width)
 
     open_side(page)
     page.fill("#as-side-input", QUESTION)
     page.press("#as-side-input", "Enter")
     page.wait_for_function("document.querySelector('#as-side-convo .msg-user')")
-    view = page.evaluate(BOXES, ["#as-side-view h3", "#as-side-main", "#as-side-back", "#as-side-convo .msg-user", "#as-side-form", "#as-side-send", "#as-side-input"])
+    view = page.evaluate(BOXES, ["#as-side-view h3", "#as-side-main", "#as-side-back", "#as-side-quote", "#as-side-convo .msg-user", "#as-side-form", "#as-side-send", "#as-side-input"])
     for name, box in view.items():
         assert box and box["left"] >= 0 and box["right"] <= width, (name, view)
     assert view["#as-side-view h3"]["bottom"] <= view["#as-side-convo .msg-user"]["top"] <= view["#as-side-form"]["top"], view
@@ -396,27 +439,9 @@ def test_the_button_and_the_side_chat_fit_a_narrow_panel(browser, scheme, item, 
     page.close()
 
 
-# ---- a side chat about highlighted text ------------------------------------------------------------------------
-# Text is highlighted as the person does it, with the mouse, or by setting the page's selection to the same thing,
-# which is what a drag ends as: from the first character of `text` where it first appears in `scope` to its last.
+# ---- the passage a side chat is about --------------------------------------------------------------------------
 
 ANSWERED = "It now keeps the page you asked for."
-ASK_QUOTE, ASK_CHAT = "Ask about the highlighted text…", "Ask a follow-up about the main chat…"
-EMPTY_QUOTE = "Ask about the highlighted text"
-PICK_SHOWN = "document.querySelector('#as-pick').getClientRects().length > 0"
-PICK_HIDDEN = "document.querySelector('#as-pick').getClientRects().length === 0"
-SELECT = """([scope, text, until]) => {
-  const find = (wanted) => {
-    const walker = document.createTreeWalker(document.querySelector(scope), NodeFilter.SHOW_TEXT);
-    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-      const at = node.data.indexOf(wanted);
-      if (at >= 0) return [node, at];
-    }
-    throw new Error(`${wanted} is not in ${scope}`);
-  };
-  const [from, start] = find(text), [to, end] = until ? find(until) : [from, start];
-  getSelection().setBaseAndExtent(from, start, to, end + (until || text).length);
-}"""
 # Where the highlighted text, the action and the conversation are on screen.
 PLACED = """() => {
   const box = (b) => ({ left: b.left, right: b.right, top: b.top, bottom: b.bottom });
@@ -424,19 +449,6 @@ PLACED = """() => {
            pick: box(document.querySelector("#as-pick").getBoundingClientRect()),
            convo: box(document.querySelector("#as-convo").getBoundingClientRect()) };
 }"""
-
-
-def highlight(page, text, scope="#as-convo", until=None, shown=True):
-    """Highlight `text` in `scope`, or with `until` from `text` to the end of `until`, and wait for the action."""
-    page.evaluate(SELECT, [scope, text, until])
-    if shown:
-        page.wait_for_function(PICK_SHOWN)
-
-
-def open_about(page, button="#as-pick"):
-    page.click(button)
-    page.wait_for_function("document.querySelector('#as-side-view').getClientRects().length > 0")
-    return page.evaluate(SEEN)
 
 
 @pytest.mark.parametrize("item", ["", "7"])
@@ -447,7 +459,7 @@ def test_highlighting_text_in_an_answer_offers_a_side_chat_about_it_beside_the_s
     highlight(page, "keeps the page", "#as-convo .msg-agent")
     # One small action, named for what it does, right above the highlighted words and inside the conversation.
     assert page.get_by_role("button", name="Side chat about the highlighted text", exact=True).count() == 1
-    assert page.get_by_role("button", name="Side chat", exact=True).count() == 1      # the composer's is still the one of that name
+    assert page.get_by_role("button", name=re.compile("side chat", re.I)).count() == 1      # and no other opens a side chat
     assert page.inner_text("#as-pick") == "Side chat" and page.get_attribute("#as-pick", "title").startswith("Side chat about the highlighted text")
     at = page.evaluate(PLACED)
     assert 0 <= at["selection"]["top"] - at["pick"]["bottom"] <= 10, at
@@ -462,6 +474,7 @@ def test_highlighting_text_in_an_answer_offers_a_side_chat_about_it_beside_the_s
     assert calls(page) == [["side", "open", "demo", item, "keeps the page"]]
     assert seen["side"] and not seen["convo"] and not seen["form"] and not seen["pick"]
     assert seen["quote"] == "keeps the page" and seen["heading"] == "Side chat" and seen["said"] == []
+    assert (seen["back"], seen["status"], seen["sideSend"]) == ("Back to main chat", None, "Send")
     assert page.inner_text("#as-side-quote figcaption").lower() == "highlighted in the main chat"
     view = page.evaluate(BOXES, ["#as-side-view h3", "#as-side-quote", "#as-side-convo", "#as-side-form"])
     assert view["#as-side-view h3"]["bottom"] <= view["#as-side-quote"]["top"], view
@@ -486,28 +499,6 @@ def test_highlighting_text_in_an_answer_offers_a_side_chat_about_it_beside_the_s
     assert seen["convo"] and seen["form"] and not seen["side"] and seen["main"] == [ASKED, ANSWERED]
     assert (seen["pick"], seen["quote"], seen["selected"]) == (False, None, "")
     assert [e["text"] for e in page.evaluate("window.main.events")] == [ASKED, ANSWERED]
-    page.close()
-
-
-def test_the_composers_button_opens_about_the_highlighted_text_and_with_none_as_it_did_before(browser):
-    page = open_chat(browser)
-    page.fill("#as-input", "a half-written message")
-    highlight(page, "the page you asked for", "#as-convo .msg-agent")
-    seen = open_about(page, "#as-side")
-    assert calls(page) == [["side", "open", "demo", "", "the page you asked for"]]
-    assert (seen["quote"], seen["empty"], seen["ask"]) == ("the page you asked for", EMPTY_QUOTE, ASK_QUOTE)
-    page.click("#as-side-back")
-    assert page.input_value("#as-input") == "a half-written message"
-
-    # With nothing highlighted it is the side chat about the whole conversation: the call it always made, and no quote.
-    seen = open_about(page, "#as-side")
-    assert calls(page)[-1] == ["side", "open", "demo", ""]
-    assert (seen["quote"], seen["empty"], seen["ask"]) == (None, EMPTY, ASK_CHAT)
-    assert page.inner_text("#as-side-convo .as-empty p").startswith("This side chat has read the main chat up to now")
-    page.click("#as-side-back")
-    # And the one after a quoted one, opened from a new selection, quotes the new text alone.
-    highlight(page, ASKED[:12], "#as-convo .msg-user")
-    assert open_about(page)["quote"] == ASKED[:12]
     page.close()
 
 
@@ -576,14 +567,14 @@ def test_nothing_is_offered_for_whitespace_or_for_text_outside_the_main_conversa
     highlight(page, "keeps")
     page.evaluate("getSelection().setBaseAndExtent(document.querySelector('#as-convo .msg-agent .md').firstChild, 3, document.querySelector('#as-form .hint').firstChild, 4)")
     page.wait_for_function(PICK_HIDDEN)
-    # Clearing the selection takes the action away, and the composer's button then opens the plain side chat.
+    # Clearing the selection takes the action away, and with it the way to open a side chat.
     highlight(page, "keeps")
     page.evaluate("getSelection().removeAllRanges()")
     page.wait_for_function(PICK_HIDDEN)
+    assert nothing_opens(page) and calls(page) == []
 
-    seen = open_about(page, "#as-side")
-    assert calls(page) == [["side", "open", "demo", ""]] and seen["quote"] is None
-    # In the side chat's own transcript nothing is offered, and what is highlighted there is not taken along.
+    # In a side chat's own transcript nothing is offered, and what is highlighted there is not taken along.
+    assert open_side(page)["quote"] == PICKED
     page.fill("#as-side-input", QUESTION)
     page.press("#as-side-input", "Enter")
     page.evaluate("(text) => window.sideSays(text, true)", ANSWER)
@@ -593,9 +584,7 @@ def test_nothing_is_offered_for_whitespace_or_for_text_outside_the_main_conversa
     page.evaluate("() => new Promise((done) => requestAnimationFrame(() => setTimeout(done, 50)))")
     assert not page.evaluate(SEEN)["pick"]
     page.click("#as-side-back")
-    assert not page.evaluate(SEEN)["pick"]
-    assert open_about(page, "#as-side")["quote"] is None and calls(page)[-1] == ["side", "open", "demo", ""]
-    page.click("#as-side-back")
+    assert nothing_opens(page) and calls(page)[-1] == ["side", "close", "demo", "side-1", ""]
 
     # Opening History puts the action away with the conversation, and nothing in that view brings it back.
     highlight(page, "keeps")
@@ -610,7 +599,7 @@ def test_nothing_is_offered_for_whitespace_or_for_text_outside_the_main_conversa
     page.click("#as-history-back")
     seen = page.evaluate(SEEN)
     assert seen["convo"] and not seen["pick"]
-    assert open_about(page, "#as-side")["quote"] is None and calls(page)[-1] == ["side", "open", "demo", ""]
+    assert nothing_opens(page) and [call[1] for call in calls(page)] == ["open", "send", "close"]
     page.close()
 
 
@@ -620,11 +609,12 @@ def test_a_conversation_with_nothing_said_offers_nothing_for_its_introduction(br
     page.wait_for_function("getSelection().toString().trim() !== ''")
     page.evaluate("() => new Promise((done) => requestAnimationFrame(() => setTimeout(done, 50)))")
     assert not page.evaluate(SEEN)["pick"] and calls(page) == []
+    # Nor is anything opened, or said, should a click reach the action all the same.
+    assert nothing_opens(page) and page.evaluate("window.told") == []
     page.close()
 
 
-@pytest.mark.parametrize("button", ["#as-pick", "#as-side"])
-def test_the_passage_stays_highlighted_and_is_the_one_quoted_while_the_answer_goes_on_arriving(browser, button):
+def test_the_passage_stays_highlighted_and_is_the_one_quoted_while_the_answer_goes_on_arriving(browser):
     page = open_chat(browser, main=STREAMING, running=True)
     highlight(page, "It now", "#as-convo .msg-agent")
     # The answer grows, and the conversation is drawn again with it: the same words are still highlighted, and
@@ -637,7 +627,7 @@ def test_the_passage_stays_highlighted_and_is_the_one_quoted_while_the_answer_go
     at = page.evaluate(PLACED)
     assert 0 <= at["selection"]["top"] - at["pick"]["bottom"] <= 10 and abs(at["pick"]["left"] - at["selection"]["left"]) <= 1, at
 
-    seen = open_about(page, button)
+    seen = open_about(page)
     assert seen["quote"] == "It now" and seen["status"] == "The main chat is still answering."
     assert calls(page) == [["side", "open", "demo", "", "It now"]]
     # The main chat's answer keeps arriving underneath, it was sent nothing, and nothing was stopped in it.
@@ -654,8 +644,7 @@ def test_the_passage_stays_highlighted_and_is_the_one_quoted_while_the_answer_go
     page.close()
 
 
-@pytest.mark.parametrize("button", ["#as-pick", "#as-side"])
-def test_a_passage_that_a_repaint_took_off_the_screen_is_still_the_one_quoted(browser, button):
+def test_a_passage_that_a_repaint_took_off_the_screen_is_still_the_one_quoted(browser):
     page = open_chat(browser, main=STREAMING, running=True)
     highlight(page, "It now", "#as-convo .msg-agent")
     # The answer is drawn again without those words where they were: nothing is highlighted any more, but the
@@ -665,7 +654,7 @@ def test_a_passage_that_a_repaint_took_off_the_screen_is_still_the_one_quoted(br
     page.evaluate("() => new Promise((done) => requestAnimationFrame(() => setTimeout(done, 50)))")
     seen = page.evaluate(SEEN)
     assert seen["selected"] == "" and seen["pick"]
-    seen = open_about(page, button)
+    seen = open_about(page)
     assert seen["quote"] == "It now" and calls(page) == [["side", "open", "demo", "", "It now"]]
     assert calls(page, "main") == [] and page.evaluate("window.main.running") is True
     page.close()
@@ -679,17 +668,16 @@ def test_a_kept_passage_is_let_go_of_by_a_press_elsewhere(browser):
     assert page.evaluate(SEEN)["pick"]
     page.click("#as-input")
     page.wait_for_function(PICK_HIDDEN)
-    assert open_about(page, "#as-side")["quote"] is None and calls(page) == [["side", "open", "demo", ""]]
+    assert nothing_opens(page) and calls(page) == []
     page.close()
 
 
-@pytest.mark.parametrize("button", ["#as-pick", "#as-side"])
-def test_a_press_that_collapses_the_selection_does_not_lose_the_passage(browser, button):
+def test_a_press_that_collapses_the_selection_does_not_lose_the_passage(browser):
     page = open_chat(browser)
     highlight(page, "keeps the page", "#as-convo .msg-agent")
-    # A webview that drops the selection as soon as a button is pressed, before the click arrives.
+    # A webview that drops the selection as soon as the button is pressed, before the click arrives.
     page.evaluate("() => document.addEventListener('mousedown', () => getSelection().removeAllRanges())")
-    box = page.evaluate(BOXES, [button])[button]
+    box = page.evaluate(BOXES, ["#as-pick"])["#as-pick"]
     page.mouse.move((box["left"] + box["right"]) / 2, (box["top"] + box["bottom"]) / 2)
     page.mouse.down()
     page.wait_for_function("getSelection().toString() === ''")
@@ -713,11 +701,15 @@ def test_a_side_chat_that_cannot_be_opened_keeps_the_text_highlighted_to_try_aga
     page.close()
 
 
+# Whether the answer that reads `text` is wholly on screen in the conversation.
+IN_VIEW = """(text) => { const box = document.querySelector("#as-convo").getBoundingClientRect();
+  const at = [...document.querySelectorAll("#as-convo .msg-agent")].find((m) => m.textContent.trim() === text).getBoundingClientRect();
+  return at.top > box.top + 60 && at.bottom < box.bottom; }"""
 LONG = [e for n in range(1, 13) for e in ({"id": f"u{n}", "type": "user", "v": 2 * n - 1, "at": 1748964000 + n, "text": f"question number {n}?"},
                                           {"id": f"t{n}", "type": "text", "v": 2 * n, "at": 1748964000 + n, "text": f"Answer number {n} is here."})]
 
 
-def test_back_returns_to_where_the_conversation_was_scrolled_and_the_next_side_chat_has_no_quote(browser):
+def test_back_returns_to_where_the_conversation_was_scrolled_with_nothing_highlighted_for_the_next_side_chat(browser):
     page = open_chat(browser, main=LONG)
     top = "document.querySelector('#as-convo').scrollTop"
     page.evaluate(f"{top} = 180")
@@ -739,10 +731,14 @@ def test_back_returns_to_where_the_conversation_was_scrolled_and_the_next_side_c
     assert open_about(page)["quote"] == visible
     page.click("#as-side-back")
     assert page.evaluate(top) == 180 and page.evaluate(SEEN)["main"] == [e["text"] for e in LONG]
-    # A side chat opened now is about the conversation: the passage went with the side chat that had it.
-    seen = open_about(page, "#as-side")
-    assert seen["quote"] is None and (seen["empty"], seen["ask"]) == (EMPTY, ASK_CHAT)
-    assert [call[1:] for call in calls(page)] == [["open", "demo", "", visible], ["close", "demo", "side-1", ""], ["open", "demo", ""]]
+    # The passage went with the side chat that had it: nothing is highlighted now, so there is none to open.
+    assert nothing_opens(page) and page.evaluate(SEEN)["selected"] == ""
+    assert [call[1:] for call in calls(page)] == [["open", "demo", "", visible], ["close", "demo", "side-1", ""]]
+    # The next one is opened from a new selection, and quotes that alone.
+    other = next(e["text"] for e in LONG if e["type"] == "text" and e["text"] != visible and page.evaluate(IN_VIEW, e["text"]))
+    seen = open_side(page, other)
+    assert (seen["quote"], seen["empty"], seen["ask"]) == (other, EMPTY_QUOTE, ASK_QUOTE)
+    assert calls(page)[-1] == ["side", "open", "demo", "", other]
     page.click("#as-side-back")
     assert page.evaluate(top) == 180
     page.close()

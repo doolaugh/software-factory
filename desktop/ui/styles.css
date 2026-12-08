@@ -1515,14 +1515,11 @@ img[data-shot]:not([src]) { visibility: hidden; aspect-ratio: 16 / 10; }
    selection, inside .as, over the conversation. */
 .as-pick { position: absolute; z-index: 3; left: 0; top: 0; }
 .as-pick svg { flex: none; width: 15px; height: 15px; color: var(--accent-ink); }
-/* The button that opens it, in the main composer beside the one for screenshots. In a composer too narrow for
-   both, the hint about the keys gives way to it. */
-#as-side { flex: none; padding: 0 9px; }
-#as-side svg { flex: none; width: 15px; height: 15px; }
+/* The main composer's bottom row: the screenshot button, the hint about the keys, then Send at the right. In a
+   narrow composer the hint gives way, before it would wrap or push Send out of the row. */
 .as .composer { flex: none; container: as-composer / inline-size; }
 .as .composer-bar [type="submit"] { flex: none; margin-left: auto; }
 @container as-composer (max-width: 400px) { #as-form .hint { display: none; } }
-@container as-composer (max-width: 210px) { #as-side .as-side-label { display: none; } }
 .as-empty { margin: 9vh auto 0; width: min(620px, 100% - 48px); display: flex; flex-direction: column; gap: 10px; text-align: center; }
 .as-empty h3 { margin: 0; font: 700 22px var(--display); letter-spacing: -0.02em; }
 .as-empty p { margin: 0; color: var(--text-muted); line-height: 1.6; }
