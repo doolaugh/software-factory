@@ -296,17 +296,15 @@ def test_a_failed_call_shows_its_error_in_the_view(browser):
     page.close()
 
 
-@pytest.mark.parametrize("way_back", ["back", "escape", "history"])
+@pytest.mark.parametrize("way_back", ["back", "escape"])
 def test_back_returns_to_the_conversation_with_the_composer_and_the_draft(browser, way_back):
     page = open_chat(browser)
     page.fill("#as-input", "a half-written question")
     open_history(page, rows=3)
     if way_back == "back":
         page.click("#as-history-back")
-    elif way_back == "escape":
-        page.keyboard.press("Escape")
     else:
-        page.click("#as-history")
+        page.keyboard.press("Escape")
     seen = page.evaluate(SEEN)
     assert not seen["view"] and seen["convo"] and seen["form"] and seen["input"] and seen["expanded"] == "false"
     assert seen["rows"] == []
@@ -317,6 +315,65 @@ def test_back_returns_to_the_conversation_with_the_composer_and_the_draft(browse
     assert page.evaluate("window.escaped") == 0
     page.keyboard.press("Escape")
     assert page.evaluate("window.escaped") == 1 and not page.evaluate(SEEN)["view"]
+    page.close()
+
+
+@pytest.mark.parametrize("way_back", ["back", "escape"])
+@pytest.mark.parametrize("item", ["", "7"])
+def test_history_pressed_with_the_view_open_leaves_the_view_as_it_is(browser, item, way_back):
+    # More past conversations than the panel has room for, every one found by the word that is typed.
+    many = [{"id": f"{n:032x}", "title": f"Where is the index built, part {n + 1}?", "created_at": 1748000000 - n * 3600,
+             "active_at": 1748000600 - n * 3600, "messages": 2, "item_id": item} for n in range(30)]
+    page = open_chat(browser, item=item)
+    page.fill("#as-input", "a half-written question")
+    page.evaluate("(many) => { window.past = () => many; }", many)
+    open_history(page, rows=len(many))
+    page.fill(SEARCH, "index")
+    shown(page, many)
+    page.wait_for_timeout(PAUSE)
+    # What the view is like before the click: scrolled part of the way down its results.
+    state = """() => {
+      const list = document.querySelector("#as-history-list"), button = document.querySelector("#as-history");
+      return { scroll: list.scrollTop, search: document.querySelector("#as-history-search").value, on: button.classList.contains("on"),
+               same: document.querySelector("#as-history-view [data-history-open]") === window.firstRow,
+               asked: window.asked.length, searched: window.searched.length };
+    }"""
+    page.evaluate("""() => {
+      window.firstRow = document.querySelector("#as-history-view [data-history-open]");
+      document.querySelector("#as-history-list").scrollTop = 120;
+    }""")
+    before, was = page.evaluate(SEEN), page.evaluate(state)
+    assert before["view"] and not before["convo"] and not before["form"] and before["expanded"] == "true"
+    assert was == {"scroll": 120, "search": "index", "on": True, "same": True, "asked": 1, "searched": 1}
+    assert [row["id"] for row in before["rows"]] == [c["id"] for c in many]
+
+    # The button again, and once more: the view stays, and nothing in it or under it has changed or is asked for again.
+    for _ in range(2):
+        page.click("#as-history")
+        page.wait_for_timeout(PAUSE)
+        seen = page.evaluate(SEEN)
+        assert seen["view"] and not seen["convo"] and not seen["form"] and seen["expanded"] == "true"
+        assert seen == before and page.evaluate(state) == was
+        assert page.evaluate("window.asked") == [["demo", item]] and page.evaluate("window.searched") == [["demo", "index", item]]
+
+    # The ways back still lead to the conversation, with what was typed in the message box and the caret in it.
+    if way_back == "back":
+        page.click("#as-history-back")
+    else:
+        page.keyboard.press("Escape")
+    seen = page.evaluate(SEEN)
+    assert not seen["view"] and seen["convo"] and seen["form"] and seen["input"] and seen["expanded"] == "false"
+    assert seen["rows"] == [] and seen["messages"] == before["messages"]
+    assert not page.evaluate("document.querySelector('#as-history').classList.contains('on')")
+    assert page.input_value("#as-input") == "a half-written question"
+    assert page.evaluate("document.activeElement.id") == "as-input"
+    assert page.evaluate("window.escaped") == 0
+
+    # From the conversation the button opens the view as before: the whole list, with an empty search box.
+    page.click("#as-history")
+    page.wait_for_function("window.asked.length === 2")
+    shown(page, many, found=False)
+    assert page.input_value(SEARCH) == "" and page.evaluate(SEEN)["expanded"] == "true"
     page.close()
 
 

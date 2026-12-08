@@ -675,7 +675,9 @@
     });
     $("#as-side-form").addEventListener("submit", (e) => { e.preventDefault(); submitSide(); });
     $("#as-side-convo").addEventListener("click", toggleTool);
-    $("#as-history").onclick = () => (A.history.open ? closeHistory(true) : openHistory());
+    // History opens the view and is not a way out of it: pressed with the view open it leaves the view as it is.
+    // The back arrow and Escape go back to the conversation.
+    $("#as-history").onclick = () => { if (!A.history.open) openHistory(); };
     $("#as-history-back").onclick = () => closeHistory(true);
     $("#as-history-clear").onclick = clearHistory;
     $("#as-history-search").oninput = typedInHistory;
