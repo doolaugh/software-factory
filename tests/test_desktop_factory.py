@@ -340,6 +340,62 @@ def test_an_issue_filed_for_the_backlog_with_dependencies_has_its_links_and_no_t
     assert store.get_item("demo", new)["deps"] == ["2"]
 
 
+def test_an_issue_filed_for_a_target_branch_carries_its_base_label_from_creation(api, tracker, created_with):
+    made = api.factory_create_issue("demo", "Title", "Body", False, True, None, "try-x")
+    new = made["item_id"]
+    assert created_with == [["factory", "base:try-x"]] and tracker.log == [("create", new)]
+    assert tracker.issues[new].labels == ["factory", "base:try-x"] and tracker.issues[new].body == "Body"
+    assert made == {"item_id": new, "url": tracker.issues[new].url, "queued": True, "linked": [], "unlinked": [], "refused": ""}
+    assert store.get_item("demo", new)["status"] == store.READY
+
+    # A PRD carries its own label too, and the name is stripped.
+    prd = api.factory_create_issue("demo", "Accounts", "Spec", prd=True, target_branch="  try-x ")
+    assert created_with[1] == ["factory", "prd", "base:try-x"]
+    assert tracker.issues[prd["item_id"]].labels == ["factory", "prd", "base:try-x"]
+
+    # For the backlog: the label, and nothing that hands it over. The project's own base branch is labelled as asked.
+    base = store.get_project("demo").get("base_branch") or "main"
+    kept = api.factory_create_issue("demo", "Someday", queue=False, target_branch=base)
+    assert created_with[2] == [f"base:{base}"] and kept["queued"] is False and store.get_item("demo", kept["item_id"]) is None
+
+
+def test_an_issue_filed_with_dependencies_for_a_target_branch_has_its_base_label_before_the_trigger_label(api, tracker, created_with):
+    tracker.add(2, "Add users table")
+    made = api.factory_create_issue("demo", "Add login", "Sign people in.", False, True, ["2"], "try-x")
+    new = made["item_id"]
+    assert created_with == [["base:try-x"]]
+    assert tracker.log == [("create", new), ("link", new, "2"), ("label", new, "factory")]
+    assert tracker.issues[new].labels == ["base:try-x", "factory"] and tracker.links[new] == ["2"]
+    assert (made["queued"], made["linked"], made["unlinked"]) == (True, ["2"], [])
+
+    prd = api.factory_create_issue("demo", "Accounts", "Spec", prd=True, depends_on=["2"], target_branch="release/1.x")
+    assert created_with[1] == ["prd", "base:release/1.x"]
+    assert tracker.issues[prd["item_id"]].labels == ["prd", "base:release/1.x", "factory"]
+
+
+@pytest.mark.parametrize("blank", ["", "   ", "\t\n", None])
+def test_an_issue_filed_with_no_target_branch_has_the_labels_it_always_had(api, tracker, created_with, blank):
+    tracker.add(2, "Add users table")
+    plain = api.factory_create_issue("demo", "Fix typo", "In the footer.", False, True, None, blank)
+    assert created_with == [["factory"]] and tracker.log == [("create", plain["item_id"])]
+    assert tracker.issues[plain["item_id"]].body == "In the footer."
+    waits = api.factory_create_issue("demo", "Accounts", "Spec", True, True, ["2"], blank)
+    new = waits["item_id"]
+    assert created_with[1] == ["prd"] and tracker.issues[new].labels == ["prd", "factory"]
+    assert tracker.log[1:] == [("create", new), ("link", new, "2"), ("label", new, "factory")]
+
+
+@pytest.mark.parametrize("name", ["a b", "-x", "HEAD", "a..b", "x.lock", "base:x", 7])
+def test_an_issue_filed_for_an_invalid_target_branch_is_refused_before_anything_is_filed(api, tracker, created_with, name):
+    tracker.add(2, "Add users table")
+    with pytest.raises(ValueError) as refused:
+        api.factory_create_issue("demo", "Title", "Body", False, True, ["2"], name)
+    assert str(refused.value) == f"'{name}' is not a valid branch name."
+    with pytest.raises(ValueError, match="not a valid branch name"):
+        api.factory_create_issue("demo", "Title", target_branch=name)
+    assert created_with == [] and tracker.log == [] and list(tracker.issues) == ["2"]
+
+
 def test_a_new_issue_goes_on_the_board_from_a_read_made_after_its_links_were_set(api, tracker, monkeypatch):
     """Adapters answer `blocked_by` from what the read of an issue carried, and the read `create_issue`
     returns was made before the links: queued from it, the item would wait for nothing."""

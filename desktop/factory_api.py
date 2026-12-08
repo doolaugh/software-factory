@@ -24,7 +24,7 @@ from urllib.parse import quote
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
-from factory import board, config, filing, http, secrets, store, sync, trackers
+from factory import board, config, filing, http, secrets, store, sync, target, trackers
 from factory.config import DEFAULTS, project_setting, token_budget
 from factory.trackers.github import API as GITHUB_API
 from factory.trackers.github import GitHub, repo_from_url
@@ -1046,7 +1046,7 @@ class FactoryApi:
 
     @_locked
     def factory_create_issue(self, project_id: str, title: str, body: str = "", prd: bool = False,
-                             queue: bool = True, depends_on: list | None = None) -> dict:
+                             queue: bool = True, depends_on: list | None = None, target_branch: str = "") -> dict:
         """File an issue in the project's tracker. With `queue` it is labelled
         for the factory and queued without waiting for the next poll;
         otherwise it only lands in the tracker's backlog.
@@ -1056,6 +1056,13 @@ class FactoryApi:
         the body. The order is create, link, label (`filing.file_issue`), so no
         agent can pick the issue up before it is linked. If a link can't be set, the
         issue stays filed, but it is not handed to the agents and not queued.
+
+        `target_branch` is the branch the issue should be worked against instead of
+        the project's base branch. The issue is filed with the label `base:<branch>`
+        (`factory/target.py`), an ordinary label it has from creation, so it is there
+        before the trigger label. The label is added even when the branch is the
+        project's base branch. Empty: no such label. A name that isn't a valid
+        branch name raises ValueError, and nothing is filed.
 
         Returns `item_id` and `url`; `queued`: it was handed to the agents;
         `linked`: the ids it now waits for; `unlinked`: [{"id", "reason"}] for each
@@ -1069,9 +1076,15 @@ class FactoryApi:
         if depends_on is not None and not isinstance(depends_on, (list, tuple)):
             raise ValueError("depends_on is a list of issue ids.")
         deps = [dep for dep in (str(d).strip() for d in depends_on or []) if dep]
+        branch = target_branch.strip() if isinstance(target_branch, str) else target_branch
+        if branch and not target.valid(branch):
+            raise ValueError(f"'{branch}' is not a valid branch name.")
+        labels = [project_setting(project, "prd_label")] if prd else []
+        if branch:
+            labels.append(target.label(branch))
         tracker = trackers.for_project(project)
         filed = filing.file_issue(
-            tracker, title, (body or "").strip(), [project_setting(project, "prd_label")] if prd else [],
+            tracker, title, (body or "").strip(), labels,
             hand_over=project_setting(project, "trigger_label") if queue else None, deps=deps)
         issue = filed.issue
         if filed.handed_over:
