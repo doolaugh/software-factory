@@ -48,7 +48,7 @@ from cli import sessions
 from desktop import browser, chat_history
 from desktop.factory_api import _LIMITS
 from desktop.setup_api import _aws_message, list_bedrock_models, model_for_region, tool_path
-from factory import planner, secrets, store, trackers
+from factory import planner, secrets, store, target, trackers
 from factory.config import project_setting
 
 WORKSPACES = sessions.STATE_DIR / "workspaces"
@@ -95,7 +95,8 @@ agents or only into the backlog, to hand over later; the result tells you which.
 an existing item. If the new issue must wait for other open issues of this project, give their ids in depends_on. \
 They are set as dependency links in the tracker, the card shows them to the person, and no agent starts the issue \
 before they are done. The result tells you which links were set. Never write a dependency into the body: there it \
-has no effect.
+has no effect. If the person asked for the work to go into a branch other than the project's base branch, name it in \
+target_branch; otherwise leave that out.
 - close_issue drops an item for good, after the person confirms: it is taken back from the agents, its issue is closed \
 in the tracker as not planned and it leaves the board. If it has a pull request, the person chooses there whether that \
 is closed too; the result tells you what was closed. It is refused while an agent is working on the item. Use it only \
@@ -206,13 +207,18 @@ TOOLS = [
           {"item_id": {"type": "string", "description": "Default: the item this chat is about."}, "instructions": {"type": "string"}}, ["instructions"]),
     _tool("create_issue", "File an issue in the project's tracker, after the person confirms. They choose whether it is "
                           "handed to the agents now or only added to the backlog. Issues it must wait for go in "
-                          "depends_on, which sets them as dependency links in the tracker, and not in the body.",
+                          "depends_on, which sets them as dependency links in the tracker, and not in the body. "
+                          "target_branch makes the work go into that branch instead of the project's base branch.",
           {"title": {"type": "string"}, "body": {"type": "string", "description": "Markdown. No dependency lines: use depends_on."},
            "kind": {"type": "string", "enum": ["task", "prd"]},
            "depends_on": {"type": "array", "items": {"type": "string"},
                           "description": "Ids of this project's open issues that must be done before work on this one starts. "
                                          "factory_items lists the items on the board. The person sees them on the card. "
-                                         "Leave it out when the issue waits for nothing."}}, ["title", "body"]),
+                                         "Leave it out when the issue waits for nothing."},
+           "target_branch": {"type": "string",
+                             "description": "The branch the work should go into instead of the project's base branch. "
+                                            "Leave it out unless the person asked for a branch. A branch that does not "
+                                            "exist is created from the base branch."}}, ["title", "body"]),
     _tool("close_issue", "Close an issue in the project's tracker as not planned, after the person confirms: what the app's "
                          "Close issue button does. The item is taken back from the agents and leaves the board. Refused while "
                          "an agent is working on it. Only when the person asks to drop or close an item.",
@@ -1573,7 +1579,7 @@ class AssistantApi:
                 system = (SIDE_SYSTEM if side else SYSTEM) + "\n\n" + SYSTEM_NOW.format(
                     project=chat.project_id, repo=project.get("repo_url", ""), base=project.get("base_branch") or "main",
                     workspace=workspace, state=self._assistant_head(workspace) or "nothing checked out yet",
-                    item=self._assistant_item_context(chat)).rstrip() + context
+                    item=self._assistant_item_context(chat, project)).rstrip() + context
                 chat.trim()
                 live = {"event": None}
 
@@ -1634,21 +1640,25 @@ class AssistantApi:
             chat.running = False
             chat.touch(chat.events[-1])    # wake the poller so it sees running=False
 
-    def _assistant_item_context(self, chat: Chat) -> str:
-        """For a chat opened from a work item: what that item is, read fresh each turn."""
+    def _assistant_item_context(self, chat: Chat, project: dict | None = None) -> str:
+        """For a chat opened from a work item: what that item is, read fresh each turn. `project` is the
+        project's record, for a caller that has read it already."""
         if not chat.item_id:
             return ""
         try:
             item = self.factory_item(chat.project_id, chat.item_id)
         except Exception:  # noqa: BLE001 - the chat still works without it
             return f"\nThis conversation is about work item {chat.item_id}.\n"
+        into = ""
+        if item.get("conflicted"):    # the branch its pull request is merged into: its own target, or the project's base branch
+            into = target.of(project if project is not None else self._assistant_project(chat.project_id), item)
         facts = {"Item": item.get("item_id"), "Title": item.get("title"), "Kind": item.get("kind"),
                  "Status": store.item_state(item), "Branch": item.get("branch"),
                  "Pull request": f"#{item['pr_number']} {item.get('pr_url') or ''}".strip() if item.get("pr_number") else None,
                  "Issue": item.get("url"), "Error": item.get("error"),
                  "Awaiting approval": "the agent's changes are pushed to the branch above, but no pull request is open yet; "
                                       "the person opens it from the item's panel" if item.get("awaiting_approval") else None,
-                 "Merge conflict": "the pull request does not merge cleanly into the base branch" if item.get("conflicted") else None}
+                 "Merge conflict": f"the pull request does not merge cleanly into {into}" if item.get("conflicted") else None}
         lines = [f"{k}: {v}" for k, v in facts.items() if v]
         return ("\nThis conversation is about one work item. \"It\", \"this issue\" and \"the pull request\" mean this item "
                 "unless the person says otherwise; do not ask which one they mean.\n" + "\n".join(lines)
@@ -1999,11 +2009,20 @@ class AssistantApi:
         if not isinstance(wanted, (list, tuple)):
             raise ValueError('depends_on is a list of issue ids, for example ["12"]. Nothing was filed.')
         deps = list(dict.fromkeys(d for d in (str(d).strip().lstrip("#").strip() for d in wanted) if d))
+        branch = args.get("target_branch")
+        branch = branch.strip() if isinstance(branch, str) else branch
+        # Checked before the person is asked, like the dependencies: the card never names a branch the issue can't target.
+        if branch and not target.valid(branch):
+            raise ValueError(f"Nothing was filed and the person was not asked: target_branch {str(branch)[:100]!r} is not a valid git "
+                             "branch name. Call create_issue again with the name of the branch the person asked for, or "
+                             "without target_branch if the work should go into the project's base branch.")
         # Checked before the person is asked, so the card never shows a dependency that will not be set.
         titles = self._assistant_open_issues(chat.project_id, deps) if deps else {}
         # The dependencies come before the body: the card cuts its markdown, and they must stay in view.
         waits_for = "".join(f"- {_ref(d)} {' '.join(titles[d].split())[:120]}\n" for d in deps)
         markdown = f"**Waits for**\n\n{waits_for}\n{body}" if deps else body
+        if branch:    # ahead of the body for the same reason
+            markdown = f"**Target branch** {branch}\n\n{markdown}"
         starts = "starts once the issues it waits for are done" if deps else "starts right away"
         # Filing work spends money, so "run everything in this chat" doesn't cover it. The person also
         # chooses here whether agents start on it now or it only joins the backlog.
@@ -2013,29 +2032,32 @@ class AssistantApi:
             "note": f"Handed to agents, work on it {starts}. In the backlog it waits until you hand it over from the board."},
             always_ask=True)
         queue = how != "alt"
-        made = self.factory_create_issue(chat.project_id, title, body, prd, queue, depends_on=deps)
+        # Named only when there is one, so an issue for the base branch is filed with the call it always was.
+        where = {"target_branch": branch} if branch else {}
+        made = self.factory_create_issue(chat.project_id, title, body, prd, queue, depends_on=deps, **where)
         link = f" {made['url']}" if made.get("url") else ""
+        into = f" It targets the branch {branch}: the work goes into {branch} instead of the project's base branch." if branch else ""
         linked = ", ".join(_ref(str(d)) for d in made.get("linked") or [])
         missing = "; ".join(f"{_ref(str(u.get('id')))} ({u.get('reason') or 'the tracker gave no reason'})" for u in made.get("unlinked") or [])
         waits = f" It is linked in the tracker to wait for {linked}." if linked else ""
         if missing and queue:
             return (f"Filed issue {made['item_id']}, but it was not handed to the agents, because it could not be linked in the "
-                    f"tracker to wait for {missing}.{link}{waits} No agent is working on it. Tell the person which link "
+                    f"tracker to wait for {missing}.{link}{into}{waits} No agent is working on it. Tell the person which link "
                     "is missing and why. They can link the issues in the tracker and then hand this one over from the board's "
                     "Backlog column.")
         if missing:
             return (f"Filed issue {made['item_id']} in the backlog only, as the person chose, so it was not handed to the agents. "
-                    f"It could not be linked in the tracker to wait for {missing}.{link}{waits} Tell the person which link is missing "
+                    f"It could not be linked in the tracker to wait for {missing}.{link}{into}{waits} Tell the person which link is missing "
                     "and why. They should link the issues in the tracker before they hand this one over from the "
                     "board's Backlog column, or it will not wait.")
         if queue and made.get("refused"):
             return (f"Filed issue {made['item_id']} and linked it in the tracker to wait for {linked}, but it was not handed to the "
-                    f"agents: the tracker refused the label that hands it over ({made['refused']}).{link} No agent is working on "
+                    f"agents: the tracker refused the label that hands it over ({made['refused']}).{link}{into} No agent is working on "
                     "it. The person can try to hand it over from the board's Backlog column.")
         if queue:
-            return (f"Filed issue {made['item_id']} and queued it for the agents.{link}"
+            return (f"Filed issue {made['item_id']} and queued it for the agents.{link}{into}"
                     + (f"{waits} An agent starts it once everything it waits for is done." if linked else ""))
-        return (f"Filed issue {made['item_id']} in the backlog only, as the person chose.{link} No agent is working on it; "
+        return (f"Filed issue {made['item_id']} in the backlog only, as the person chose.{link}{into} No agent is working on it; "
                 "they can hand it over from the board's Backlog column when they want it done." + waits)
 
     def _tool_tell_agent(self, chat, project, workspace, args, event) -> str:

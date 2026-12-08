@@ -839,6 +839,126 @@ def test_the_model_is_told_that_dependencies_are_a_field_and_not_body_text(origi
     assert "is a field, depends_on, and not part of the body" in system
 
 
+class Targeting(Linking):
+    """Linking's project, filing with the signature `FactoryApi.factory_create_issue` has now. `targets` is the
+    target branch each filed issue was given: None when the call did not name one."""
+
+    def __init__(self, repo_url, script):
+        super().__init__(repo_url, script)
+        self.targets = []
+
+    def factory_create_issue(self, project_id, title, body, prd, queue, depends_on=None, **more):
+        assert set(more) <= {"target_branch"}
+        self.targets.append(more.get("target_branch"))
+        return super().factory_create_issue(project_id, title, body, prd, queue, depends_on=depends_on)
+
+
+def test_the_model_can_name_a_target_branch_and_need_not(origin):
+    spec = next(t["toolSpec"] for t in assistant_api.TOOLS if t["toolSpec"]["name"] == "create_issue")
+    schema = spec["inputSchema"]["json"]
+    branch = schema["properties"]["target_branch"]
+    assert branch["type"] == "string" and schema["required"] == ["title", "body"]
+    for told in ("instead of the project's base branch", "unless the person asked for a branch", "is created from the base branch"):
+        assert told in branch["description"]
+    assert "target_branch" in spec["description"]
+    api = Api(origin, [[{"text": "Hello."}]])
+    api.assistant_send("demo", "hi")
+    finish(api)
+    assert "name it in target_branch; otherwise leave that out" in api.sent[0][1]
+
+
+def test_the_chat_files_an_issue_for_a_target_branch_and_the_card_names_it(origin):
+    api = Targeting(origin, [[use("create_issue", title="Try the new renderer", body="Swap the renderer.", target_branch=" try-x ")],
+                             [use("create_issue", title="Show the scores", body="x" * 5000, kind="prd", depends_on=["2"],
+                                  target_branch="release/1.x")],
+                             [{"text": "Filed."}]])
+    seen = set()
+    api.assistant_send("demo", "try the new renderer on try-x")
+
+    # The card names the branch, and nothing is filed while it waits.
+    ask = (card := next_card(api, seen))["ask"]
+    assert ask["heading"] == "Try the new renderer" and ask["markdown"] == "**Target branch** try-x\n\nSwap the renderer."
+    assert api.filed == []
+    api.assistant_approve("demo", card["id"], "once")
+    # The branch comes first, then what the issue waits for: the cut takes the end of a long body and leaves both in view.
+    ask = (card := next_card(api, seen))["ask"]
+    assert ask["markdown"].startswith("**Target branch** release/1.x\n\n**Waits for**\n\n- #2 Add a pause button\n\nxxx")
+    assert len(ask["markdown"]) == 4000
+    api.assistant_approve("demo", card["id"], "alt")
+    finish(api)
+
+    assert api.targets == ["try-x", "release/1.x"]
+    assert api.filed == [("demo", "Try the new renderer", "Swap the renderer.", False, True, []),      # the body is filed without it
+                         ("demo", "Show the scores", "x" * 5000, True, False, ["2"])]
+    queued, backlog = results(api)
+    assert said(queued) == ("Filed issue 20 and queued it for the agents. https://github.com/acme/demo/issues/20 It targets the "
+                            "branch try-x: the work goes into try-x instead of the project's base branch.")
+    assert "in the backlog only" in said(backlog) and "It targets the branch release/1.x" in said(backlog)
+
+
+@pytest.mark.parametrize("unset", [{}, {"target_branch": ""}, {"target_branch": "  "}, {"target_branch": None}])
+def test_an_issue_with_no_target_branch_is_filed_with_the_call_it_always_was(origin, unset):
+    # Linking's factory_create_issue takes no target_branch: naming one in the call would fail.
+    api = Linking(origin, [[use("create_issue", title="Pause on blur", body="Pause when the window loses focus.", depends_on=["2"], **unset)],
+                           [{"text": "Filed."}]])
+    seen = set()
+    api.assistant_send("demo", "pause on blur, once the pause button is in")
+    ask = (card := next_card(api, seen))["ask"]
+    assert ask["markdown"] == "**Waits for**\n\n- #2 Add a pause button\n\nPause when the window loses focus."
+    api.assistant_approve("demo", card["id"], "once")
+    finish(api)
+
+    assert api.filed == [("demo", "Pause on blur", "Pause when the window loses focus.", False, True, ["2"])]
+    assert said(results(api)[0]) == ("Filed issue 20 and queued it for the agents. https://github.com/acme/demo/issues/20 It is linked "
+                                     "in the tracker to wait for #2. An agent starts it once everything it waits for is done.")
+
+    told = []
+    api = Targeting(origin, [[use("create_issue", title="Pause on blur", body="b", **unset)], [{"text": "Filed."}]])
+    api.factory_create_issue = lambda *args, **kwargs: told.append((args, kwargs)) or {"item_id": "20"}
+    api.assistant_send("demo", "pause on blur")
+    api.assistant_approve("demo", next_card(api, set())["id"], "once")
+    finish(api)
+    assert told == [(("demo", "Pause on blur", "b", False, True), {"depends_on": []})]
+
+
+@pytest.mark.parametrize("name", ["try x", "-b", "a..b", "release/", "HEAD", "x.lock", ["try-x"], 7])
+def test_a_target_branch_that_is_not_a_branch_name_is_refused_before_the_person_is_asked(origin, name):
+    api = Targeting(origin, [[use("create_issue", title="Pause on blur", body="b", target_branch=name)],
+                             [{"text": "Which branch did you mean?"}]])
+    api.assistant_send("demo", "pause on blur, on the try branch")
+    events = finish(api)       # it finishes on its own: no card waited for an answer
+
+    tools = [e for e in events if e["type"] == "tool"]
+    assert [e["state"] for e in tools] == ["failed"] and not any(e.get("ask") for e in tools)
+    assert api.filed == [] and api.targets == []
+    refused, = results(api)
+    assert refused["status"] == "error" and said(refused).startswith("Nothing was filed and the person was not asked: target_branch ")
+    assert repr(str(name)) in said(refused) and "is not a valid git branch name" in said(refused)
+
+
+def test_a_conflicted_item_names_the_branch_its_pull_request_does_not_merge_into(origin):
+    api = Closing(origin, [[{"text": "It conflicts."}]])
+    api.project["base_branch"] = "develop"
+    api.items["1"].update(conflicted=True, target_branch="try-x")
+    api.items["6"].update(conflicted=True)                                 # no target of its own: the project's base branch
+    api.items["5"].update(conflicted=False, target_branch="try-x")
+
+    def facts(item_id):
+        return api._assistant_item_context(api._assistant_chat("demo", item_id))
+
+    assert "Merge conflict: the pull request does not merge cleanly into try-x\n" in facts("1")
+    assert "Merge conflict: the pull request does not merge cleanly into develop\n" in facts("6")
+    assert "Merge conflict" not in facts("5")
+    for item_id in ("1", "5", "6"):
+        assert "the base branch" not in facts(item_id)
+
+    # The same facts are what the model is sent.
+    api.assistant_send("demo", "why is this stuck?", "1")
+    while api.assistant_poll("demo", 0, "1")["running"]:
+        time.sleep(0.02)
+    assert "Merge conflict: the pull request does not merge cleanly into try-x\n" in api.sent[0][1]
+
+
 class Drafting(Linking):
     """Linking's project, whose backlog can be listed: issue 8, and item 2 once more, which is on the board already.
     The model's answer to a drafting call is `answer`, and `asked` is the system prompt it was sent."""
