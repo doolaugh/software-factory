@@ -60,8 +60,14 @@
     // has gone on to another. `events`, `v`, `running` and `timer` are its own, as the main chat's above are the
     // main chat's, which goes on being polled and drawn underneath. `opening` is true while it is being opened,
     // `scroll` is where the main conversation was scrolled to, and `worked` says that the main chat was seen
-    // answering while the side chat was open.
-    side: { open: false, opening: false, id: "", project: null, item: "", events: [], v: 0, running: false, timer: 0, scroll: null, worked: false },
+    // answering while the side chat was open. `quote` is the passage of the main conversation it was opened
+    // about, "" when it is about the whole of it.
+    side: { open: false, opening: false, id: "", project: null, item: "", events: [], v: 0, running: false, timer: 0, scroll: null, worked: false, quote: "" },
+    // The passage highlighted in the main conversation, which a side chat can be opened about. `text` is taken
+    // when the selection is made (pickChanged), not when a button is pressed. `held` says that it is kept though
+    // the selection is no longer on screen: a repaint of the conversation took it and it could not be put back,
+    // or a button was pressed, which can collapse it. `dragging` is true while the mouse is still selecting.
+    pick: { text: "", held: false, dragging: false },
   };
   const chatKey = (project = A.project, item = A.item) => `${project}#${item || ""}`;
 
@@ -86,6 +92,9 @@
   const HISTORY_ICON = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 5.7A5.5 5.5 0 1 1 2.8 9.9M2.9 2.6v3.2h3.2M8 5.2V8l1.9 1.3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   const SIDE_ICON = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.6 2.75h6.3a1.1 1.1 0 0 1 1.1 1.1v3.8a1.1 1.1 0 0 1-1.1 1.1H5.6L3.4 10.6V8.75h-.8a1.1 1.1 0 0 1-1.1-1.1v-3.8a1.1 1.1 0 0 1 1.1-1.1Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M12.4 6.25h1a1.1 1.1 0 0 1 1.1 1.1v3.4a1.1 1.1 0 0 1-1.1 1.1h-.8v1.75l-2-1.75H8.2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   const SIDE_EMPTY = "This side chat has read the main chat up to now, and answers from it and from the code. It only reads, and nothing said here is added to the main chat or interrupts it. Closing it brings you back to the main chat; what was said here is not kept.";
+  // The same, for a side chat that was opened about a passage highlighted in the main chat (A.side.quote).
+  const SIDE_EMPTY_QUOTE = "This side chat is about the text you highlighted, quoted above. It has read the main chat up to now as well, and answers from both and from the code. It only reads, and nothing said here is added to the main chat or interrupts it. Closing it brings you back to the main chat; what was said here is not kept.";
+  const SIDE_ASK = { chat: "Ask a follow-up about the main chat…", quote: "Ask about the highlighted text…" };   // the side chat's composer
   const MODEL_CHEVRON = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6.25 4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   const MODEL_OTHER = "__other";   // the list's "Other model id…": not a model id
   const SHOT_ICON = '<svg viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/><circle cx="5.75" cy="6.5" r="1.1" fill="currentColor"/><path d="m2.5 11.5 3.5-3 2.5 2 2-1.75 3 2.75" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>';
@@ -275,9 +284,12 @@
     if (!force && el.dataset.sig === String(html.length) + ":" + A.v) return;
     const pinned = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
     el.dataset.sig = String(html.length) + ":" + A.v;
+    const picked = pickBefore(el);   // the repaint takes the selection with the nodes it was in
     el.innerHTML = html;
     hydrateShots(el);
+    pickAfter(el, picked);
     if (pinned || force) el.scrollTop = el.scrollHeight;
+    placePick();
     const send = $("#as-send");
     if (send) { send.textContent = A.running ? "Stop" : "Send"; send.className = `btn btn-sm ${A.running ? "btn-secondary" : "btn-primary"}`; }
     const ws = $("#as-ws");
@@ -535,6 +547,7 @@
     const id = head.parentElement.dataset.tool;
     if (A.open.has(id)) A.open.delete(id); else A.open.add(id);
     head.parentElement.classList.toggle("open");
+    placePick();   // what is highlighted under the row has moved
   }
 
   function skeleton(el) {
@@ -557,6 +570,7 @@
           <button class="btn btn-ghost btn-sm" id="as-reset">New chat</button>
         </div>
         <div class="conversation" id="as-convo"><div class="loading"><span class="spinner"></span>Loading…</div></div>
+        <button type="button" class="btn btn-secondary btn-sm as-pick" id="as-pick" title="Side chat about the highlighted text: ask about it in a chat of its own. This conversation is not interrupted and gets none of it." aria-label="Side chat about the highlighted text" aria-controls="as-side-view" hidden>${SIDE_ICON}Side chat</button>
         <section class="as-history" id="as-history-view" aria-label="History" hidden>
           <div class="as-history-head">
             <h3>History</h3>
@@ -575,9 +589,13 @@
             <span class="as-side-main" id="as-side-main" role="status" hidden></span>
             <button type="button" class="btn btn-secondary btn-sm" id="as-side-back" title="Close the side chat and go back to the main chat, which is as you left it. What was said in the side chat is not kept.">Back to main chat</button>
           </div>
+          <figure class="as-side-quote" id="as-side-quote" hidden>
+            <figcaption id="as-side-quote-label">Highlighted in the main chat</figcaption>
+            <blockquote id="as-side-quote-text" tabindex="0" aria-labelledby="as-side-quote-label"></blockquote>
+          </figure>
           <div class="conversation" id="as-side-convo"></div>
           <form class="composer" id="as-side-form">
-            <textarea id="as-side-input" rows="1" placeholder="Ask a follow-up about the main chat…" aria-label="Ask in the side chat"></textarea>
+            <textarea id="as-side-input" rows="1" placeholder="${SIDE_ASK.chat}" aria-label="Ask in the side chat"></textarea>
             <div class="composer-bar">
               <span class="hint">↩ to send · ⇧↩ for a new line</span>
               <button type="submit" class="btn btn-primary btn-sm" id="as-side-send">Send</button>
@@ -590,7 +608,7 @@
           <div class="composer-bar">
             <button type="button" class="btn btn-icon btn-sm" id="as-attach" title="Attach a screenshot. You can also paste one, or drop it here." aria-label="Attach a screenshot">${SHOT_ICON}</button>
             <input type="file" id="as-file" accept="${SHOT.types.join(",")}" multiple hidden>
-            <button type="button" class="btn btn-ghost btn-sm" id="as-side" title="Side chat: ask a follow-up about this conversation in a chat of its own. This conversation is not interrupted and gets none of it, and closing the side chat brings you back here." aria-label="Side chat" aria-controls="as-side-view">${SIDE_ICON}<span class="as-side-label">Side chat</span></button>
+            <button type="button" class="btn btn-ghost btn-sm" id="as-side" title="Side chat: ask a follow-up about this conversation, or about the text you have highlighted in it, in a chat of its own. This conversation is not interrupted and gets none of it, and closing the side chat brings you back here." aria-label="Side chat" aria-controls="as-side-view">${SIDE_ICON}<span class="as-side-label">Side chat</span></button>
             <span class="hint">↩ to send · ⇧↩ for a new line</span>
             <button type="submit" class="btn btn-primary btn-sm" id="as-send">Send</button>
           </div>
@@ -642,7 +660,11 @@
     $("#as-ws").onclick = () => call("assistant_reveal", A.project).catch(() => {});
     $("#as-reset").onclick = reset;
     $("#as-issues").onclick = draftIssues;
-    $("#as-side").onclick = openSide;
+    $("#as-side").onclick = () => openSide();
+    $("#as-pick").onclick = () => openSide();
+    // The action stays by the selection as the conversation is scrolled, and as the panel is made wider or narrower.
+    $("#as-convo").addEventListener("scroll", placePick, { passive: true });
+    if (window.ResizeObserver) new ResizeObserver(placePick).observe($("#as-convo"));
     $("#as-side-back").onclick = () => closeSide(true);
     const sideInput = $("#as-side-input");
     sideInput.addEventListener("input", () => autosize(sideInput));
@@ -882,6 +904,7 @@
     if (!(await window.CA.confirmDialog({ title: "Start a new chat?", body: "The conversation is saved to History on this Mac, and anything the assistant left running is stopped. The local checkout stays.", ok: "New chat" }))) return;
     try { await call("assistant_reset", A.project, A.item); } catch { return; }
     closeSide();   // it was about the conversation that has just been put away
+    dropPick();    // and so was the text that is highlighted in it
     A.events = []; A.v = 0; A.running = false; A.open.clear(); A.answered.clear();
     renderConvo(true);
     if (A.history.open) loadHistory();   // the conversation just put away is in the list now
@@ -1013,6 +1036,7 @@
       return;
     }
     closeHistory(true);
+    dropPick();   // what was highlighted was in the conversation that this one replaces
     A.info = info;
     A.events = []; A.v = 0; A.open.clear(); A.answered.clear();
     merge(info);
@@ -1172,6 +1196,7 @@
     const view = $("#as-history-view"), convo = $("#as-convo"), form = $("#as-form");
     if (!view || !convo || !form) return;
     closeSide();   // one view at a time in the conversation's place
+    dropPick();    // the conversation is not on screen to have text highlighted in it
     // Where the conversation was scrolled to: a hidden element has no scroll position to come back to.
     A.history.scroll = { top: convo.scrollTop, pinned: convo.scrollHeight - convo.scrollTop - convo.clientHeight < 80 };
     A.history.open = true;
@@ -1205,21 +1230,143 @@
     if (input) { autosize(input); if (focus) input.focus(); }
   }
 
+  // ---------------------------------------------------------------- highlighted text
+  // Text highlighted in the main conversation can be asked about in a side chat: an action is shown by the
+  // selection (#as-pick), and the composer's Side chat button takes the selection too (openSide). The passage is
+  // taken into A.pick when the selection is made, so that it outlasts what can take the selection away before it
+  // is used: a repaint of the conversation while an answer is arriving, and the press of a button.
+
+  /** The text that is highlighted in the main conversation now, trimmed. "" with nothing highlighted, with
+      whitespace alone, with a selection that begins or ends outside the conversation (in the composer, the side
+      chat or the History view), and while there is nothing a side chat could be opened on. */
+  function pickedNow() {
+    const convo = $("#as-convo"), sel = window.getSelection();
+    if (!A.shown || !convo || convo.hidden || A.side.open || A.history.open) return "";
+    if (!sel || sel.isCollapsed || !sel.rangeCount) return "";
+    if (!convo.contains(sel.anchorNode) || !convo.contains(sel.focusNode)) return "";
+    if (!A.events.some((e) => e.type === "user")) return "";
+    return sel.toString().trim();
+  }
+
+  /** The selection changed: take what is highlighted in the conversation, or let go of what was. A passage that
+      is held (A.pick) stays until the person presses the mouse somewhere else. */
+  function pickChanged() {
+    const P = A.pick, text = pickedNow();
+    if (text) { P.text = text; P.held = false; }
+    else if (!P.held) P.text = "";
+    placePick();
+  }
+
+  /** Let go of the passage, and of the selection it was taken from if that is still in the conversation. */
+  function dropPick() {
+    const P = A.pick, convo = $("#as-convo"), sel = window.getSelection();
+    P.text = ""; P.held = false; P.dragging = false;
+    if (convo && sel && sel.rangeCount && !sel.isCollapsed && convo.contains(sel.anchorNode) && convo.contains(sel.focusNode)) sel.removeAllRanges();
+    placePick();
+  }
+
+  /** Show the action by the highlighted text, or hide it. It goes above where the selection begins, under the
+      selection where there is no room above, and stays inside the part of the conversation that is on screen;
+      a selection that has been scrolled out of sight has none. A passage that is held has no selection to be
+      put by: the action stays where it was. It is not shown while the mouse is still selecting. */
+  function placePick() {
+    const P = A.pick, btn = $("#as-pick"), convo = $("#as-convo");
+    if (!btn || !convo) return;
+    if (!P.text || P.dragging || convo.hidden || A.side.open || A.history.open) return void (btn.hidden = true);
+    const box = convo.getBoundingClientRect(), right = box.left + convo.clientWidth;
+    const put = (x, y) => {
+      btn.hidden = false;
+      const host = btn.parentElement.getBoundingClientRect();
+      btn.style.left = `${Math.max(box.left + 8, Math.min(x, right - btn.offsetWidth - 8)) - host.left}px`;
+      btn.style.top = `${y - host.top}px`;
+    };
+    if (pickedNow() !== P.text) {
+      // Held, and no longer highlighted. Where there was no action yet, it goes in the conversation's corner.
+      if (btn.hidden) { btn.hidden = false; put(right, box.bottom - btn.offsetHeight - 8); }
+      return;
+    }
+    const range = window.getSelection().getRangeAt(0), all = range.getBoundingClientRect();
+    const top = Math.max(all.top, box.top), bottom = Math.min(all.bottom, box.bottom);
+    if (bottom <= top) return void (btn.hidden = true);
+    btn.hidden = false;
+    const h = btn.offsetHeight, gap = 6;
+    const first = [...range.getClientRects()].find((r) => r.width > 0 && r.height > 0);
+    put(first && first.top >= box.top ? first.left : all.left,
+      top - h - gap >= box.top ? top - h - gap : bottom + gap + h <= box.bottom ? bottom + gap : top + gap);
+  }
+
+  /** Before the conversation is repainted: where the highlighted passage is in it, counted in characters of its
+      text, so that it can be highlighted again in what replaces it (pickAfter). Null with none highlighted. */
+  function pickBefore(el) {
+    const P = A.pick, sel = window.getSelection(), text = pickedNow();
+    if (!text) return null;
+    const at = (node, offset) => { const r = document.createRange(); r.selectNodeContents(el); r.setEnd(node, offset); return r.toString().length; };
+    P.text = text;
+    P.held = true;   // the nodes it is in are about to go
+    return { anchor: at(sel.anchorNode, sel.anchorOffset), focus: at(sel.focusNode, sel.focusOffset) };
+  }
+
+  /** After the repaint: highlight the passage again where it was, if the same text is there, which it is
+      while an answer only grows. Otherwise the passage stays held, with nothing highlighted. */
+  function pickAfter(el, was) {
+    if (!was) return;
+    const P = A.pick, sel = window.getSelection();
+    // The text node, and the place in it, that `count` characters of the conversation's text reach: for where
+    // the selection ends the last character of a node, for where it begins the first of the next.
+    const point = (count, ends) => {
+      const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+      for (let node = walker.nextNode(), left = count; node; node = walker.nextNode()) {
+        if (left < node.data.length || (ends && left === node.data.length)) return [node, left];
+        left -= node.data.length;
+      }
+      return null;
+    };
+    const forward = was.anchor <= was.focus;
+    const anchor = point(was.anchor, !forward), focus = point(was.focus, forward);
+    if (anchor && focus) {
+      sel.setBaseAndExtent(anchor[0], anchor[1], focus[0], focus[1]);
+      if (sel.toString().trim() === P.text) return void (P.held = false);
+    }
+    sel.removeAllRanges();
+  }
+
+  document.addEventListener("selectionchange", pickChanged);
+  // A press on either button that opens a side chat must not cost the passage: it is held, and the press is kept
+  // from collapsing the selection. A press anywhere else ends the hold, and one in the conversation may be the
+  // start of a new selection, so the action is not shown again until the mouse is let go.
+  document.addEventListener("mousedown", (e) => {
+    const P = A.pick, on = e.target instanceof Element ? e.target : e.target?.parentElement;
+    if (on?.closest("#as-pick, #as-side")) {
+      if (P.text) { P.held = true; e.preventDefault(); }
+      return;
+    }
+    if (P.held) { P.held = false; P.text = pickedNow(); }
+    P.dragging = e.button === 0 && !!on?.closest("#as-convo");
+    placePick();
+  }, true);
+  const pickReleased = () => { if (A.pick.dragging) { A.pick.dragging = false; pickChanged(); } };
+  document.addEventListener("mouseup", pickReleased, true);
+  window.addEventListener("blur", pickReleased);
+  window.addEventListener("resize", placePick);
+
   // ---------------------------------------------------------------- side chat
-  // A second conversation opened from the main one, to ask a follow-up about it. It is shown in place of the
-  // conversation and the composer, with a composer of its own. The backend answers it from the main conversation
+  // A second conversation opened from the main one, to ask a follow-up about it, or about the passage that is
+  // highlighted in it (A.pick). It is shown in place of the conversation and the composer, with a composer of
+  // its own, and with the passage quoted above its transcript. The backend answers it from the main conversation
   // as that stands (assistant_side_send) and writes nothing to it, so the main chat is never stopped, asked or
   // added to from here: it keeps polling and repainting underneath, and the side chat's header says what it is
   // doing. Closing the side chat ends it and shows the main conversation again, as it is by then.
 
-  /** Open a side chat of the conversation that is showing. With nothing said in that yet there is nothing to follow up on. */
+  /** Open a side chat of the conversation that is showing: about the text that is highlighted in it, or with
+      none about the whole of it. With nothing said in that yet there is nothing to follow up on. */
   async function openSide() {
     const S = A.side, key = chatKey(), project = A.project, item = A.item;
     if (S.open || S.opening || A.history.open) return;
     if (!A.events.some((e) => e.type === "user")) return void toast("There's nothing to follow up on yet. Ask in this chat first, then open a side chat.", "error");
+    const about = A.pick.text;   // as it was highlighted: the conversation may have been repainted since
     S.opening = true;
     let made = null;
-    try { made = await call("assistant_side_open", project, item); } catch { /* call() has said why */ }
+    try { made = await call("assistant_side_open", project, item, ...(about ? [about] : [])); } catch { /* call() has said why */ }
     S.opening = false;
     if (!made) return;
     const view = $("#as-side-view"), convo = $("#as-convo"), form = $("#as-form");
@@ -1227,15 +1374,21 @@
       // The person has gone elsewhere meanwhile: the side chat that was made for them is not one they will see.
       return void api().assistant_side_close(project, made.id, item).catch(() => {});
     }
-    Object.assign(S, { open: true, id: made.id, project, item, events: [], v: 0, running: false, worked: false });
+    // The passage as the side chat has it, which is what its model is given: cut, and marked as cut, if it was very long.
+    Object.assign(S, { open: true, id: made.id, project, item, events: [], v: 0, running: false, worked: false, quote: typeof made.quote === "string" ? made.quote : about });
     merge(made, S);
+    dropPick();   // it is the side chat's now: the next one starts with nothing highlighted
     // Where the main conversation was scrolled to: a hidden element has no scroll position to come back to.
     S.scroll = { top: convo.scrollTop, pinned: convo.scrollHeight - convo.scrollTop - convo.clientHeight < 80 };
     convo.hidden = form.hidden = true;
     view.hidden = false;
     const input = $("#as-side-input");
     input.value = "";
+    input.placeholder = S.quote ? SIDE_ASK.quote : SIDE_ASK.chat;
     autosize(input);
+    $("#as-side-quote").hidden = !S.quote;
+    $("#as-side-quote-text").textContent = S.quote;
+    $("#as-side-quote-text").scrollTop = 0;
     syncSide();
     renderSide(true);
     input.focus();
@@ -1249,12 +1402,14 @@
     if (!S.open) return;
     api().assistant_side_close(S.project, S.id, S.item).catch(() => {});   // nothing to say if it had already ended
     clearTimeout(S.timer);
-    Object.assign(S, { open: false, id: "", project: null, item: "", events: [], v: 0, running: false, scroll: null, worked: false });
+    Object.assign(S, { open: false, id: "", project: null, item: "", events: [], v: 0, running: false, scroll: null, worked: false, quote: "" });
     const view = $("#as-side-view"), convo = $("#as-convo"), form = $("#as-form");
     if (!view || !convo || !form) return;
     view.hidden = true;
     convo.hidden = form.hidden = false;
     $("#as-side-convo").innerHTML = "";
+    $("#as-side-quote").hidden = true;
+    $("#as-side-quote-text").textContent = "";
     if (was) convo.scrollTop = was.pinned ? convo.scrollHeight : was.top;
     const input = $("#as-input");
     if (input) { autosize(input); if (focus) input.focus(); }
@@ -1279,7 +1434,7 @@
   function renderSide(force = false) {
     const S = A.side, el = $("#as-side-convo");
     if (!S.open || !el) return;
-    const html = convoHtml(S.events, S.running, () => `<div class="as-empty"><h3>Ask a follow-up</h3><p>${SIDE_EMPTY}</p></div>`);
+    const html = convoHtml(S.events, S.running, () => `<div class="as-empty"><h3>${S.quote ? "Ask about the highlighted text" : "Ask a follow-up"}</h3><p>${S.quote ? SIDE_EMPTY_QUOTE : SIDE_EMPTY}</p></div>`);
     const send = $("#as-side-send");
     if (send) { send.textContent = S.running ? "Stop" : "Send"; send.className = `btn btn-sm ${S.running ? "btn-secondary" : "btn-primary"}`; }
     if (!force && el.dataset.sig === String(html.length) + ":" + S.id + ":" + S.v) return;
@@ -1358,6 +1513,7 @@
     A.customModel = false;
     closeHistory();   // the skeleton starts on the conversation, whichever chat was showing before
     closeSide();
+    dropPick();
     const key = chatKey();
     skeleton(el);
     let info;
@@ -1379,7 +1535,7 @@
     loadSuggestions(project);
   }
 
-  function hide() { A.shown = false; clearTimeout(A.timer); closeHistory(); closeSide(); modelPicker.close(); }
+  function hide() { A.shown = false; clearTimeout(A.timer); closeHistory(); closeSide(); dropPick(); modelPicker.close(); }
 
   /** Put text in the composer, e.g. from an item's "Ask the assistant" button. */
   function prefill(project, text, item = "") {
