@@ -56,6 +56,11 @@ If the checks never pass, nothing is pushed. The item becomes `FAILED`, the
 issue gets a comment with the failing output, and the work is kept as a
 patch in the artifacts bucket.
 
+All of this happens against the project's base branch: the agent starts from
+it and the pull request goes into it. An issue that also carries a
+`base:<branch>` label is worked against that branch instead; see
+[Working on a branch other than the base branch](#working-on-a-branch-other-than-the-base-branch).
+
 ## PRDs become sub-tasks
 
 Label an issue `factory` and `prd` (or run `cloudagent factory plan
@@ -1295,6 +1300,4 @@ deploy/factory.yaml     the CloudFormation stack
 cli/factory.py          `cloudagent factory ...`
 desktop/factory_api.py  the desktop app's Factory view (UI in desktop/ui/factory.js)
 tests/                  pytest; `pip install -e '.[dev]' && pytest`
-```
-ests/                  pytest; `pip install -e '.[dev]' && pytest`
 ```

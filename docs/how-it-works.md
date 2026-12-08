@@ -85,6 +85,18 @@ The item is the source of truth. Labels and comments on the tracker issue are a 
 looking at the tracker (`factory/board.py`): every write there is best effort and never fails the
 work it reports on.
 
+**The branch an item targets** is three optional item fields, described at the top of
+`factory/target.py`. Most items have none of them:
+
+| Field | Present when | What it holds |
+| --- | --- | --- |
+| `target_branch` | The issue carries one valid `base:<branch>` label, and the branch is not the project's `base_branch` | The branch the work starts from and its pull request goes into. Read it with `target.of(project, item)`, which answers the project's `base_branch` for an item without one, never directly |
+| `target_error` | The item has not been started and its `base:` labels can't be followed: several of them, or one that names no valid branch | The reason as a sentence, from `target.read`. The dispatcher starts no agent on the item while it is there (section 5) |
+| `landed_on` | The item is `DONE` and merged, and the dispatcher found its work on a branch other than the one it was merged into | A list of those branches (section 5) |
+
+An item without a `base:` label stores exactly what it did before there were such labels. The
+sync writes the first two (section 6), the dispatcher the third.
+
 `store.table()` gives each thread its own handle on the table: a boto3 resource is not safe to share
 between threads, and a sandbox and the desktop app both read from several. `store.reset()` makes
 every thread build a new one the next time it asks. Code that points the store somewhere else
@@ -212,9 +224,13 @@ In order:
 4. **Dispatch.** For each `READY` item, in index order, skip it when:
    - the project or the whole factory is paused;
    - it has used up its attempts (it becomes `FAILED`);
+   - it has a `target_error`: its `base:` labels can't be followed (section 6). It stays `READY`,
+     not failed, until a sync finds the labels fixed, and it carries no `factory:blocked`, since
+     no dependency is what holds it;
    - an issue it waits for isn't finished. Those are the item's `deps`, which the sync takes from
-     the tracker's dependency links (section 6). One that is an item is finished when it is `DONE`;
-     one that isn't, when it is closed in the tracker;
+     the tracker's dependency links (section 6). One that is an item is finished when it is `DONE`
+     and, if its work was merged, that work is on the branch this item targets (see below); one
+     that isn't, when it is closed in the tracker;
    - the project's monthly token budget is spent;
    - the project has no free slot (the rest of that project's items are skipped too).
 
@@ -244,6 +260,34 @@ In order:
    tracker refuses is made again on the next tick and never holds up the items behind it. Items of
    a paused project are not looked at, so their labels stay as they were.
 
+   **Dependencies across branches** (`_deps_done`). An item targets one branch, `target.of(project,
+   item)`: its `target_branch`, or the project's `base_branch`. A `DONE` blocker is finished for
+   it only when the blocker's work is where the item will start from. `store.merged_elsewhere`
+   is the rule, and it makes no call:
+   - the blocker was not merged (its issue was closed by hand, or it is a finished PRD): finished,
+     whatever the branches;
+   - the blocker targets the same branch as the item: finished. A started item's target does not
+     change (section 6), so that is the branch its pull request was merged into;
+   - the item's branch is in the blocker's `landed_on`: finished;
+   - otherwise the work is on another branch, and `_landed` asks GitHub (`_reached`) whether it
+     has reached the item's branch since.
+
+   `_reached` reads the blocker's pull request and says yes in three cases: the pull request's
+   base is the item's branch after all; the item's branch contains the pull request's
+   `merge_commit_sha` (`GET /compare/<branch>...<sha>` answers `ahead_by: 0`), which is what a
+   promotion by merge commit or fast-forward leaves; or a pull request from the blocker's branch
+   into the item's branch was merged at or after the blocker's `merged_at`, which covers a squash
+   promotion, where no commit is shared. A blocker with no `pr_number`, and any call that fails,
+   is a no: the item waits and the next tick asks again, and the items behind it are not held up.
+
+   A yes is remembered: the item's branch is appended to the blocker's `landed_on`
+   (`store.update_unlocked` on the `DONE` blocker), so no later tick asks GitHub about that
+   blocker and branch again, and the desktop app and the CLI, which read the table and never ask
+   GitHub, stop showing the item as waiting. Within one tick the answers are kept by (project,
+   dependency, target branch), not by dependency alone: the same blocker can be finished for one
+   dependent and not for another. Items on the project's base branch whose blockers are too never
+   reach `_reached`, so a project without `base:` labels makes no extra call.
+
 Two details:
 
 - The call that starts a sandbox is **never retried** (`retries={"total_max_attempts": 1}`). A retry
@@ -260,6 +304,21 @@ Two details:
   `READY` item. An existing one only has its description refreshed: sync never touches status or lock.
 - An issue with the PRD label (`prd`) is a PRD, planned and not coded. That can only change before
   work starts.
+- A `base:<branch>` label is the item's target (`factory/target.py`, the fields in section 2). It
+  is read in one place, `sync._store_issue`, which every sync and `sync.queue_issue` go through:
+  `_target_fields` turns the issue's labels into the fields that apply (`target.read`), a new
+  item is created with them in the same write (`store.upsert_item`'s `new`), and an existing one
+  is brought in line by `_retarget`, which also removes a field that no longer applies. A label
+  naming the project's own `base_branch` stores nothing. Several `base:` labels, or one whose
+  name `target.valid` refuses, store `target_error` and no `target_branch`. An existing item is
+  brought in line even when the issue's dependency links can't be read.
+- **A started item keeps its target.** `_retarget` writes nothing once `_started(item)` is true:
+  an agent holds the item (`CLAIMED` or `RUNNING`), or it has a `branch`, a `pr_number` or a
+  `pending_pr`. A label changed after that does not move work that already has a branch and a
+  pull request with a base. Before that the item follows its labels on every sync, a `FAILED`
+  one with nothing pushed included. The write is a `store.update_unlocked` on `READY`, `FAILED`
+  or `CANCELLED`, so it can't touch an item an agent took in the meantime, and nothing is
+  written when nothing changed.
 - An item whose issue was closed becomes `DONE`. One whose issue lost the label becomes `CANCELLED`.
   A cancelled item whose label came back is queued again, unless the label is only still there
   because the factory's own removal hasn't gone through (`unlabelling`, section 3).
@@ -378,7 +437,7 @@ Three threads start first: the lock heartbeat, the live view writer and the stee
 
 | Phase | What happens |
 | --- | --- |
-| `setup` | Start downloading the project's dependency cache, when the payload has a link to one. Clone the base branch and create `factory/<issue>-<title>-a<attempt>` (or resume the rework branch). Clone related repositories. Work out the dependency cache key from the checkout. Restore the downloaded archive if it is for that key, otherwise install dependencies. Start saving what was installed, in the background. Establish the baseline (section 10). |
+| `setup` | Start downloading the project's dependency cache, when the payload has a link to one. Clone the branch the item targets (`Run.target`: the project's base branch, or the item's `target_branch`) and create `factory/<issue>-<title>-a<attempt>` (or resume the rework branch). Clone related repositories. Work out the dependency cache key from the checkout. Restore the downloaded archive if it is for that key, otherwise install dependencies. Start saving what was installed, in the background. Establish the baseline (section 10). |
 | `context` | Build the code context pack for the issue (`agent/context.py`). |
 | `coding` | One agent turn: the issue, the checks, project instructions, the context pack. |
 | `verifying` | The gate. The harness runs every check, unless the agent's last `run_checks` passed on exactly these files: then it uses those results (section 10). While the checks run, the reviewer reads the diff. No changes at all ends the run. |
@@ -390,6 +449,27 @@ Notes on each:
 
 - **The clone has no token in it.** The token is used for the clone and then removed from the
   checkout's remote. Only the harness can push; the agent's own shell cannot.
+- **The branch a run starts from** is `Run.target`, which is `target.of(project, item)`: the
+  dispatcher's payload carries the item's `target_branch`. It is read before anything is fetched,
+  and a stored name that `target.valid` refuses is a `GaveUp`, so it never reaches a git command.
+  `run()` passes it to `workspace.ensure_repo` as `base`, and from there on it is
+  `workspace.base_branch`: what the working branch forks from, what the agent is told to diff
+  against, what the run's own diff is taken against, and the base of the pull request
+  (section 11). A rework and
+  a planning run get it the same way.
+- **A target branch the remote doesn't have is created.** When the target is not the project's
+  base branch, `run()` also passes `create_from`, the project's `base_branch`. `ensure_repo` then
+  asks the remote first (`git ls-remote --exit-code --heads`; exit code 2 is "no such branch")
+  and, when the branch is missing, `workspace._clone_creating` clones `create_from`, pushes its
+  tip as the new branch and leaves the checkout as a clone of that branch would be. The push
+  carries an empty lease (`--force-with-lease=refs/heads/<branch>:`), which means "only if the
+  remote has no such branch": when another sandbox created it in the meantime nothing is moved,
+  and this run starts from what the remote has. `workspace.base_created` says whether this call
+  created the branch, and `run()` then writes a `branch` event to the item's history ("created
+  branch `try-x` from `main`: it did not exist"). A push refused for another reason (no
+  permission, a protected name) removes the half-made checkout and raises, which fails the
+  attempt like any failed clone. A run on the project's base branch passes no `create_from` and
+  never asks the remote whether its branch exists.
 - **Related repositories** are cloned next to the checkout. By default they are read-only context.
   One marked writable is put on the same branch name, and the harness pushes it and opens a linked
   pull request.
@@ -432,11 +512,13 @@ Notes on each:
   upload has returned records it on the project as `deps_cache`. Nothing waits for the thread: the
   run goes straight on to the baseline and the agent, and it is not joined when the run ends. How
   long the install took plays no part in whether a save happens. **Only a run that starts from the
-  base branch saves.** A rework continues a branch that may have another lockfile, and it must not
-  become the project's current cache: what is recorded is the key that matches the base branch's
-  dependencies. Nothing is saved either when a setup command failed, when the setup is not
-  covered, or when the dependencies were restored from the cache (outcome `hit`): what the
-  project records is then what this run unpacked. Every other outcome saves, including `error`,
+  base branch saves.** A rework continues a branch that may have another lockfile, and so may a
+  run whose item targets another branch (`target_branch`). Neither must become the project's
+  current cache: what is recorded is the key that matches the base branch's dependencies
+  (section 10 has the guard). Nothing is saved either when a setup command failed, when the
+  setup is not covered, or when the dependencies were restored from the cache (outcome `hit`):
+  what the project records is then what this run unpacked. Every other outcome saves, including
+  `error`,
   so a record whose archive has expired from the bucket or fails its checksum is replaced by
   the run that had to install. The `setup` history entry's `deps_cache.saving` says whether a
   save was started. A failure anywhere on this path is printed
@@ -1036,6 +1118,15 @@ directories into `workdir` and returns a daemon thread that does the rest:
    what the dispatcher signs a link to for the next sandbox (section 5).
 4. Delete the frozen copy and the local archive, whatever happened.
 
+**The save guard** is in `factory_run._save_dependencies`, through which `_implement` calls
+`save`: a save starts only for a covered setup whose installs all succeeded, in a run that is not
+a rework and whose target is the project's base branch
+(`run.target == run.setting("base_branch")`). So a run for an item with a `target_branch` never
+saves, as a rework never does: either branch may have a lockfile of its own, and the project's
+one `deps_cache` record is for the base branch. The guard is on saving only. A run on any branch
+restores the cache when its checkout's key is the recorded one (the mismatch rule below), so an
+experiment branch with the base branch's lockfile still starts from the cache.
+
 A sandbox that goes away half-way has recorded nothing, so no record ever points at half an
 upload; the next run from the base branch simply saves again. **The checksum is in the object's
 name** so that two runs saving the same key at the same time can't cross: their archives are as
@@ -1096,11 +1187,19 @@ Whatever the outcome, the downloaded file is removed once the decision is made.
 3. Push any writable related repositories the agent committed to.
 4. Then one of two things:
    - **`approve_before_pr` is on** (the review gate): the item becomes `IN_REVIEW` with a
-     `pending_pr` holding the title and body. A person reads the diff in the app and opens the pull
-     request (`sync.open_pending_pr`), or sends it back.
+     `pending_pr` holding the title, the body and the base. A person reads the diff in the app and
+     opens the pull request (`sync.open_pending_pr`), or sends it back.
    - **Otherwise**: open the linked pull requests, then the main one, and record
      pull request → item.
 5. Release the lock and report on the issue.
+
+**The pull request's base** is `workspace.base_branch`, the branch the run cloned: the item's
+`target_branch`, or the project's base branch (section 8). `_publish` passes it to
+`open_pull_request`, and at the review gate stores it as `pending_pr["base"]`, which
+`sync.open_pending_pr` uses; a `pending_pr` without one falls back to `target.of(project, item)`.
+The app's review of work that has no pull request yet compares the item's branch with the same
+target (`factory_review`). Linked pull requests in related repositories keep the base their own
+repository is configured with.
 
 The pull request body carries the agent's description, the closing reference, a verification table
 (each check and how it ended, with a line saying so when the results are the ones the agent's own
@@ -1135,12 +1234,22 @@ After `max_rework_rounds` (3) the factory stops reworking on its own and says so
   conflict.
 - The flag is otherwise only refreshed by a sync, so the desktop app re-asks GitHub when it shows a
   flagged item (`sync.recheck_conflict`, at most every 20 seconds per item).
+- **Which branch is "the base" comes from the pull request.** `sync.check_conflicts` and the
+  merge queue both take it from the pull request GitHub returned (`base.ref`), and only when
+  that is missing from `target.of(project, item)`. It is what the `conflict` event names and what
+  `CONFLICT_FEEDBACK` tells the agent to merge (`git merge origin/<base>`). So an item with a
+  `target_branch` has its conflict with that branch resolved, never with the project's base
+  branch, and a pull request someone pointed at another base on GitHub is still handled against
+  the base it really has.
 
 **The merge queue.** "Merge all" marks items with `automerge` (the merge method). Each pass, oldest
 pull request first: merge what merges cleanly, send a conflicted one back to an agent and keep it
 queued, and drop from the queue anything that needs a person. A pull request that merged a moment
 ago can make the next one conflict before GitHub has noticed, so a refused merge is looked at again
-before it is treated as final.
+before it is treated as final. Merging is `PUT /pulls/<number>/merge` (`sync.merge_pull_request`),
+which names no branch: a pull request goes into its own base, so the queue, "Merge all" and
+auto-merge put an item with a `target_branch` into that branch and nothing into the project's
+base branch.
 
 **Auto-merge.** With a project's `auto_merge` on (off by default), `sync.auto_merge` runs on every
 sync, between the conflict check and the merge queue, and puts finished pull requests in that queue
@@ -1172,9 +1281,13 @@ other run unattended.
   After that, or without a webhook, the timed sync picks it up as before.
 
 **Merged.** A merged pull request makes the item `DONE` from any of `IN_REVIEW`, `READY`, `FAILED`
-or `CANCELLED`: the work landed, so it is done. The factory then closes the issue itself, because
-GitHub only does that when the issue is in the same repo and the merge went into the default
-branch. A pull request closed without merging makes the item `CANCELLED`.
+or `CANCELLED`: the work landed, so it is done. The factory then closes the issue itself
+(`sync.close_merged_issue`), because GitHub only does that when the issue is in the same repo and
+the merge went into the default branch. An item with a `target_branch` relies on this whenever
+that branch is not the repository's default branch, which is the usual case. "Done" here says
+the pull request was merged, not where: whether that finishes the item for something that waits
+for it is the dispatcher's question (section 5). A pull request closed without merging makes the
+item `CANCELLED`.
 
 ## 13. PRDs
 
@@ -1206,6 +1319,17 @@ An issue with the PRD label is planned, not coded.
      on the PRD item as `plan_unlinked` (issue id -> reason), and the comment on the PRD lists it.
      Releasing the plan skips it (step 4): a person links it in the tracker and adds the trigger
      label there.
+   - **Sub-tasks inherit the PRD's `base:<branch>` label.** `factory_run._plan` reads the PRD
+     item's `labels` with `target.read` and, when they name a branch, passes
+     `[target.label(branch)]` to `create_issues` as `labels`: ordinary labels every sub-task is
+     created with, so it is on the issue from the start and never added after the label that
+     hands the sub-task over. The sync
+     then stores each sub-task's own `target_branch` from it (section 6), and their pull requests
+     go into the branch the PRD names. Nothing is copied from item to item: a sub-task's target
+     is what its own issue's labels say, and a person can change it there until work on it
+     starts. A PRD without the label passes none. A sub-task an earlier attempt already filed is
+     left as it is. The planning run itself clones the PRD's target (section 8), so the plan is
+     written against the code the sub-tasks will start from.
    - **The description** (`planner.task_body`) is the task's text, its acceptance criteria and
      likely files, and ends with `Part of #N` and the size. The links are what hold a sub-task
      until the ones before it merge; the PRD is also its parent in the tracker (`parent_id`).
@@ -1351,6 +1475,40 @@ Things in it that aren't obvious:
   review's two-step merge, "Draft issue") and the submit buttons of the other forms.
 - **The checks view** reads `checks.json` and `checks-before.json` from the newest attempt, and
   shows each check as passed, failed, timed out, already failing, or not installed.
+- **An item's target branch, and a blocker on another branch.** `FactoryApi._item_view` passes
+  the item's `target_branch` and `target_error` through and adds two things it works out from the
+  project's items: `blocked_by`, the dependencies that aren't finished (`store.unfinished_deps`),
+  and `blocked_on`, those of them that are finished and merged but into another branch than the
+  item targets, as `{blocker id: branch}` (`store.landed_elsewhere`). Both use the dispatcher's
+  rule, `store.merged_elsewhere`, on what the table holds. The app never asks GitHub where a
+  blocker's work is: an item stops showing as waiting when the dispatcher has written the
+  blocker's `landed_on` (section 5). In `desktop/ui/factory.js`:
+  - `targetOf` gives the branch to show, or nothing for an item on its project's base branch.
+    `cardHtml` draws it as a chip (`→ try-x`) and the panel lists it as "Target branch".
+  - A `READY` item with a `target_error` gets a "bad target label" chip with the reason as its
+    tooltip, and a note in the panel with the reason and "An agent will not start on this until
+    the label is fixed."
+  - `waitsOn` writes what a card's "waiting on" chip and the panel's note list, adding "(merged
+    into try-x)" after a blocker that is in `blocked_on`; `waitsWhy` adds the sentence saying
+    which branch has to be merged into which. An item with an empty `blocked_on` reads as it
+    always did.
+  - The panel's "Depends on" rows come from `factory_item`'s `deps_detail` (`_dep_view`). A row
+    for a blocker in `blocked_on` carries `landed_on`, here one branch name and not the list the
+    item field of that name holds, and is marked "merged into try-x".
+  - `factory_review` returns `base`: the pull request's own base, or the item's target while
+    there is no pull request. The merge question and the disabled merge button name it, and
+    `conflictNote` names the item's target.
+
+  `cloudagent factory items` lists the same blockers as waited on, through the same
+  `store.unfinished_deps`.
+- **Filing an issue for a branch.** The new-issue form's "Target branch" field (`#f-issue-target`
+  in `index.html`) starts empty every time the form opens. `submitIssue` sends what was typed as
+  the last argument of `factory_create_issue`, `target_branch`, and sends no such argument for an
+  empty field. `factory_create_issue` refuses a name `target.valid` does not accept before
+  anything is filed, and otherwise adds `target.label(branch)` to the labels the issue is created
+  with, so the label is on the issue before the trigger label whatever the order of linking. It
+  adds the label even when the branch is the project's base branch; the sync stores no target
+  for that (section 6).
 - **The Assistant** (`assistant_api.py`) is a Bedrock model with tools that run on your Mac: read
   the board, check the repo out, read and search code, run commands (each waits for approval), load
   a local page in a headless browser (`browser.py`), read a project's stored settings with secrets
@@ -1362,7 +1520,10 @@ Things in it that aren't obvious:
   on as `depends_on` and never written into the body. An id that is not an open issue of the
   project is refused before the person is asked, the card lists the dependencies with their
   titles above the body, and the tool's result says which links were set, or that the issue was
-  filed but not handed to the agents and which link failed) and
+  filed but not handed to the agents and which link failed. Its optional `target_branch`
+  parameter is passed on as `target_branch`: a name that is not a valid branch is refused before
+  the person is asked, the card names the target branch above the body, and the result says
+  which branch the issue targets) and
   `close_issue` (`factory_close_issue`: the item is taken back from the agents and its issue closed
   as not planned; the card names the issue and lets the person choose whether its pull request is
   closed too). `close_issue` is refused while an agent is working on the item, and when the number
@@ -1828,6 +1989,10 @@ Things in it that aren't obvious:
 
 ### What waits for what
 
+This part is about calls and locks. What an *item* waits for, and how the board shows a blocker
+that was merged into another branch (`blocked_on`), is under "An item's target branch, and a
+blocker on another branch" in the list above.
+
 Every call from the window runs on its own thread, so calls overlap: the board polls every five
 seconds while a button's action is still running. `FactoryApi` has two locks for that.
 
@@ -2054,6 +2219,27 @@ they run, until it is merged.
   and which setups are covered, the frozen copy, packing, unpacking and what it refuses, and the
   download against a local HTTP server. Saving and restoring as a run does them, against a bucket,
   are in `tests/test_factory_run.py`, with a stub `npm` that records each time it is called.
+- The target branch (`base:<branch>` labels) has test files of its own:
+  - `tests/test_target.py`: `factory/target.py` by itself. Reading the label, which names are
+    valid branches, and `target.of`.
+  - `tests/test_target_sync.py`: the label becoming the item's target on a sync, a bad label
+    holding the item without failing it, an unstarted item following its labels and a started one
+    keeping its target (section 6).
+  - `tests/test_target_deps.py`: a blocker counting as done only when its merged work is on the
+    dependent's branch, with GitHub's answers scripted for each way a branch can be promoted
+    (section 5).
+  - `tests/test_target_merge.py`: the review gate, conflict rework, the merge queue, auto-merge
+    and issue closing, each run for an item that targets another branch and for one that doesn't
+    (sections 11 and 12).
+  - `tests/test_desktop_issue_target.py` and `tests/test_desktop_target_branch.py` are page
+    tests: the form's Target branch field, and what the card, the panel and the review view show
+    for a target, a bad label and a blocker merged into another branch (section 16).
+
+  The rest is beside what it extends: the clone from the target, the creation of a missing
+  branch, the sub-tasks' label and the cache's save guard in `tests/test_factory_run.py`,
+  `store.unfinished_deps` in `tests/test_store.py`, the desktop API in
+  `tests/test_desktop_factory.py`, and the Assistant's `create_issue` in
+  `tests/test_desktop_assistant.py`.
 - `tests/test_item_state.py` covers what each text reader says about an item's state (section 3),
   on the real desktop API over the table.
 - `tests/test_desktop_locking.py` runs desktop calls that overlap: reads while an action waits for
@@ -2171,6 +2357,23 @@ of it afterwards is the `wait_seconds` of a real run's `setup` entry.
 - **Don't print an item's `phase` next to its status.** It is the last thing a sandbox wrote, true
   only while an agent holds the item. Describe an item with `store.item_state` (section 3).
 - **Never retry the call that starts a sandbox.**
+- **A `DONE` blocker is not done for every dependent.** `DONE` and `merged` say a pull request
+  was merged, not into which branch. Whether that finishes it for an item that waits for it
+  depends on the branch the item targets: ask `store.merged_elsewhere` (or `unfinished_deps`,
+  `landed_elsewhere`), and don't test `status == DONE` on a dependency yourself. For the same
+  reason the dispatcher's per-tick answers are kept by (project, dependency, target branch).
+- **Read an item's branch with `target.of`, never `item["target_branch"]`.** The field is absent
+  on every item that targets the project's base branch, which is most of them. And after a pull
+  request exists, take the base from the pull request, with `target.of` as the fallback
+  (section 12).
+- **GitHub does not close an issue for a merge into a non-default branch.** "Closes #N" in a pull
+  request body only works for the default branch, so an item with a `target_branch` would stay
+  open in the tracker after its merge. `sync.close_merged_issue` closes it; a new way of marking
+  an item merged has to go through `process_event`'s `pr_closed`, or call it.
+- **The item field `landed_on` is a list, the `landed_on` of a `deps_detail` row is one branch.**
+  The first is the dispatcher's memo on a blocker: every other branch its work is known to have
+  reached. The second is what the desktop sends for one dependency of one item: the branch the
+  blocker was merged into while the item still waits for it.
 - **Class names in `styles.css` are global.** Two features have collided on short names before
   (`.f-check`, `.live`). Prefix by area: `.f-run-check`, `.dr-live`.
 - **Event sort keys are only second-precise.** Two events in the same second can come back in
